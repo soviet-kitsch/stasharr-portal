@@ -86,18 +86,15 @@
             [attr.aria-label]="'View studio ' + item.name"
           ></a>
 
-          <button
-            type="button"
+          <app-studio-favorite
             class="favorite-star"
-            [class.is-favorite]="item.isFavorite"
-            [disabled]="favoriteToggleBusy(item.id)"
-            [attr.aria-busy]="favoriteToggleBusy(item.id)"
-            [attr.aria-label]="favoriteToggleLabel(item.isFavorite)"
-            [title]="favoriteToggleLabel(item.isFavorite)"
-            (click)="toggleStudioFavorite($event, item)"
-          >
-            <i [class]="item.isFavorite ? 'pi pi-star-fill' : 'pi pi-star'" aria-hidden="true"></i>
-          </button>
+            [studioId]="item.id"
+            [studioName]="item.name"
+            [isFavorite]="item.isFavorite"
+            [isNetworkFavorite]="item.isNetworkFavorite"
+            [canFavoriteNetwork]="item.canFavoriteNetwork"
+            (favoriteChange)="onStudioFavoriteChange($event)"
+          />
 
           @if (item.imageUrl) {
             <img class="studio-image" [src]="item.imageUrl" [alt]="item.name + ' logo'" loading="lazy" />

@@ -15,6 +15,7 @@ describe('StudiosService', () => {
   } as unknown as StashdbAdapter;
   const studioNetworkFavorite = {
     findUnique: jest.fn(),
+    findMany: jest.fn(),
     createMany: jest.fn(),
     deleteMany: jest.fn(),
   };
@@ -32,6 +33,7 @@ describe('StudiosService', () => {
   beforeEach(() => {
     jest.clearAllMocks();
     studioNetworkFavorite.findUnique.mockResolvedValue(null);
+    studioNetworkFavorite.findMany.mockResolvedValue([]);
     service = new StudiosService(
       catalogProviderService,
       stashdbAdapter,
@@ -49,6 +51,7 @@ describe('StudiosService', () => {
           id: 'studio-1',
           name: 'Studio One',
           isFavorite: true,
+          canFavoriteNetwork: true,
           imageUrl: 'http://studio-image',
           parentStudio: null,
           childStudios: [{ id: 'child-1', name: 'Studio Child' }],
@@ -104,6 +107,7 @@ describe('StudiosService', () => {
   });
 
   it('uses default query behavior for studios feed', async () => {
+    studioNetworkFavorite.findMany.mockResolvedValue([{ studioId: 'studio-1' }]);
     await expect(service.getStudiosFeed()).resolves.toEqual({
       total: 1,
       page: 1,
@@ -114,11 +118,17 @@ describe('StudiosService', () => {
           id: 'studio-1',
           name: 'Studio One',
           isFavorite: true,
+          isNetworkFavorite: true,
+          canFavoriteNetwork: true,
           imageUrl: 'http://studio-image',
           parentStudio: null,
           childStudios: [{ id: 'child-1', name: 'Studio Child' }],
         },
       ],
+    });
+    expect(studioNetworkFavorite.findMany).toHaveBeenCalledWith({
+      where: { provider: 'STASHDB', studioId: { in: ['studio-1'] } },
+      select: { studioId: true },
     });
 
     expect(stashdbAdapter.getStudiosFeed).toHaveBeenCalledWith({

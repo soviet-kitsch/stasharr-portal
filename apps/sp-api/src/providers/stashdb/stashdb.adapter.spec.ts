@@ -188,6 +188,7 @@ describe('StashdbAdapter', () => {
                 id: 'studio-1',
                 name: 'Studio Name',
                 is_favorite: false,
+                child_studios: [{ id: 'child-1' }],
                 images: [
                   {
                     id: 'studio-img-1',
@@ -216,6 +217,7 @@ describe('StashdbAdapter', () => {
       id: 'scene-1',
       studioName: 'Studio Name',
       studioImageUrl: 'https://studio-wide.png',
+      studioCanFavoriteNetwork: true,
     });
 
     const requestBody = JSON.parse(
@@ -1187,6 +1189,7 @@ describe('StashdbAdapter', () => {
           id: 'studio-1',
           name: 'Studio One',
           isFavorite: true,
+          canFavoriteNetwork: true,
           imageUrl: 'https://studio-large.jpg',
           parentStudio: { id: 'parent-1', name: 'Parent Studio' },
           childStudios: [
@@ -1198,6 +1201,7 @@ describe('StashdbAdapter', () => {
           id: 'parent-1',
           name: 'Parent Studio',
           isFavorite: false,
+          canFavoriteNetwork: true,
           imageUrl: null,
           parentStudio: null,
           childStudios: [{ id: 'studio-1', name: 'Studio One' }],

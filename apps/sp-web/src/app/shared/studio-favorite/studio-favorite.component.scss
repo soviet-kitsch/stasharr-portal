@@ -1,0 +1,45 @@
+:host {
+  display: inline-flex;
+  flex: none;
+}
+
+.favorite-indicator {
+  min-width: var(--studio-favorite-size, 2rem);
+  height: var(--studio-favorite-size, 2rem);
+  border-radius: 999px;
+  border: 1px solid var(--studio-favorite-border, rgb(220 233 246 / 45%));
+  background: var(--studio-favorite-background, rgb(7 14 24 / 60%));
+  color: var(--studio-favorite-color, rgb(255 255 255 / 85%));
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  cursor: pointer;
+}
+
+.favorite-indicator.active {
+  color: var(--studio-favorite-active, #ffcf4a);
+}
+
+.favorite-indicator:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.favorite-indicator:disabled {
+  opacity: 0.75;
+  cursor: wait;
+}
+
+.favorite-indicator i {
+  font-size: var(--studio-favorite-icon-size, 1rem);
+}
+
+.favorite-menu-trigger {
+  gap: 0.25rem;
+  padding-inline: 0.5rem;
+}
+
+.favorite-menu-trigger .favorite-menu-chevron {
+  font-size: 0.75rem;
+}

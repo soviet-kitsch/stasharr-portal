@@ -23,6 +23,10 @@ import { SceneRequestModalComponent } from '../../shared/scene-request-modal/sce
 import { SceneStatusBadgeComponent } from '../../shared/scene-status-badge/scene-status-badge.component';
 import { RequestActionsComponent } from '../../shared/request-actions/request-actions.component';
 import { ImportMatchReviewComponent } from '../../shared/import-match-review/import-match-review.component';
+import {
+  StudioFavoriteChange,
+  StudioFavoriteComponent,
+} from '../../shared/studio-favorite/studio-favorite.component';
 
 interface SceneLifecycleStep {
   system: string;
@@ -40,6 +44,7 @@ interface SceneLifecycleStep {
     ProgressSpinner,
     Select,
     ButtonDirective,
+    StudioFavoriteComponent,
     SceneStatusBadgeComponent,
     SceneRequestModalComponent,
     RequestActionsComponent,
@@ -67,7 +72,6 @@ export class ScenePageComponent implements OnInit, OnDestroy {
   protected readonly selectedStashCopyUrl = signal<string | null>(null);
   protected readonly requestModalOpen = signal(false);
   protected readonly requestContext = signal<SceneRequestContext | null>(null);
-  protected readonly favoritingStudio = signal(false);
   protected readonly performerFavoriteInFlightById = signal<Record<string, boolean>>({});
   protected readonly backLinkPath = signal('/scenes');
   protected readonly backLinkQueryParams = signal<Params>({});
@@ -241,68 +245,13 @@ export class ScenePageComponent implements OnInit, OnDestroy {
     return scene.status.state === 'FAILED';
   }
 
-  protected canToggleFavoriteStudio(scene: SceneDetails): boolean {
-    if (!scene.studioId) {
-      return false;
-    }
-
-    return !this.favoritingStudio();
-  }
-
-  protected studioFavoriteAriaLabel(scene: SceneDetails): string {
-    const studioName = scene.studio?.trim();
-    if (studioName) {
-      return scene.studioIsFavorite
-        ? `Unfavorite studio ${studioName}`
-        : `Favorite studio ${studioName}`;
-    }
-
-    return scene.studioIsFavorite ? 'Unfavorite studio' : 'Favorite studio';
-  }
-
-  protected studioFavoriteTitle(scene: SceneDetails): string {
-    return this.studioFavoriteAriaLabel(scene);
-  }
-
-  protected toggleFavoriteStudio(scene: SceneDetails): void {
-    if (!scene.studioId) {
-      this.notifications.info('Studio information is unavailable');
-      return;
-    }
-
-    if (this.favoritingStudio()) {
-      return;
-    }
-
-    const nextFavorite = !scene.studioIsFavorite;
-
-    this.favoritingStudio.set(true);
-    this.discoverService
-      .favoriteStudio(scene.studioId, nextFavorite)
-      .pipe(
-        finalize(() => {
-          this.favoritingStudio.set(false);
-        }),
-      )
-      .subscribe({
-        next: (result) => {
-          this.scene.update((current) =>
-            current ? { ...current, studioIsFavorite: nextFavorite } : current,
-          );
-
-          if (nextFavorite && result.alreadyFavorited) {
-            this.notifications.info('Studio already favorited');
-            return;
-          }
-
-          this.notifications.success(nextFavorite ? 'Studio favorited' : 'Studio unfavorited');
-        },
-        error: () => {
-          this.notifications.error(
-            nextFavorite ? 'Failed to favorite studio' : 'Failed to unfavorite studio',
-          );
-        },
-      });
+  protected onStudioFavoriteChange(change: StudioFavoriteChange): void {
+    const { studioId, isFavorite, isNetworkFavorite } = change;
+    this.scene.update((current) =>
+      current?.studioId === studioId
+        ? { ...current, studioIsFavorite: isFavorite, studioIsNetworkFavorite: isNetworkFavorite }
+        : current,
+    );
   }
 
   protected performerFavoriteToggleBusy(performerId: string): boolean {

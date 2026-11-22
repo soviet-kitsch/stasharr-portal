@@ -10,7 +10,6 @@ import {
   OnDestroy,
   OnInit,
   ViewChild,
-  computed,
   inject,
   signal,
 } from '@angular/core';
@@ -29,8 +28,6 @@ import {
   switchMap,
 } from 'rxjs';
 import { ButtonDirective } from 'primeng/button';
-import { MenuItem } from 'primeng/api';
-import { Menu } from 'primeng/menu';
 import { Message } from 'primeng/message';
 import { MultiSelect } from 'primeng/multiselect';
 import { ProgressSpinner } from 'primeng/progressspinner';
@@ -41,7 +38,6 @@ import {
   RESTORE_FEED_NAVIGATION_STATE,
   injectFeedStateMemory,
 } from '../../core/navigation/feed-state-memory';
-import { AppNotificationsService } from '../../core/notifications/app-notifications.service';
 import {
   DiscoverItem,
   SceneFavoritesFilter,
@@ -55,6 +51,10 @@ import {
 } from '../../core/api/discover.types';
 import { SceneCardComponent } from '../../shared/scene-card/scene-card.component';
 import { SceneRequestModalComponent } from '../../shared/scene-request-modal/scene-request-modal.component';
+import {
+  StudioFavoriteChange,
+  StudioFavoriteComponent,
+} from '../../shared/studio-favorite/studio-favorite.component';
 
 type FavoritesFilterOption = 'NONE' | SceneFavoritesFilter;
 
@@ -73,7 +73,7 @@ interface MultiSelectOption {
     Select,
     MultiSelect,
     ButtonDirective,
-    Menu,
+    StudioFavoriteComponent,
     SceneCardComponent,
     PerformerPickerComponent,
     SceneRequestModalComponent,
@@ -121,7 +121,6 @@ export class StudioPageComponent implements OnInit, AfterViewInit, OnDestroy {
   private readonly route = inject(ActivatedRoute);
   private readonly router = inject(Router);
   private readonly discoverService = inject(DiscoverService);
-  private readonly notifications = inject(AppNotificationsService);
   private readonly scenesFeedMemory = injectFeedStateMemory<FeedState<DiscoverItem>>(() => ({
     items: this.scenes(),
     page: this.scenesPage(),
@@ -161,26 +160,6 @@ export class StudioPageComponent implements OnInit, AfterViewInit, OnDestroy {
   protected readonly loadingStudio = signal(false);
   protected readonly studioError = signal<string | null>(null);
   protected readonly activeImageIndex = signal(0);
-  protected readonly favoritingStudio = signal(false);
-  protected readonly studioFavoriteMenuOpen = signal(false);
-  protected readonly studioFavoriteOptions = computed<MenuItem[]>(() => {
-    const studio = this.studio();
-    if (!studio) return [];
-
-    return [
-      {
-        label: studio.isFavorite ? 'Unfavorite this studio' : 'Favorite this studio',
-        icon: studio.isFavorite ? 'pi pi-star-fill' : 'pi pi-star',
-        command: () => this.toggleFavoriteStudio(studio),
-      },
-      {
-        label: studio.isNetworkFavorite ? 'Unfavorite whole network' : 'Favorite whole network',
-        icon: 'pi pi-sitemap',
-        command: () => this.toggleFavoriteStudio(studio, true),
-      },
-    ];
-  });
-
   protected readonly sceneSort = signal<SceneFeedSort>(StudioPageComponent.DEFAULT_SCENE_SORT);
   protected readonly sceneSortDirection = signal<SortDirection>(
     StudioPageComponent.DEFAULT_SCENE_DIRECTION,
@@ -373,64 +352,15 @@ export class StudioPageComponent implements OnInit, AfterViewInit, OnDestroy {
     return trimmed.length > 0 ? trimmed[0]!.toUpperCase() : '?';
   }
 
-  protected canToggleFavoriteStudio(studio: StudioDetails): boolean {
-    return studio.id.length > 0 && !this.favoritingStudio();
+  protected hasActiveChildStudios(studio: StudioDetails): boolean {
+    return studio.childStudios.some((child) => !child.deleted);
   }
 
-  protected toggleFavoriteStudio(studio: StudioDetails, network = false): void {
-    if (!this.canToggleFavoriteStudio(studio)) {
-      return;
-    }
-
-    const nextFavorite = network ? !studio.isNetworkFavorite : !studio.isFavorite;
-    const label = network ? 'Studio network' : 'Studio';
-    this.favoritingStudio.set(true);
-    const update = network
-      ? this.discoverService.setStudioNetworkFavorite(studio.id, nextFavorite)
-      : this.discoverService.favoriteStudio(studio.id, nextFavorite);
-    update
-      .pipe(
-        finalize(() => {
-          this.favoritingStudio.set(false);
-        }),
-      )
-      .subscribe({
-        next: (result) => {
-          this.studio.update((current) =>
-            current?.id === studio.id
-              ? { ...current, [network ? 'isNetworkFavorite' : 'isFavorite']: result.favorited }
-              : current,
-          );
-
-          if (nextFavorite && 'alreadyFavorited' in result && result.alreadyFavorited) {
-            this.notifications.info('Studio already favorited');
-            return;
-          }
-
-          this.notifications.success(nextFavorite ? `${label} favorited` : `${label} unfavorited`);
-        },
-        error: () => {
-          this.notifications.error(
-            `Failed to ${nextFavorite ? 'favorite' : 'unfavorite'} ${label.toLowerCase()}`,
-          );
-        },
-      });
-  }
-
-  protected studioFavoriteLabel(studio: StudioDetails): string {
-    return studio.isFavorite ? 'Unfavorite studio' : 'Favorite studio';
-  }
-
-  protected hasStudioFavoriteMenu(studio: StudioDetails): boolean {
-    return studio.isNetworkFavorite ||
-      (!studio.deleted && studio.childStudios.some((child) => !child.deleted));
-  }
-
-  protected studioFavoriteMenuLabel(studio: StudioDetails): string {
-    if (studio.isNetworkFavorite && studio.isFavorite) return 'Favorites: studio and network';
-    if (studio.isNetworkFavorite) return 'Favorites: whole network';
-    if (studio.isFavorite) return 'Favorites: this studio';
-    return 'Favorite studio or network';
+  protected onStudioFavoriteChange(change: StudioFavoriteChange): void {
+    const { studioId, isFavorite, isNetworkFavorite } = change;
+    this.studio.update((current) =>
+      current?.id === studioId ? { ...current, isFavorite, isNetworkFavorite } : current,
+    );
   }
 
   protected onSceneSortChanged(nextValue: string): void {

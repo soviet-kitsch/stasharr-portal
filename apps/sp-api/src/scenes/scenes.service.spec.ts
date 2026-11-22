@@ -18,7 +18,7 @@ describe('ScenesService', () => {
   const catalogProviderService = {
     getConfiguredCatalogProvider: jest.fn(),
   } as unknown as CatalogProviderService;
-  const studioNetworkFavorite = { findMany: jest.fn() };
+  const studioNetworkFavorite = { findMany: jest.fn(), findUnique: jest.fn() };
 
   const stashdbAdapter = {
     getSceneById: jest.fn(),
@@ -69,6 +69,7 @@ describe('ScenesService', () => {
     images: [],
     studioId: 'studio-1',
     studioIsFavorite: false,
+    studioCanFavoriteNetwork: false,
     studioName: 'Studio',
     studioImageUrl: 'http://studio-image',
     releaseDate: '2026-01-01',
@@ -83,6 +84,7 @@ describe('ScenesService', () => {
   beforeEach(() => {
     jest.clearAllMocks();
     studioNetworkFavorite.findMany.mockResolvedValue([]);
+    studioNetworkFavorite.findUnique.mockResolvedValue(null);
     service = new ScenesService(
       integrationsService,
       catalogProviderService,

@@ -30,11 +30,12 @@ export class StudiosService {
       favoritesOnly?: boolean;
     },
   ): Promise<StudioFeedResponseDto> {
-    const config = await this.getActiveCatalogConfig();
+    const { providerKey, baseUrl, apiKey } =
+      await this.catalogProviderService.getConfiguredCatalogProvider();
 
     const studios = await this.stashdbAdapter.getStudiosFeed({
-      baseUrl: config.baseUrl,
-      apiKey: config.apiKey,
+      baseUrl,
+      apiKey,
       page,
       perPage,
       name: filters?.name,
@@ -42,6 +43,14 @@ export class StudiosService {
       direction: filters?.direction ?? StudiosService.DEFAULT_DIRECTION,
       favoritesOnly: filters?.favoritesOnly === true,
     });
+    const networkFavorites = await this.prisma.studioNetworkFavorite.findMany({
+      where: {
+        provider: providerKey,
+        studioId: { in: studios.studios.map(({ id }) => id) },
+      },
+      select: { studioId: true },
+    });
+    const networkFavoriteIds = new Set(networkFavorites.map(({ studioId }) => studioId));
 
     const hasMore = page * perPage < studios.total;
 
@@ -54,6 +63,8 @@ export class StudiosService {
         id: studio.id,
         name: studio.name,
         isFavorite: studio.isFavorite,
+        isNetworkFavorite: networkFavoriteIds.has(studio.id),
+        canFavoriteNetwork: studio.canFavoriteNetwork,
         imageUrl: studio.imageUrl,
         parentStudio: studio.parentStudio,
         childStudios: studio.childStudios,
@@ -128,18 +139,5 @@ export class StudiosService {
       throw new BadRequestException('Studio id is required.');
     }
     return normalized;
-  }
-
-  private async getActiveCatalogConfig(): Promise<{
-    baseUrl: string;
-    apiKey: string | null;
-  }> {
-    const catalogProvider =
-      await this.catalogProviderService.getConfiguredCatalogProvider();
-
-    return {
-      baseUrl: catalogProvider.baseUrl,
-      apiKey: catalogProvider.apiKey,
-    };
   }
 }

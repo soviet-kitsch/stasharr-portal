@@ -3,6 +3,16 @@ import { BadGatewayException, BadRequestException } from '@nestjs/common';
 const NETWORK_PREFIX = 'network:';
 const LOOKUP_BATCH_SIZE = 20;
 
+export function canFavoriteStudioNetwork(
+  studio?: {
+    deleted?: unknown;
+    child_studios?: Array<{ id?: unknown; deleted?: unknown }>;
+  } | null,
+): boolean {
+  return Boolean(studio && studio.deleted !== true &&
+    studio.child_studios?.some((child) => typeof child?.id === 'string' && child.deleted !== true));
+}
+
 export function studioNetworkValue(studioId: string): string {
   return NETWORK_PREFIX + studioId;
 }

@@ -1,4 +1,8 @@
-import { resolveStudioSelection, studioNetworkValue } from '../studio-selection';
+import {
+  canFavoriteStudioNetwork,
+  resolveStudioSelection,
+  studioNetworkValue,
+} from '../studio-selection';
 import {
   BadGatewayException,
   Injectable,
@@ -143,6 +147,7 @@ export interface StashdbStudioFeedItem {
   id: string;
   name: string;
   isFavorite: boolean;
+  canFavoriteNetwork: boolean;
   imageUrl: string | null;
   parentStudio: {
     id: string;
@@ -294,6 +299,7 @@ export interface StashdbSceneUrl {
 export interface StashdbSceneDetails extends StashdbSceneMetadata {
   images: StashdbSceneImage[];
   studioIsFavorite: boolean;
+  studioCanFavoriteNetwork: boolean;
   tags: StashdbSceneTag[];
   performers: StashdbScenePerformer[];
   sourceUrls: StashdbSceneUrl[];
@@ -387,6 +393,7 @@ interface StashdbGraphqlResponse {
         id?: unknown;
         name?: unknown;
         is_favorite?: unknown;
+        deleted?: unknown;
         images?: Array<{
           id?: unknown;
           url?: unknown;
@@ -400,6 +407,7 @@ interface StashdbGraphqlResponse {
         child_studios?: Array<{
           id?: unknown;
           name?: unknown;
+          deleted?: unknown;
         }>;
       }>;
     };
@@ -523,6 +531,8 @@ interface StashdbGraphqlResponse {
         id?: unknown;
         name?: unknown;
         is_favorite?: unknown;
+        deleted?: unknown;
+        child_studios?: Array<{ id?: unknown; deleted?: unknown }>;
         images?: Array<{
           id?: unknown;
           url?: unknown;
@@ -834,6 +844,7 @@ export class StashdbAdapter {
             id
             name
             is_favorite
+            deleted
             images {
               id
               url
@@ -847,6 +858,7 @@ export class StashdbAdapter {
             child_studios {
               id
               name
+              deleted
             }
           }
         }
@@ -896,6 +908,7 @@ export class StashdbAdapter {
           id: studio.id,
           name: studio.name,
           isFavorite: studio.is_favorite === true,
+          canFavoriteNetwork: canFavoriteStudioNetwork(studio),
           imageUrl:
             this.selectPrimaryImage(this.normalizeImages(studio.images))?.url ??
             null,
@@ -1559,6 +1572,8 @@ export class StashdbAdapter {
             id
             name
             is_favorite
+            deleted
+            child_studios { id deleted }
             images {
               id
               url
@@ -1707,6 +1722,7 @@ export class StashdbAdapter {
       ...metadata,
       images,
       studioIsFavorite: scene.studio?.is_favorite === true,
+      studioCanFavoriteNetwork: canFavoriteStudioNetwork(scene.studio),
       tags,
       performers,
       sourceUrls,

@@ -139,7 +139,19 @@ export class ScenesService {
       baseUrl: catalogProvider.baseUrl,
       apiKey: catalogProvider.apiKey,
     });
-    const status = await this.sceneStatusService.resolveForScene(scene.id);
+    const [status, networkFavorite] = await Promise.all([
+      this.sceneStatusService.resolveForScene(scene.id),
+      scene.studioId
+        ? this.prisma.studioNetworkFavorite.findUnique({
+            where: {
+              provider_studioId: {
+                provider: catalogProvider.providerKey,
+                studioId: scene.studioId,
+              },
+            },
+          })
+        : null,
+    ]);
     const stash = await this.resolveStashAvailability(
       scene.id,
       catalogProvider.providerKey,
@@ -154,6 +166,8 @@ export class ScenesService {
       images: scene.images,
       studioId: scene.studioId,
       studioIsFavorite: scene.studioIsFavorite,
+      studioIsNetworkFavorite: networkFavorite !== null,
+      studioCanFavoriteNetwork: scene.studioCanFavoriteNetwork,
       studio: scene.studioName,
       studioImageUrl: scene.studioImageUrl,
       studioUrl: this.resolveStudioUrl(scene.sourceUrls),

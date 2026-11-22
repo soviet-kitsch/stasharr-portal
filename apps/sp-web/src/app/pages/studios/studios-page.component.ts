@@ -18,9 +18,12 @@ import { ProgressSpinner } from 'primeng/progressspinner';
 import { Select } from 'primeng/select';
 import { ToggleSwitch } from 'primeng/toggleswitch';
 import { DiscoverService } from '../../core/api/discover.service';
-import { AppNotificationsService } from '../../core/notifications/app-notifications.service';
 import { SortDirection, StudioFeedItem, StudioFeedSort } from '../../core/api/discover.types';
 import { FeedState, injectFeedStateMemory } from '../../core/navigation/feed-state-memory';
+import {
+  StudioFavoriteChange,
+  StudioFavoriteComponent,
+} from '../../shared/studio-favorite/studio-favorite.component';
 
 @Component({
   selector: 'app-studios-page',
@@ -33,6 +36,7 @@ import { FeedState, injectFeedStateMemory } from '../../core/navigation/feed-sta
     Select,
     ToggleSwitch,
     ButtonDirective,
+    StudioFavoriteComponent,
   ],
   templateUrl: './studios-page.component.html',
   styleUrl: './studios-page.component.scss',
@@ -53,7 +57,6 @@ export class StudiosPageComponent implements OnInit, AfterViewInit, OnDestroy {
   ];
 
   private readonly discoverService = inject(DiscoverService);
-  private readonly notifications = inject(AppNotificationsService);
   private readonly router = inject(Router);
   private readonly route = inject(ActivatedRoute);
   private readonly feedMemory = injectFeedStateMemory<FeedState<StudioFeedItem>>(() => ({
@@ -105,7 +108,6 @@ export class StudiosPageComponent implements OnInit, AfterViewInit, OnDestroy {
     StudiosPageComponent.DEFAULT_DIRECTION,
   );
   protected readonly favoritesOnly = signal(false);
-  protected readonly favoriteInFlightById = signal<Record<string, boolean>>({});
   protected readonly sortOptions = StudiosPageComponent.SORT_OPTIONS;
 
   ngOnInit(): void {
@@ -211,57 +213,18 @@ export class StudiosPageComponent implements OnInit, AfterViewInit, OnDestroy {
     return trimmed.length > 0 ? trimmed[0]!.toUpperCase() : '?';
   }
 
-  protected favoriteToggleLabel(isFavorite: boolean): string {
-    return isFavorite ? 'Unfavorite studio' : 'Favorite studio';
-  }
-
-  protected favoriteToggleBusy(studioId: string): boolean {
-    return this.favoriteInFlightById()[studioId] === true;
-  }
-
-  protected toggleStudioFavorite(event: Event, studio: StudioFeedItem): void {
-    event.preventDefault();
-    event.stopPropagation();
-
-    if (this.favoriteToggleBusy(studio.id)) {
+  protected onStudioFavoriteChange(change: StudioFavoriteChange): void {
+    const { studioId, isFavorite, isNetworkFavorite } = change;
+    const previous = this.items().find((item) => item.id === studioId);
+    if (this.favoritesOnly() && previous?.isFavorite && !isFavorite) {
+      this.resetFeedAndReload();
       return;
     }
-
-    const nextFavorite = !studio.isFavorite;
-    this.setFavoriteToggleBusy(studio.id, true);
-
-    this.discoverService
-      .favoriteStudio(studio.id, nextFavorite)
-      .pipe(
-        finalize(() => {
-          this.setFavoriteToggleBusy(studio.id, false);
-        }),
-      )
-      .subscribe({
-        next: (result) => {
-          if (this.favoritesOnly() && !nextFavorite) {
-            this.resetFeedAndReload();
-          } else {
-            this.items.update((current) =>
-              current.map((item) =>
-                item.id === studio.id ? { ...item, isFavorite: nextFavorite } : item,
-              ),
-            );
-          }
-
-          if (nextFavorite && result.alreadyFavorited) {
-            this.notifications.info('Studio already favorited');
-            return;
-          }
-
-          this.notifications.success(nextFavorite ? 'Studio favorited' : 'Studio unfavorited');
-        },
-        error: () => {
-          this.notifications.error(
-            nextFavorite ? 'Failed to favorite studio' : 'Failed to unfavorite studio',
-          );
-        },
-      });
+    this.items.update((current) =>
+      current.map((item) =>
+        item.id === studioId ? { ...item, isFavorite, isNetworkFavorite } : item,
+      ),
+    );
   }
 
   protected childStudiosPreview(item: StudioFeedItem): string[] {
@@ -531,20 +494,5 @@ export class StudiosPageComponent implements OnInit, AfterViewInit, OnDestroy {
     if (this.sentinelElement) {
       this.observer.observe(this.sentinelElement);
     }
-  }
-
-  private setFavoriteToggleBusy(studioId: string, busy: boolean): void {
-    this.favoriteInFlightById.update((current) => {
-      if (busy) {
-        return {
-          ...current,
-          [studioId]: true,
-        };
-      }
-
-      const next = { ...current };
-      delete next[studioId];
-      return next;
-    });
   }
 }

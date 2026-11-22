@@ -170,34 +170,10 @@ header p {
   top: 0.45rem;
   right: 0.5rem;
   z-index: 1;
-  width: 1.7rem;
-  height: 1.7rem;
-  display: grid;
-  place-items: center;
-  padding: 0;
-  border: 1px solid rgb(188 213 238 / 52%);
-  border-radius: 999px;
-  background: rgb(13 27 41 / 70%);
-  color: rgb(255 255 255 / 85%);
-  cursor: pointer;
-}
-
-.favorite-star i {
-  font-size: 0.95rem;
-}
-
-.favorite-star.is-favorite {
-  color: #ffcf4a;
-}
-
-.favorite-star:focus-visible {
-  outline: 2px solid var(--focus-ring);
-  outline-offset: 2px;
-}
-
-.favorite-star:disabled {
-  opacity: 0.75;
-  cursor: wait;
+  --studio-favorite-size: 1.7rem;
+  --studio-favorite-icon-size: 0.95rem;
+  --studio-favorite-border: rgb(188 213 238 / 52%);
+  --studio-favorite-background: rgb(13 27 41 / 70%);
 }
 
 .studio-image {

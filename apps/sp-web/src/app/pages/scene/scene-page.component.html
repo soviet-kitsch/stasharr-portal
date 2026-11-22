@@ -51,21 +51,15 @@
           }
 
           @if (scene.studioId) {
-            <button
-              type="button"
-              class="studio-favorite-indicator"
-              [class.active]="scene.studioIsFavorite"
-              [disabled]="!canToggleFavoriteStudio(scene)"
-              [attr.aria-busy]="favoritingStudio()"
-              [attr.aria-label]="studioFavoriteAriaLabel(scene)"
-              [attr.title]="studioFavoriteTitle(scene)"
-              (click)="toggleFavoriteStudio(scene)"
-            >
-              <i
-                [class]="scene.studioIsFavorite ? 'pi pi-star-fill' : 'pi pi-star'"
-                aria-hidden="true"
-              ></i>
-            </button>
+            <app-studio-favorite
+              class="studio-favorite"
+              [studioId]="scene.studioId"
+              [studioName]="scene.studio"
+              [isFavorite]="scene.studioIsFavorite"
+              [isNetworkFavorite]="scene.studioIsNetworkFavorite"
+              [canFavoriteNetwork]="scene.studioCanFavoriteNetwork"
+              (favoriteChange)="onStudioFavoriteChange($event)"
+            />
           }
         </div>
       }

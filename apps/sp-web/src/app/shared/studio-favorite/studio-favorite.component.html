@@ -1,0 +1,33 @@
+<button
+  type="button"
+  class="favorite-indicator"
+  [class.favorite-menu-trigger]="hasMenu()"
+  [class.active]="isFavorite || isNetworkFavorite"
+  [disabled]="busy()"
+  [attr.aria-busy]="busy()"
+  [attr.aria-label]="label()"
+  [attr.aria-haspopup]="hasMenu() ? 'menu' : null"
+  [attr.aria-expanded]="hasMenu() ? open() : null"
+  [attr.aria-pressed]="hasMenu() ? null : isFavorite"
+  [title]="label()"
+  (click)="hasMenu() ? favoriteMenu.toggle($event) : toggle()"
+>
+  @if (!isNetworkFavorite || isFavorite) {
+    <i [class]="isFavorite ? 'pi pi-star-fill' : 'pi pi-star'" aria-hidden="true"></i>
+  }
+  @if (isNetworkFavorite) {
+    <i class="pi pi-sitemap" aria-hidden="true"></i>
+  }
+  @if (hasMenu()) {
+    <i class="pi pi-angle-down favorite-menu-chevron" aria-hidden="true"></i>
+  }
+</button>
+<p-menu
+  #favoriteMenu
+  ariaLabel="Studio favorites"
+  [model]="options"
+  [popup]="true"
+  appendTo="body"
+  (onShow)="open.set(true)"
+  (onHide)="open.set(false)"
+/>

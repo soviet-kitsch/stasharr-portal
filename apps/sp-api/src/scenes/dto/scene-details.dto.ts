@@ -55,6 +55,8 @@ export class SceneDetailsDto {
   images!: SceneImageDto[];
   studioId!: string | null;
   studioIsFavorite!: boolean;
+  studioIsNetworkFavorite!: boolean;
+  studioCanFavoriteNetwork!: boolean;
   studio!: string | null;
   studioImageUrl!: string | null;
   studioUrl!: string | null;

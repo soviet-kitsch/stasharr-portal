@@ -119,6 +119,8 @@ export interface SceneDetails {
   images: SceneImage[];
   studioId: string | null;
   studioIsFavorite: boolean;
+  studioIsNetworkFavorite: boolean;
+  studioCanFavoriteNetwork: boolean;
   studio: string | null;
   studioImageUrl: string | null;
   studioUrl: string | null;
@@ -307,6 +309,8 @@ export interface StudioFeedItem {
   id: string;
   name: string;
   isFavorite: boolean;
+  isNetworkFavorite: boolean;
+  canFavoriteNetwork: boolean;
   imageUrl: string | null;
   parentStudio: StudioFeedChild | null;
   childStudios: StudioFeedChild[];

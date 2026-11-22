@@ -17,6 +17,8 @@ function buildScene(overrides: Partial<SceneDetails> = {}): SceneDetails {
     images: [],
     studioId: 'studio-1',
     studioIsFavorite: false,
+    studioIsNetworkFavorite: false,
+    studioCanFavoriteNetwork: false,
     studio: 'Studio',
     studioImageUrl: 'http://cdn.local/studio.jpg',
     studioUrl: 'http://studio.local',
