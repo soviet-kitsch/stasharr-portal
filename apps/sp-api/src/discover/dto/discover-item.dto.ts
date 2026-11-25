@@ -14,6 +14,7 @@ export class DiscoverItemDto {
   duration!: number | null;
   type!: 'SCENE';
   source!: CatalogProviderKey;
+  sources?: CatalogProviderKey[];
   status!: SceneStatusDto;
 }
 

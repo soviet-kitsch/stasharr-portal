@@ -8,6 +8,7 @@ export interface SetupStatusResponse {
     whisparr: boolean;
   };
   catalogProvider: CatalogProviderType | null;
+  catalogProviders?: CatalogProviderType[];
 }
 
 export type DegradedRequiredServiceKey = 'CATALOG' | 'STASH' | 'WHISPARR';

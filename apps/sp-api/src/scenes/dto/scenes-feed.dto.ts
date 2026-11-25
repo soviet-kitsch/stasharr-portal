@@ -14,6 +14,7 @@ export class ScenesFeedItemDto {
   duration!: number | null;
   type!: 'SCENE';
   source!: CatalogProviderKey;
+  sources?: CatalogProviderKey[];
   status!: SceneStatusDto;
   requestable!: boolean;
 }

@@ -107,6 +107,18 @@ p {
   align-items: start;
 }
 
+.additional-catalogs {
+  display: grid;
+  gap: 0.9rem;
+  margin-top: 0.5rem;
+}
+
+.section-head {
+  display: grid;
+  gap: 0.35rem;
+  max-width: 58rem;
+}
+
 .operations-grid {
   grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
 }

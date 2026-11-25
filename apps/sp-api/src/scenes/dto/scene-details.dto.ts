@@ -66,7 +66,10 @@ export class SceneDetailsDto {
   performers!: ScenePerformerDto[];
   sourceUrls!: SceneUrlDto[];
   source!: CatalogProviderKey;
+  sources?: CatalogProviderKey[];
   status!: SceneStatusDto;
   stash!: SceneStashAvailabilityDto | null;
   whisparr!: SceneWhisparrAvailabilityDto | null;
+  whisparrRequestable?: boolean;
+  whisparrUnavailableReason?: string | null;
 }

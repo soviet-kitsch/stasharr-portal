@@ -29,6 +29,7 @@ export interface DiscoverItem {
   duration: number | null;
   type: 'SCENE';
   source: CatalogProviderType;
+  sources?: CatalogProviderType[];
   status: SceneStatus;
 }
 
@@ -130,9 +131,12 @@ export interface SceneDetails {
   performers: ScenePerformer[];
   sourceUrls: SceneUrl[];
   source: CatalogProviderType;
+  sources?: CatalogProviderType[];
   status: SceneStatus;
   stash: SceneStashAvailability | null;
   whisparr: SceneWhisparrAvailability | null;
+  whisparrRequestable?: boolean;
+  whisparrUnavailableReason?: string | null;
 }
 
 export interface SceneRequestOptionsRootFolder {
@@ -233,6 +237,8 @@ export type PerformerGender =
   | 'INTERSEX'
   | 'NON_BINARY';
 
+export type CatalogSourceFilter = 'ALL' | CatalogProviderType;
+
 export interface PerformerFeedItem {
   id: string;
   name: string;
@@ -241,6 +247,8 @@ export interface PerformerFeedItem {
   isFavorite: boolean;
   imageUrl: string | null;
   cardImageUrl: string | null;
+  source?: CatalogProviderType;
+  sources?: CatalogProviderType[];
 }
 
 export interface PerformerFeedResponse {
@@ -287,6 +295,8 @@ export interface PerformerDetails {
   updatedAt: string | null;
   imageUrl: string | null;
   images: PerformerDetailsImage[];
+  source?: CatalogProviderType;
+  sources?: CatalogProviderType[];
 }
 
 export interface PerformerStudioOption {

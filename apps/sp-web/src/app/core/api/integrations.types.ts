@@ -1,17 +1,21 @@
-export type CatalogProviderType = 'STASHDB' | 'FANSDB';
+export const PRIMARY_CATALOG_PROVIDER_TYPES = ['STASHDB', 'FANSDB'] as const;
+export const ALL_CATALOG_PROVIDER_TYPES = ['STASHDB', 'FANSDB', 'TPDB'] as const;
+export type CatalogProviderType = (typeof ALL_CATALOG_PROVIDER_TYPES)[number];
 export type IntegrationType = 'STASH' | 'WHISPARR' | CatalogProviderType;
 export type IntegrationStatus = 'NOT_CONFIGURED' | 'CONFIGURED' | 'ERROR';
 export type IntegrationTestStatus = 'CONFIGURED' | 'ERROR';
 export type ReadinessState = 'NOT_SAVED' | 'SAVED' | 'TEST_FAILED' | 'READY';
 
 export function isCatalogProviderType(type: IntegrationType): type is CatalogProviderType {
-  return type === 'STASHDB' || type === 'FANSDB';
+  return type === 'STASHDB' || type === 'FANSDB' || type === 'TPDB';
 }
 
 export function integrationLabel(type: IntegrationType): string {
   switch (type) {
     case 'FANSDB':
       return 'FansDB';
+    case 'TPDB':
+      return 'ThePornDB';
     case 'STASHDB':
       return 'StashDB';
     case 'STASH':
@@ -138,11 +142,11 @@ export function resolveConfiguredCatalogProviderType(
     return null;
   }
 
-  const enabledConfiguredProviders = configuredProviders.filter(
-    (integration) => integration.enabled,
-  );
-  if (enabledConfiguredProviders.length === 1) {
-    return enabledConfiguredProviders[0].type;
+  for (const preferred of ALL_CATALOG_PROVIDER_TYPES) {
+    const match = configuredProviders.find((entry) => entry.type === preferred);
+    if (match) {
+      return match.type;
+    }
   }
 
   return configuredProviders[0].type;

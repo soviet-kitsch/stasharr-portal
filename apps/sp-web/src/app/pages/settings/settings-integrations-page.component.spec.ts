@@ -1,5 +1,5 @@
 import { TestBed } from '@angular/core/testing';
-import { provideRouter } from '@angular/router';
+import { Router, provideRouter } from '@angular/router';
 import { Subject, of } from 'rxjs';
 import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
 import { ConfirmationService } from 'primeng/api';
@@ -835,5 +835,47 @@ describe('SettingsIntegrationsPageComponent', () => {
     expect(textContent(integrationResetButton(panelByTitle(fixture, 'Whisparr')))).toBe(
       'Reset Whisparr Integration',
     );
+  });
+
+  it('renders additional catalog panels with enabled toggles and resets secondary catalogs without leaving settings', async () => {
+    const { fixture, component, integrationsService, notifications } = await renderPage(
+      [
+        ...buildSettingsIntegrations(),
+        buildIntegration({
+          type: 'TPDB',
+          enabled: false,
+          baseUrl: 'https://api.theporndb.net',
+          status: 'CONFIGURED',
+        }),
+      ],
+      {
+        ...buildSettingsSetupStatus(),
+        catalogProviders: ['STASHDB'],
+      },
+    );
+
+    const additionalSection = fixture.nativeElement.querySelector(
+      '.additional-catalogs',
+    ) as HTMLElement | null;
+    expect(additionalSection).toBeTruthy();
+
+    const tpdbPanel = panelByTitle(fixture, 'ThePornDB');
+    const fansdbPanel = panelByTitle(fixture, 'FansDB');
+    expect(textContent(tpdbPanel.querySelector('.eyebrow'))).toBe('Additional catalog provider');
+    expect(textContent(fansdbPanel.querySelector('.eyebrow'))).toBe('Additional catalog provider');
+    expect(tpdbPanel.querySelector('#settings-enabled-TPDB')).toBeTruthy();
+
+    const router = TestBed.inject(Router);
+    const navigateSpy = vi.spyOn(router, 'navigateByUrl').mockResolvedValue(true);
+    integrationsService.resetIntegration.mockReturnValue(of(void 0));
+
+    component.resetIntegration('TPDB');
+    fixture.detectChanges();
+    await fixture.whenStable();
+    fixture.detectChanges();
+
+    expect(integrationsService.resetIntegration).toHaveBeenCalledWith('TPDB');
+    expect(notifications.info).toHaveBeenCalledWith('ThePornDB integration reset');
+    expect(navigateSpy).not.toHaveBeenCalled();
   });
 });

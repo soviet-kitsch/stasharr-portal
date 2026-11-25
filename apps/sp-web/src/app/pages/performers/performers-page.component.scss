@@ -40,7 +40,7 @@ header p {
 
 .controls-row {
   display: grid;
-  grid-template-columns: minmax(0, 1.3fr) minmax(0, 1.4fr) repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr));
   gap: 0.6rem;
   align-items: start;
 }
@@ -239,6 +239,18 @@ header p {
 .performer-scene-count {
   font-size: 0.82rem;
   color: var(--text-muted);
+}
+
+.performer-source-badge {
+  width: fit-content;
+  margin-top: 0.15rem;
+  padding: 0.1rem 0.42rem;
+  border-radius: 999px;
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-1);
+  color: var(--text-muted);
+  font-size: 0.7rem;
+  font-weight: 600;
 }
 
 .load-sentinel {

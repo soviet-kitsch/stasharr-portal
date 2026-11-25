@@ -375,4 +375,25 @@ describe('RequestsService', () => {
     );
     expect(createMovieMock).not.toHaveBeenCalled();
   });
+
+  it('rejects qualified non-StashDB scene IDs for Whisparr request options and submission', async () => {
+    await expect(service.getRequestOptions('fansdb:scene-1')).rejects.toThrow(
+      BadRequestException,
+    );
+    await expect(service.getRequestOptions('tpdb:scene-1')).rejects.toThrow(
+      BadRequestException,
+    );
+    await expect(
+      service.submitSceneRequest('tpdb:scene-1', {
+        monitored: true,
+        rootFolderPath: '/media/b',
+        searchForMovie: true,
+        qualityProfileId: 10,
+        tags: [],
+      }),
+    ).rejects.toThrow(BadRequestException);
+
+    expect(getSceneByIdMock).not.toHaveBeenCalled();
+    expect(createMovieMock).not.toHaveBeenCalled();
+  });
 });

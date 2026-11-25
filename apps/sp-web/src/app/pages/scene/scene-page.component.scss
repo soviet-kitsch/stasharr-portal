@@ -257,6 +257,15 @@ a.studio-logo-overlay:focus-visible {
   background: color-mix(in srgb, var(--media-detail-action-background) 82%, var(--focus-ring) 18%);
 }
 
+:host ::ng-deep .hero-actions .p-button:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.whisparr-disabled-tooltip-host {
+  display: inline-flex;
+}
+
 :host ::ng-deep .hero-actions .p-button:focus-visible {
   outline: 2px solid var(--focus-ring);
   outline-offset: 2px;

@@ -221,6 +221,7 @@ describe('ScenesService', () => {
           duration: 300,
           type: 'SCENE',
           source: 'STASHDB',
+          sources: ['STASHDB'],
           status: { state: 'AVAILABLE' },
           requestable: false,
         },
@@ -588,4 +589,306 @@ describe('ScenesService', () => {
       );
     },
   );
+
+  it('merges and deduplicates multi-provider scenes with StashDB winning over FansDB and TPDB', async () => {
+    const tpdbAdapter = {
+      getScenesBySort: jest.fn().mockResolvedValue({
+        total: 2,
+        scenes: [
+          {
+            id: '9001',
+            title: 'Shared Scene Title',
+            details: 'TPDB details',
+            imageUrl: 'http://tpdb/shared.jpg',
+            studioId: '70',
+            studioName: 'Shared Studio',
+            studioImageUrl: null,
+            date: '2026-02-10',
+            releaseDate: '2026-02-10',
+            productionDate: null,
+            duration: 900,
+            sourceUrls: [],
+            performerNames: ['Jane Doe'],
+          },
+          {
+            id: '9002',
+            title: 'TPDB Exclusive Scene',
+            details: 'Exclusive',
+            imageUrl: 'http://tpdb/exclusive.jpg',
+            studioId: '71',
+            studioName: 'TPDB Studio',
+            studioImageUrl: null,
+            date: '2026-02-09',
+            releaseDate: '2026-02-09',
+            productionDate: null,
+            duration: 800,
+            sourceUrls: [],
+            performerNames: ['Jane Doe'],
+          },
+        ],
+      }),
+      getSceneById: jest.fn(),
+    };
+    const librarySceneIndex = {
+      findMany: jest.fn().mockResolvedValue([
+        {
+          linkedCatalogRefs: ['TPDB|9002'],
+        },
+      ]),
+    };
+    const catalogFavorite = {
+      findUnique: jest.fn().mockResolvedValue(null),
+      createMany: jest.fn(),
+      deleteMany: jest.fn(),
+    };
+    const configuredProviders = [
+      {
+        integrationType: 'STASHDB',
+        providerKey: 'STASHDB',
+        label: 'StashDB',
+        baseUrl: stashdbIntegration.baseUrl,
+        apiKey: stashdbIntegration.apiKey,
+      },
+      {
+        integrationType: 'FANSDB',
+        providerKey: 'FANSDB',
+        label: 'FansDB',
+        baseUrl: 'http://fansdb.local/graphql',
+        apiKey: 'fansdb-key',
+      },
+      {
+        integrationType: 'TPDB',
+        providerKey: 'TPDB',
+        label: 'ThePornDB',
+        baseUrl: 'https://api.theporndb.net',
+        apiKey: 'tpdb-key',
+      },
+    ];
+    const multiCatalogService = new ScenesService(
+      integrationsService,
+      {
+        getConfiguredCatalogProvider: jest
+          .fn()
+          .mockResolvedValue(configuredProviders[0]),
+        getConfiguredCatalogProviders: jest
+          .fn()
+          .mockResolvedValue(configuredProviders),
+        getCatalogProviderByKey: jest.fn(async (key: string) =>
+          configuredProviders.find((p) => p.providerKey === key),
+        ),
+      } as unknown as CatalogProviderService,
+      stashdbAdapter,
+      {
+        resolveForScene: jest.fn().mockResolvedValue({ state: 'NOT_REQUESTED' }),
+        resolveForScenes: jest
+          .fn()
+          .mockResolvedValue(
+            new Map([['stashdb-shared-1', { state: 'NOT_REQUESTED' }]]),
+          ),
+      } as unknown as SceneStatusService,
+      stashAdapter,
+      whisparrAdapter,
+      {
+        studioNetworkFavorite,
+        librarySceneIndex,
+        catalogFavorite,
+      } as unknown as PrismaService,
+      tpdbAdapter as any,
+    );
+
+    stashdbAdapter.getScenesBySort = jest
+      .fn()
+      .mockImplementation(async (config: { baseUrl: string }) => {
+        if (config.baseUrl.includes('fansdb')) {
+          return {
+            total: 1,
+            scenes: [
+              {
+                id: 'fansdb-shared-1',
+                title: 'Shared Scene Title',
+                details: 'FansDB copy',
+                imageUrl: 'http://fansdb/shared.jpg',
+                studioId: 'fansdb-studio-1',
+                studioName: 'Shared Studio',
+                studioImageUrl: null,
+                date: '2026-02-10',
+                releaseDate: '2026-02-10',
+                productionDate: null,
+                duration: 900,
+                sourceUrls: [],
+                performerNames: ['Jane Doe'],
+              },
+            ],
+          };
+        }
+        return {
+          total: 1,
+          scenes: [
+            {
+              id: 'stashdb-shared-1',
+              title: 'Shared Scene Title',
+              details: 'StashDB copy',
+              imageUrl: 'http://stashdb/shared.jpg',
+              studioId: 'studio-1',
+              studioName: 'Shared Studio',
+              studioImageUrl: null,
+              date: '2026-02-10',
+              releaseDate: '2026-02-10',
+              productionDate: null,
+              duration: 900,
+              sourceUrls: [],
+              performerNames: ['Jane Doe'],
+            },
+          ],
+        };
+      });
+
+    const feed = await multiCatalogService.getScenesFeed(1, 24, 'DATE', 'DESC');
+
+    expect(feed.items).toHaveLength(2);
+    expect(feed.items[0]).toMatchObject({
+      id: 'stashdb-shared-1',
+      source: 'STASHDB',
+      sources: ['STASHDB', 'FANSDB', 'TPDB'],
+      requestable: true,
+    });
+    expect(feed.items[1]).toMatchObject({
+      id: 'tpdb:9002',
+      source: 'TPDB',
+      sources: ['TPDB'],
+      status: { state: 'AVAILABLE' },
+      requestable: false,
+    });
+
+    const filteredFeed = await multiCatalogService.getScenesFeed(
+      1,
+      24,
+      'DATE',
+      'DESC',
+      [],
+      'OR',
+      undefined,
+      [],
+      [],
+      'OR',
+      'TPDB',
+    );
+    expect(filteredFeed.items.every((item) => item.source === 'TPDB')).toBe(
+      true,
+    );
+    expect(filteredFeed.items[0].id).toBe('tpdb:9001');
+    expect(filteredFeed.items[0].requestable).toBe(false);
+  });
+
+  it('loads fansdb and tpdb scene details without Whisparr lookup and stores tpdb studio favorites locally', async () => {
+    const tpdbAdapter = {
+      getSceneById: jest.fn().mockResolvedValue({
+        id: '9002',
+        title: 'TPDB Exclusive Scene',
+        details: 'TPDB details',
+        imageUrl: 'http://tpdb/exclusive.jpg',
+        images: [],
+        studioId: '71',
+        studioIsFavorite: false,
+        studioCanFavoriteNetwork: false,
+        studioName: 'TPDB Studio',
+        studioImageUrl: null,
+        releaseDate: '2026-02-09',
+        duration: 800,
+        tags: [{ id: '5', name: 'Tag', description: null, aliases: [] }],
+        performers: [{ id: '12', name: 'Jane Doe', imageUrl: null }],
+        sourceUrls: [],
+      }),
+    };
+    const catalogFavorite = {
+      findUnique: jest.fn().mockResolvedValue(null),
+      createMany: jest.fn().mockResolvedValue({ count: 1 }),
+      deleteMany: jest.fn().mockResolvedValue({ count: 1 }),
+    };
+    const providers = [
+      {
+        integrationType: 'STASHDB',
+        providerKey: 'STASHDB',
+        label: 'StashDB',
+        baseUrl: stashdbIntegration.baseUrl,
+        apiKey: stashdbIntegration.apiKey,
+      },
+      {
+        integrationType: 'FANSDB',
+        providerKey: 'FANSDB',
+        label: 'FansDB',
+        baseUrl: 'http://fansdb.local/graphql',
+        apiKey: 'fansdb-key',
+      },
+      {
+        integrationType: 'TPDB',
+        providerKey: 'TPDB',
+        label: 'ThePornDB',
+        baseUrl: 'https://api.theporndb.net',
+        apiKey: 'tpdb-key',
+      },
+    ];
+    const multiCatalogService = new ScenesService(
+      integrationsService,
+      {
+        getConfiguredCatalogProvider: jest.fn().mockResolvedValue(providers[0]),
+        getCatalogProviderByKey: jest.fn(async (key: string) =>
+          providers.find((p) => p.providerKey === key),
+        ),
+      } as unknown as CatalogProviderService,
+      stashdbAdapter,
+      sceneStatusService,
+      stashAdapter,
+      whisparrAdapter,
+      {
+        studioNetworkFavorite,
+        catalogFavorite,
+      } as unknown as PrismaService,
+      tpdbAdapter as any,
+    );
+
+    stashdbAdapter.getSceneById = jest.fn().mockResolvedValue({
+      ...sceneDetails,
+      id: 'fans-42',
+      title: 'FansDB Scene',
+    });
+    stashAdapter.findScenesByStashId = jest.fn().mockResolvedValue([
+      {
+        id: '99',
+        title: 'Local Stash Copy',
+      },
+    ]);
+
+    const fansdbScene = await multiCatalogService.getSceneById('fansdb:fans-42');
+    expect(fansdbScene).toMatchObject({
+      id: 'fansdb:fans-42',
+      source: 'FANSDB',
+      whisparrRequestable: false,
+      whisparr: null,
+      status: { state: 'AVAILABLE' },
+    });
+    expect(fansdbScene.whisparrUnavailableReason).toContain('StashDB');
+    expect(whisparrAdapter.findMovieByStashId).not.toHaveBeenCalled();
+
+    const tpdbScene = await multiCatalogService.getSceneById('tpdb:9002');
+    expect(tpdbScene).toMatchObject({
+      id: 'tpdb:9002',
+      studioId: 'tpdb:71',
+      source: 'TPDB',
+      whisparrRequestable: false,
+      whisparr: null,
+      status: { state: 'AVAILABLE' },
+    });
+    expect(tpdbScene.performers[0].id).toBe('tpdb:12');
+    expect(whisparrAdapter.findMovieByStashId).not.toHaveBeenCalled();
+
+    await expect(
+      multiCatalogService.favoriteStudio('tpdb:71', true),
+    ).resolves.toEqual({ favorited: true, alreadyFavorited: false });
+    expect(catalogFavorite.createMany).toHaveBeenCalledWith({
+      data: [{ provider: 'TPDB', entityType: 'STUDIO', entityId: '71' }],
+      skipDuplicates: true,
+    });
+    expect(stashdbAdapter.favoriteStudio).not.toHaveBeenCalled();
+  });
 });

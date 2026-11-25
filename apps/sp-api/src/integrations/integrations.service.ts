@@ -3,6 +3,7 @@ import {
   ConflictException,
   Injectable,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import {
   IntegrationConfig,
@@ -18,6 +19,7 @@ import {
   StashdbAdapter,
   StashdbAdapterBaseConfig,
 } from '../providers/stashdb/stashdb.adapter';
+import { TpdbAdapter } from '../providers/tpdb/tpdb.adapter';
 import {
   WhisparrAdapter,
   WhisparrAdapterBaseConfig,
@@ -25,11 +27,13 @@ import {
 import {
   CATALOG_PROVIDER_KEYS,
   type CatalogProviderIntegrationType,
+  buildAdditionalCatalogProviderConfig,
   buildCatalogProviderSelectionConfig,
   configuredCatalogProviderTypeFromIntegrations,
   getCatalogProviderLabel,
   instanceCatalogProviderTypeFromIntegrations,
   isCatalogProviderIntegrationType,
+  isPrimaryCatalogProviderKey,
 } from '../providers/catalog/catalog-provider.util';
 import { PrismaService } from '../prisma/prisma.service';
 import { RuntimeHealthService } from '../runtime-health/runtime-health.service';
@@ -67,6 +71,7 @@ export class IntegrationsService {
     private readonly stashdbAdapter: StashdbAdapter,
     private readonly whisparrAdapter: WhisparrAdapter,
     private readonly runtimeHealthService: RuntimeHealthService,
+    @Optional() private readonly tpdbAdapter?: TpdbAdapter,
   ) {}
 
   findAll(): Promise<IntegrationConfig[]> {
@@ -83,14 +88,32 @@ export class IntegrationsService {
       where: { type },
     });
     const isCatalogProvider = isCatalogProviderIntegrationType(type);
-    const persistedValues = this.resolvePersistedValues(type, dto, existing);
+    const earlyPersisted = this.resolvePersistedValues(
+      type,
+      dto,
+      existing,
+      isCatalogProvider,
+    );
+    const primaryCatalogType = isCatalogProvider
+      ? await this.getInstanceCatalogProviderType()
+      : null;
+    const isPrimaryCatalogProvider =
+      isCatalogProvider &&
+      (primaryCatalogType === type ||
+        (primaryCatalogType === null && isPrimaryCatalogProviderKey(type)));
+    const isAdditionalCatalogProvider =
+      isCatalogProvider && !isPrimaryCatalogProvider;
+    const persistedValues = isAdditionalCatalogProvider
+      ? this.resolvePersistedValues(type, dto, existing, false)
+      : earlyPersisted;
     const presentationOnly =
       existing &&
       (dto.browserUrl !== undefined ||
         dto.defaultRootFolderPath !== undefined ||
         dto.defaultQualityProfileId !== undefined) &&
       !this.connectionDetailsChanged(existing, persistedValues) &&
-      (isCatalogProvider || existing.enabled === persistedValues.enabled) &&
+      (isPrimaryCatalogProvider ||
+        existing.enabled === persistedValues.enabled) &&
       existing.name === persistedValues.name;
     if (presentationOnly) {
       return this.prisma.integrationConfig.update({
@@ -109,8 +132,10 @@ export class IntegrationsService {
       configured,
     );
 
-    if (isCatalogProvider) {
-      await this.assertCatalogProviderSaveAllowed(type, configured);
+    if (isPrimaryCatalogProvider && primaryCatalogType === type && !configured) {
+      throw new ConflictException(
+        `This Stasharr instance is configured for ${getCatalogProviderLabel(type)}. Reset catalog setup before clearing or changing the catalog provider.`,
+      );
     }
 
     const healthState = this.resolveSavedHealthState(
@@ -118,9 +143,12 @@ export class IntegrationsService {
       persistedValues,
       configured,
     );
-    const selectionConfig =
-      isCatalogProvider && configured
+    const selectionConfig = isPrimaryCatalogProvider
+      ? configured
         ? this.catalogProviderSelectionConfig()
+        : undefined
+      : isAdditionalCatalogProvider
+        ? this.additionalCatalogProviderConfig()
         : undefined;
     const updateData = {
       ...persistedValues,
@@ -142,29 +170,12 @@ export class IntegrationsService {
       create: createData,
     } satisfies Prisma.IntegrationConfigUpsertArgs;
 
-    if (isCatalogProvider && configured) {
-      const [, integration] = await this.prisma.$transaction([
-        this.prisma.integrationConfig.updateMany({
-          where: {
-            type: {
-              in: this.otherCatalogProviderTypes(type),
-            },
-          },
-          data: this.resetPayload(),
-        }),
-        this.prisma.integrationConfig.upsert(upsertArgs),
-      ]);
-
-      if (runtimeHealthInvalidated) {
-        await this.clearRuntimeHealth(type);
-      }
-
-      return integration;
-    }
-
     const integration = await this.prisma.integrationConfig.upsert(upsertArgs);
 
-    if (runtimeHealthInvalidated) {
+    if (
+      runtimeHealthInvalidated &&
+      (!isCatalogProvider || isPrimaryCatalogProvider)
+    ) {
       await this.clearRuntimeHealth(type);
     }
 
@@ -209,17 +220,29 @@ export class IntegrationsService {
     type: IntegrationType,
     dto: UpdateIntegrationDto,
   ): Promise<TestedIntegrationConfig> {
-    if (isCatalogProviderIntegrationType(type)) {
-      await this.assertCatalogProviderMutationAllowed(type);
-    }
+    const isCatalogProvider = isCatalogProviderIntegrationType(type);
+    const primaryCatalogType = isCatalogProvider
+      ? await this.getInstanceCatalogProviderType()
+      : null;
+    const isPrimaryCatalogProvider =
+      isCatalogProvider &&
+      (primaryCatalogType === type ||
+        (primaryCatalogType === null && isPrimaryCatalogProviderKey(type)));
 
     const existing = await this.prisma.integrationConfig.findUnique({
       where: { type },
     });
-    const persistedValues = this.resolvePersistedValues(type, dto, existing);
-    const selectionConfig = isCatalogProviderIntegrationType(type)
+    const persistedValues = this.resolvePersistedValues(
+      type,
+      dto,
+      existing,
+      isPrimaryCatalogProvider,
+    );
+    const selectionConfig = isPrimaryCatalogProvider
       ? this.catalogProviderSelectionConfig()
-      : undefined;
+      : isCatalogProvider
+        ? this.additionalCatalogProviderConfig()
+        : undefined;
     const configChanged = this.connectionDetailsChanged(
       existing,
       persistedValues,
@@ -236,6 +259,12 @@ export class IntegrationsService {
         case IntegrationType.STASHDB:
         case IntegrationType.FANSDB:
           await this.stashdbAdapter.testConnection(config);
+          break;
+        case IntegrationType.TPDB:
+          if (!this.tpdbAdapter) {
+            throw new BadRequestException('ThePornDB adapter is unavailable.');
+          }
+          await this.tpdbAdapter.testConnection(config);
           break;
         case IntegrationType.WHISPARR:
           await this.whisparrAdapter.testConnection(config);
@@ -254,7 +283,9 @@ export class IntegrationsService {
         },
         selectionConfig,
       )) as TestedIntegrationConfig;
-      await this.runtimeHealthService.recordManualRecovery(runtimeService);
+      if (!isCatalogProvider || isPrimaryCatalogProvider) {
+        await this.runtimeHealthService.recordManualRecovery(runtimeService);
+      }
       return integration;
     } catch (error) {
       const message = this.resolveErrorMessage(error);
@@ -273,7 +304,7 @@ export class IntegrationsService {
         selectionConfig,
       )) as TestedIntegrationConfig;
 
-      if (configChanged) {
+      if (configChanged && (!isCatalogProvider || isPrimaryCatalogProvider)) {
         await this.runtimeHealthService.clearService(runtimeService);
       }
 
@@ -282,28 +313,9 @@ export class IntegrationsService {
   }
 
   async reset(type: IntegrationType): Promise<IntegrationConfig> {
-    if (isCatalogProviderIntegrationType(type)) {
-      const resetRecords = await this.prisma.$transaction(
-        CATALOG_PROVIDER_KEYS.map((providerType) =>
-          this.prisma.integrationConfig.upsert({
-            where: { type: providerType },
-            update: this.resetPayload(),
-            create: {
-              type: providerType,
-              ...this.resetPayload(),
-            },
-          }),
-        ),
-      );
-
-      const resetIntegration = resetRecords.find(
-        (integration) => integration.type === type,
-      );
-      if (resetIntegration) {
-        await this.clearRuntimeHealth(type);
-        return resetIntegration;
-      }
-    }
+    const isCatalogProvider = isCatalogProviderIntegrationType(type);
+    const wasPrimaryCatalog =
+      isCatalogProvider && (await this.getInstanceCatalogProviderType()) === type;
 
     const integration = await this.prisma.integrationConfig.upsert({
       where: { type },
@@ -314,7 +326,9 @@ export class IntegrationsService {
       },
     });
 
-    await this.clearRuntimeHealth(type);
+    if (!isCatalogProvider || wasPrimaryCatalog) {
+      await this.clearRuntimeHealth(type);
+    }
 
     return integration;
   }
@@ -377,56 +391,6 @@ export class IntegrationsService {
     };
   }
 
-  private async assertCatalogProviderSaveAllowed(
-    type: CatalogProviderIntegrationType,
-    nextConfigured: boolean,
-  ): Promise<void> {
-    const configuredType =
-      await this.assertCatalogProviderMutationAllowed(type);
-
-    if (!configuredType) {
-      return;
-    }
-
-    if (configuredType !== type) {
-      throw new ConflictException(
-        `This Stasharr instance is configured for ${getCatalogProviderLabel(configuredType)}. Reset catalog setup before configuring ${getCatalogProviderLabel(type)}.`,
-      );
-    }
-
-    if (!nextConfigured) {
-      throw new ConflictException(
-        `This Stasharr instance is configured for ${getCatalogProviderLabel(type)}. Reset catalog setup before clearing or changing the catalog provider.`,
-      );
-    }
-  }
-
-  private async assertCatalogProviderMutationAllowed(
-    type: CatalogProviderIntegrationType,
-  ): Promise<CatalogProviderIntegrationType | null> {
-    const configuredType = await this.getInstanceCatalogProviderType();
-
-    if (!configuredType) {
-      return null;
-    }
-
-    if (configuredType !== type) {
-      throw new ConflictException(
-        `This Stasharr instance is configured for ${getCatalogProviderLabel(configuredType)}. Reset catalog setup before configuring ${getCatalogProviderLabel(type)}.`,
-      );
-    }
-
-    return configuredType;
-  }
-
-  private otherCatalogProviderTypes(
-    type: CatalogProviderIntegrationType,
-  ): CatalogProviderIntegrationType[] {
-    return CATALOG_PROVIDER_KEYS.filter(
-      (providerType) => providerType !== type,
-    );
-  }
-
   private resolveTestConfig(
     values: PersistedIntegrationValues,
   ):
@@ -450,6 +414,7 @@ export class IntegrationsService {
     type: IntegrationType,
     dto: UpdateIntegrationDto,
     existing: IntegrationConfig | null,
+    forceEnabled = false,
   ): PersistedIntegrationValues {
     if (
       type !== IntegrationType.WHISPARR &&
@@ -498,7 +463,7 @@ export class IntegrationsService {
       );
     }
     return {
-      enabled: isCatalogProviderIntegrationType(type)
+      enabled: forceEnabled
         ? true
         : (dto.enabled ?? existing?.enabled ?? true),
       name: this.mergeNormalizedInput(existing?.name, dto.name),
@@ -555,25 +520,6 @@ export class IntegrationsService {
       update: updateData,
       create: createData,
     } satisfies Prisma.IntegrationConfigUpsertArgs;
-
-    if (
-      isCatalogProviderIntegrationType(type) &&
-      this.hasSavedConfig(type, state)
-    ) {
-      const [, integration] = await this.prisma.$transaction([
-        this.prisma.integrationConfig.updateMany({
-          where: {
-            type: {
-              in: this.otherCatalogProviderTypes(type),
-            },
-          },
-          data: this.resetPayload(),
-        }),
-        this.prisma.integrationConfig.upsert(upsertArgs),
-      ]);
-
-      return integration as IntegrationConfig;
-    }
 
     return this.prisma.integrationConfig.upsert(upsertArgs);
   }
@@ -654,6 +600,13 @@ export class IntegrationsService {
           config as StashdbAdapterBaseConfig,
         );
         return;
+      case IntegrationType.TPDB:
+        if (this.tpdbAdapter) {
+          await this.tpdbAdapter.testConnection(
+            config as StashdbAdapterBaseConfig,
+          );
+        }
+        return;
       case IntegrationType.WHISPARR:
         await this.whisparrAdapter.probeConnection(
           config as WhisparrAdapterBaseConfig,
@@ -670,6 +623,10 @@ export class IntegrationsService {
   }
 
   private async getInstanceCatalogProviderType(): Promise<CatalogProviderIntegrationType | null> {
+    if (typeof this.prisma.integrationConfig.findMany !== 'function') {
+      return null;
+    }
+
     const catalogIntegrations = await this.prisma.integrationConfig.findMany({
       where: {
         type: {
@@ -684,6 +641,10 @@ export class IntegrationsService {
 
   private catalogProviderSelectionConfig(): Prisma.InputJsonValue {
     return buildCatalogProviderSelectionConfig() as Prisma.InputJsonValue;
+  }
+
+  private additionalCatalogProviderConfig(): Prisma.InputJsonValue {
+    return buildAdditionalCatalogProviderConfig() as Prisma.InputJsonValue;
   }
 
   private normalizeInput(value: string | null | undefined): string | null {

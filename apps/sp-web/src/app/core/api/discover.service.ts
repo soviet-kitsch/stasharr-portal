@@ -1,6 +1,7 @@
 import { HttpClient, HttpParams } from '@angular/common/http';
 import { Injectable, inject } from '@angular/core';
 import { Observable } from 'rxjs';
+import { type CatalogProviderType } from './integrations.types';
 import {
   DiscoverResponse,
   PerformerDetails,
@@ -42,6 +43,7 @@ export class DiscoverService {
     studioIds?: string[],
     performerIds?: string[],
     performerMode?: SceneTagMatchMode,
+    source?: CatalogProviderType,
   ): Observable<ScenesFeedResponse> {
     let params = new HttpParams().set('page', page.toString()).set('perPage', perPage.toString());
 
@@ -67,6 +69,9 @@ export class DiscoverService {
     if (performerIds?.length) {
       params = params.set('performerIds', performerIds.join(','));
       if (performerMode) params = params.set('performerMode', performerMode);
+    }
+    if (source) {
+      params = params.set('source', source);
     }
     return this.http.get<ScenesFeedResponse>('/api/scenes', { params });
   }
@@ -111,6 +116,7 @@ export class DiscoverService {
       direction?: SortDirection;
       favoritesOnly?: boolean;
       studioId?: string;
+      source?: CatalogProviderType;
     },
   ): Observable<PerformerFeedResponse> {
     let params = new HttpParams().set('page', page.toString()).set('perPage', perPage.toString());
@@ -131,6 +137,7 @@ export class DiscoverService {
       params = params.set('favoritesOnly', 'true');
     }
     if (filters?.studioId) params = params.set('studioId', filters.studioId);
+    if (filters?.source) params = params.set('source', filters.source);
     return this.http.get<PerformerFeedResponse>('/api/performers', { params });
   }
 
@@ -160,6 +167,7 @@ export class DiscoverService {
       studioIds?: string[];
       tagIds?: string[];
       onlyFavoriteStudios?: boolean;
+      source?: CatalogProviderType;
     },
   ): Observable<DiscoverResponse> {
     let params = new HttpParams().set('page', page.toString()).set('perPage', perPage.toString());
@@ -178,6 +186,9 @@ export class DiscoverService {
     }
     if (filters?.onlyFavoriteStudios) {
       params = params.set('onlyFavoriteStudios', 'true');
+    }
+    if (filters?.source) {
+      params = params.set('source', filters.source);
     }
 
     return this.http.get<DiscoverResponse>(

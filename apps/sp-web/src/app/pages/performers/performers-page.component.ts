@@ -10,6 +10,7 @@ import {
   OnDestroy,
   OnInit,
   ViewChild,
+  computed,
   inject,
   signal,
 } from '@angular/core';
@@ -34,8 +35,15 @@ import { Select } from 'primeng/select';
 import { ToggleSwitch } from 'primeng/toggleswitch';
 import { ActivatedRoute, Router } from '@angular/router';
 import { DiscoverService } from '../../core/api/discover.service';
+import {
+  ALL_CATALOG_PROVIDER_TYPES,
+  type CatalogProviderType,
+  integrationLabel,
+} from '../../core/api/integrations.types';
+import { SetupStatusStore } from '../../core/api/setup-status.store';
 import { AppNotificationsService } from '../../core/notifications/app-notifications.service';
 import {
+  type CatalogSourceFilter,
   PerformerFeedItem,
   PerformerGender,
   PerformerSort,
@@ -59,6 +67,7 @@ interface PerformersUrlState {
   direction: SortDirection;
   favoritesOnly: boolean;
   studio: StudioChip | null;
+  source: CatalogSourceFilter;
 }
 
 @Component({
@@ -113,6 +122,7 @@ export class PerformersPageComponent implements OnInit, AfterViewInit, OnDestroy
   ];
 
   private readonly discoverService = inject(DiscoverService);
+  private readonly setupStatusStore = inject(SetupStatusStore);
   private readonly notifications = inject(AppNotificationsService);
   private readonly router = inject(Router);
   private readonly route = inject(ActivatedRoute);
@@ -169,6 +179,21 @@ export class PerformersPageComponent implements OnInit, AfterViewInit, OnDestroy
     PerformersPageComponent.DEFAULT_DIRECTION,
   );
   protected readonly favoritesOnly = signal(false);
+  protected readonly selectedSource = signal<CatalogSourceFilter>('ALL');
+  protected readonly availableSources = computed<CatalogProviderType[]>(
+    () => this.setupStatusStore.status()?.catalogProviders ?? [],
+  );
+  protected readonly showSourceFilter = computed(
+    () => this.availableSources().length > 1 || this.selectedSource() !== 'ALL',
+  );
+  protected readonly sourceOptions = computed<
+    Array<{ label: string; value: CatalogSourceFilter }>
+  >(() => [
+    { label: 'All Sources', value: 'ALL' },
+    ...ALL_CATALOG_PROVIDER_TYPES.filter(
+      (type) => this.availableSources().includes(type) || this.selectedSource() === type,
+    ).map((type) => ({ label: integrationLabel(type), value: type })),
+  ]);
   protected readonly selectedStudio = signal<StudioChip | null>(null);
   protected readonly selectedStudioId = signal<string | null>(null);
   protected readonly studioSearchTerm = signal('');
@@ -312,6 +337,37 @@ export class PerformersPageComponent implements OnInit, AfterViewInit, OnDestroy
     this.resetFeedAndReload();
   }
 
+  protected onSourceChanged(nextValue: string): void {
+    const normalized: CatalogSourceFilter = ALL_CATALOG_PROVIDER_TYPES.includes(
+      nextValue as CatalogProviderType,
+    )
+      ? (nextValue as CatalogProviderType)
+      : 'ALL';
+    if (this.selectedSource() === normalized) {
+      return;
+    }
+
+    this.selectedSource.set(normalized);
+    this.syncUrlWithCurrentFilters(false);
+    this.resetFeedAndReload();
+  }
+
+  protected performerSourceLabel(item: PerformerFeedItem): string | null {
+    const sources = item.sources?.length ? item.sources : item.source ? [item.source] : [];
+    const primary = item.source ?? sources[0];
+    if (!primary) {
+      return null;
+    }
+    const showBadge =
+      this.availableSources().length > 1 || primary !== 'STASHDB' || sources.length > 1;
+    if (!showBadge) {
+      return null;
+    }
+    return sources.length > 1
+      ? `${integrationLabel(primary)} +${sources.length - 1}`
+      : integrationLabel(primary);
+  }
+
   protected hasActiveFilters(): boolean {
     return (
       this.nameFilter().trim().length > 0 ||
@@ -319,7 +375,8 @@ export class PerformersPageComponent implements OnInit, AfterViewInit, OnDestroy
       this.selectedSort() !== PerformersPageComponent.DEFAULT_SORT ||
       this.selectedDirection() !== PerformersPageComponent.DEFAULT_DIRECTION ||
       this.favoritesOnly() ||
-      this.selectedStudioId() !== null
+      this.selectedStudioId() !== null ||
+      this.selectedSource() !== 'ALL'
     );
   }
 
@@ -330,6 +387,7 @@ export class PerformersPageComponent implements OnInit, AfterViewInit, OnDestroy
     this.selectedSort.set(PerformersPageComponent.DEFAULT_SORT);
     this.selectedDirection.set(PerformersPageComponent.DEFAULT_DIRECTION);
     this.favoritesOnly.set(false);
+    this.selectedSource.set('ALL');
     this.selectedStudio.set(null);
     this.selectedStudioId.set(null);
     this.onStudioFilterChanged('');
@@ -465,6 +523,9 @@ export class PerformersPageComponent implements OnInit, AfterViewInit, OnDestroy
         direction: this.selectedDirection(),
         favoritesOnly: this.favoritesOnly(),
         studioId: this.selectedStudioId() ?? undefined,
+        ...(this.selectedSource() !== 'ALL'
+          ? { source: this.selectedSource() as CatalogProviderType }
+          : {}),
       })
       .pipe(
         finalize(() => {
@@ -580,6 +641,13 @@ export class PerformersPageComponent implements OnInit, AfterViewInit, OnDestroy
         ? directionParam
         : PerformersPageComponent.DEFAULT_DIRECTION;
 
+    const sourceParam = queryParamMap.get('source')?.trim().toUpperCase();
+    const source: CatalogSourceFilter = ALL_CATALOG_PROVIDER_TYPES.includes(
+      sourceParam as CatalogProviderType,
+    )
+      ? (sourceParam as CatalogProviderType)
+      : 'ALL';
+
     return {
       name,
       gender,
@@ -587,6 +655,7 @@ export class PerformersPageComponent implements OnInit, AfterViewInit, OnDestroy
       direction,
       favoritesOnly,
       studio: this.readStudioState(queryParamMap),
+      source,
     };
   }
 
@@ -597,6 +666,7 @@ export class PerformersPageComponent implements OnInit, AfterViewInit, OnDestroy
       this.selectedSort() !== state.sort ||
       this.selectedDirection() !== state.direction ||
       this.favoritesOnly() !== state.favoritesOnly ||
+      this.selectedSource() !== state.source ||
       JSON.stringify(this.selectedStudio()) !== JSON.stringify(state.studio);
 
     if (!changed) {
@@ -608,6 +678,7 @@ export class PerformersPageComponent implements OnInit, AfterViewInit, OnDestroy
     this.selectedSort.set(state.sort);
     this.selectedDirection.set(state.direction);
     this.favoritesOnly.set(state.favoritesOnly);
+    this.selectedSource.set(state.source);
     this.selectedStudio.set(state.studio);
     this.selectedStudioId.set(state.studio?.id ?? null);
     this.rebuildStudioOptions();
@@ -631,6 +702,7 @@ export class PerformersPageComponent implements OnInit, AfterViewInit, OnDestroy
       fav: this.favoritesOnly() ? '1' : null,
       studio: this.selectedStudioId(),
       studioName: this.selectedStudio()?.label ?? null,
+      source: this.selectedSource() === 'ALL' ? null : this.selectedSource(),
     };
 
     const current = this.route.snapshot.queryParamMap;
@@ -641,7 +713,8 @@ export class PerformersPageComponent implements OnInit, AfterViewInit, OnDestroy
       (current.get('dir') ?? null) === next.dir &&
       (current.get('fav') ?? null) === next.fav &&
       (current.get('studio') ?? null) === next.studio &&
-      (current.get('studioName') ?? null) === next.studioName
+      (current.get('studioName') ?? null) === next.studioName &&
+      (current.get('source') ?? null) === next.source
     ) {
       return;
     }

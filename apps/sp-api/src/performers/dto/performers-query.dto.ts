@@ -9,6 +9,10 @@ import {
   MaxLength,
   Min,
 } from 'class-validator';
+import {
+  CATALOG_PROVIDER_KEYS,
+  type CatalogProviderKey,
+} from '../../providers/catalog/catalog-provider.util';
 
 export const PERFORMER_SORT_VALUES = [
   'NAME',
@@ -98,4 +102,8 @@ export class PerformersQueryDto {
   })
   @IsBoolean()
   favoritesOnly?: boolean;
+
+  @IsOptional()
+  @IsIn(CATALOG_PROVIDER_KEYS)
+  source?: CatalogProviderKey;
 }

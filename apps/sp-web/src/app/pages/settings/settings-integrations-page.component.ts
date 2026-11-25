@@ -9,6 +9,7 @@ import { HealthService } from '../../core/api/health.service';
 import { HealthStatusResponse } from '../../core/api/health.types';
 import { IntegrationsService } from '../../core/api/integrations.service';
 import {
+  ALL_CATALOG_PROVIDER_TYPES,
   CatalogProviderType,
   IntegrationResponse,
   IntegrationType,
@@ -88,11 +89,24 @@ export class SettingsIntegrationsPageComponent implements OnInit {
       });
   }
 
-  private readonly allServiceTypes: IntegrationType[] = ['STASH', 'WHISPARR', 'STASHDB', 'FANSDB'];
+  private readonly allServiceTypes: IntegrationType[] = [
+    'STASH',
+    'WHISPARR',
+    'STASHDB',
+    'FANSDB',
+    'TPDB',
+  ];
 
   protected readonly serviceTypes = computed<IntegrationType[]>(() => {
     const catalogProvider = this.catalogProvider();
     return catalogProvider ? ['STASH', 'WHISPARR', catalogProvider] : ['STASH', 'WHISPARR'];
+  });
+  protected readonly additionalCatalogTypes = computed<CatalogProviderType[]>(() => {
+    const primary = this.catalogProvider();
+    if (!primary) {
+      return [];
+    }
+    return ALL_CATALOG_PROVIDER_TYPES.filter((type) => type !== primary);
   });
   protected readonly serviceTabs = this.serviceTypes;
 
@@ -119,6 +133,7 @@ export class SettingsIntegrationsPageComponent implements OnInit {
     WHISPARR: createIntegrationForm(),
     STASHDB: createIntegrationForm(),
     FANSDB: createIntegrationForm(),
+    TPDB: createIntegrationForm(),
   };
 
   protected readonly integrations = signal<Record<IntegrationType, IntegrationResponse | null>>(
@@ -146,13 +161,24 @@ export class SettingsIntegrationsPageComponent implements OnInit {
     return isCatalogProviderType(type);
   }
 
+  protected isPrimaryCatalogProvider(type: IntegrationType): boolean {
+    return this.isCatalogProvider(type) && this.catalogProvider() === type;
+  }
+
+  protected isAdditionalCatalogProvider(type: IntegrationType): boolean {
+    return this.isCatalogProvider(type) && !this.isPrimaryCatalogProvider(type);
+  }
+
   protected showEnabledToggle(type: IntegrationType): boolean {
-    return !this.isCatalogProvider(type);
+    return !this.isPrimaryCatalogProvider(type);
   }
 
   protected sectionLabel(type: IntegrationType): string {
-    if (this.isCatalogProvider(type)) {
-      return this.catalogProvider() === type ? 'Chosen catalog provider' : 'Catalog provider';
+    if (this.isPrimaryCatalogProvider(type)) {
+      return 'Chosen catalog provider';
+    }
+    if (this.isAdditionalCatalogProvider(type)) {
+      return 'Additional catalog provider';
     }
 
     return 'Required service';
@@ -197,9 +223,17 @@ export class SettingsIntegrationsPageComponent implements OnInit {
   }
 
   protected catalogProviderHelp(type: IntegrationType): string | null {
-    const catalogProvider = this.catalogProvider();
-    if (!this.isCatalogProvider(type) || catalogProvider !== type) {
+    if (!this.isCatalogProvider(type)) {
       return null;
+    }
+
+    if (this.isAdditionalCatalogProvider(type)) {
+      const label = this.labelFor(type);
+      const tpdbHint =
+        type === 'TPDB'
+          ? ' Use https://api.theporndb.net (or https://theporndb.net) with your Bearer API token.'
+          : '';
+      return `Optional secondary catalog merged and deduplicated with your primary catalog. ${label}-only scenes show Stash availability and Search Hydra; Whisparr requests stay StashDB-only.${tpdbHint}`;
     }
 
     switch (this.readinessState(type)) {
@@ -226,7 +260,7 @@ export class SettingsIntegrationsPageComponent implements OnInit {
     const label = this.labelFor(type);
     const state = this.readinessState(type);
 
-    if (this.isCatalogProvider(type)) {
+    if (this.isPrimaryCatalogProvider(type)) {
       switch (state) {
         case 'NOT_SAVED':
           return `${label} is still the chosen catalog provider for this instance, but its saved details are missing. Save & Test to repair it, or reset catalog setup to switch providers.`;
@@ -236,6 +270,22 @@ export class SettingsIntegrationsPageComponent implements OnInit {
           return `${label} is still the chosen catalog provider. Repair the connection details and Save & Test again, or reset catalog setup to switch providers.`;
         case 'READY':
           return `${label} is chosen, locked, and ready for this instance.`;
+      }
+    }
+
+    if (this.isAdditionalCatalogProvider(type)) {
+      switch (state) {
+        case 'NOT_SAVED':
+          return `Optional: configure ${label} to merge additional scenes and performers with your primary catalog.`;
+        case 'SAVED':
+          if (integration && !integration.enabled) {
+            return `${label} is saved but disabled. Enable it to merge ${label} results.`;
+          }
+          return `${label} is saved, but needs Save & Test before it joins discovery feeds.`;
+        case 'TEST_FAILED':
+          return `Repair ${label} connection details and Save & Test again.`;
+        case 'READY':
+          return `${label} is connected, deduplicated, and active alongside your primary catalog.`;
       }
     }
 
@@ -321,13 +371,13 @@ export class SettingsIntegrationsPageComponent implements OnInit {
   }
 
   protected dangerTitle(type: IntegrationType): string {
-    return this.isCatalogProvider(type)
+    return this.isPrimaryCatalogProvider(type)
       ? 'Reset catalog setup'
       : `Reset ${this.labelFor(type)} integration`;
   }
 
   protected dangerSummary(type: IntegrationType): string {
-    return this.isCatalogProvider(type)
+    return this.isPrimaryCatalogProvider(type)
       ? 'Clear the locked catalog provider choice for this instance and return to setup if you need a different provider.'
       : 'Clear the saved configuration and readiness history for this integration.';
   }
@@ -337,7 +387,7 @@ export class SettingsIntegrationsPageComponent implements OnInit {
       return 'Resetting...';
     }
 
-    return this.isCatalogProvider(type)
+    return this.isPrimaryCatalogProvider(type)
       ? 'Reset catalog setup'
       : `Reset ${this.labelFor(type)} Integration`;
   }
@@ -347,19 +397,19 @@ export class SettingsIntegrationsPageComponent implements OnInit {
       return;
     }
 
-    const isCatalogProvider = this.isCatalogProvider(type);
+    const isPrimaryCatalog = this.isPrimaryCatalogProvider(type);
     this.confirmationService.confirm({
       key: 'app-destructive',
-      header: isCatalogProvider
+      header: isPrimaryCatalog
         ? 'Reset Catalog Setup?'
         : `Reset ${this.labelFor(type)} Integration?`,
-      message: isCatalogProvider
+      message: isPrimaryCatalog
         ? `Resetting ${this.labelFor(type)} clears this instance's catalog provider choice. Return to setup to choose StashDB or FansDB again.`
         : 'Reset this integration and clear saved configuration?',
       icon: 'pi pi-exclamation-triangle',
       rejectLabel: 'Cancel',
       rejectButtonStyleClass: 'p-button-text',
-      acceptLabel: isCatalogProvider ? 'Reset catalog setup' : 'Confirm reset',
+      acceptLabel: isPrimaryCatalog ? 'Reset catalog setup' : 'Confirm reset',
       acceptButtonStyleClass: 'p-button-danger',
       accept: () => {
         this.resetIntegration(type);
@@ -393,7 +443,11 @@ export class SettingsIntegrationsPageComponent implements OnInit {
       return;
     }
 
-    const payload = buildIntegrationPayload(type, this.forms[type]);
+    const payload = buildIntegrationPayload(
+      type,
+      this.forms[type],
+      this.isPrimaryCatalogProvider(type),
+    );
     patchActionState(this.saveState, type, {
       running: true,
       success: null,
@@ -447,7 +501,11 @@ export class SettingsIntegrationsPageComponent implements OnInit {
       return;
     }
 
-    const payload = buildIntegrationPayload(type, this.forms[type]);
+    const payload = buildIntegrationPayload(
+      type,
+      this.forms[type],
+      this.isPrimaryCatalogProvider(type),
+    );
     patchActionState(this.saveAndTestState, type, {
       running: true,
       success: null,
@@ -514,6 +572,7 @@ export class SettingsIntegrationsPageComponent implements OnInit {
       error: null,
     });
 
+    const wasPrimaryCatalog = this.isPrimaryCatalogProvider(type);
     this.integrationsService
       .resetIntegration(type)
       .pipe(
@@ -526,14 +585,14 @@ export class SettingsIntegrationsPageComponent implements OnInit {
         next: ({ setupStatus, integrations }) => {
           this.syncSettingsState(setupStatus, integrations);
           this.runtimeHealthService.requestRefresh();
-          if (this.isCatalogProvider(type)) {
+          if (wasPrimaryCatalog) {
             this.notifications.info('Catalog setup was reset');
             void this.router.navigateByUrl('/setup');
           } else {
             this.notifications.info(`${this.labelFor(type)} integration reset`);
           }
           patchActionState(this.resetState, type, {
-            success: this.isCatalogProvider(type)
+            success: wasPrimaryCatalog
               ? 'Catalog setup has been reset.'
               : `${this.labelFor(type)} has been reset.`,
             error: null,
@@ -685,12 +744,16 @@ export class SettingsIntegrationsPageComponent implements OnInit {
   private presentationOnlyChanges(type: IntegrationType): boolean {
     const existing = this.integrations()[type];
     if (!existing) return false;
-    const payload = buildIntegrationPayload(type, this.forms[type]);
+    const payload = buildIntegrationPayload(
+      type,
+      this.forms[type],
+      this.isPrimaryCatalogProvider(type),
+    );
     return (
       !payload.apiKey &&
       (payload.baseUrl ?? null) === existing.baseUrl &&
       (payload.name ?? null) === existing.name &&
-      (isCatalogProviderType(type) || payload.enabled === existing.enabled) &&
+      (this.isPrimaryCatalogProvider(type) || payload.enabled === existing.enabled) &&
       ((payload.browserUrl ?? null) !== (existing.browserUrl ?? null) ||
         (payload.defaultRootFolderPath ?? null) !== (existing.defaultRootFolderPath ?? null) ||
         (payload.defaultQualityProfileId ?? null) !== (existing.defaultQualityProfileId ?? null))

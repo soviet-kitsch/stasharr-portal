@@ -1,8 +1,13 @@
-import { BadRequestException, Injectable } from '@nestjs/common';
+import { BadRequestException, Injectable, Optional } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { CatalogProviderService } from '../providers/catalog/catalog-provider.service';
+import {
+  decodeCatalogEntityId,
+  encodeCatalogEntityId,
+} from '../providers/catalog/catalog-provider.util';
 import { StashdbSortDirection } from '../providers/stashdb/stashdb.adapter';
 import { StashdbAdapter } from '../providers/stashdb/stashdb.adapter';
+import { TpdbAdapter } from '../providers/tpdb/tpdb.adapter';
 import { StudioDetailsDto } from './dto/studio-details.dto';
 import { StudioFeedResponseDto } from './dto/studio-feed-response.dto';
 import { StudioSort } from './dto/studios-query.dto';
@@ -18,6 +23,7 @@ export class StudiosService {
     private readonly catalogProviderService: CatalogProviderService,
     private readonly stashdbAdapter: StashdbAdapter,
     private readonly prisma: PrismaService,
+    @Optional() private readonly tpdbAdapter?: TpdbAdapter,
   ) {}
 
   async getStudiosFeed(
@@ -73,21 +79,88 @@ export class StudiosService {
   }
 
   async getStudioById(studioId: string): Promise<StudioDetailsDto> {
-    const normalizedStudioId = this.normalizeStudioId(studioId);
-
-    const { providerKey, baseUrl, apiKey } =
+    const normalizedInput = this.normalizeStudioId(studioId);
+    const primary =
       await this.catalogProviderService.getConfiguredCatalogProvider();
+    const decoded = decodeCatalogEntityId(normalizedInput, primary.providerKey);
+    const targetProvider =
+      decoded.provider === primary.providerKey
+        ? primary
+        : await this.catalogProviderService.getCatalogProviderByKey(
+            decoded.provider,
+          );
+    const externalId = this.normalizeStudioId(decoded.externalId);
+
+    if (targetProvider.providerKey === 'TPDB') {
+      if (!this.tpdbAdapter) {
+        throw new BadRequestException('ThePornDB adapter is unavailable.');
+      }
+      const [studio, catalogFavorite] = await Promise.all([
+        this.tpdbAdapter.getStudioById(externalId, {
+          baseUrl: targetProvider.baseUrl,
+          apiKey: targetProvider.apiKey,
+        }),
+        this.prisma.catalogFavorite.findUnique({
+          where: {
+            provider_entityType_entityId: {
+              provider: 'TPDB',
+              entityType: 'STUDIO',
+              entityId: externalId,
+            },
+          },
+        }),
+      ]);
+
+      return {
+        id: encodeCatalogEntityId('TPDB', studio.id, primary.providerKey),
+        name: studio.name,
+        aliases: studio.aliases,
+        deleted: studio.deleted,
+        isFavorite: catalogFavorite !== null,
+        isNetworkFavorite: false,
+        createdAt: studio.createdAt,
+        updatedAt: studio.updatedAt,
+        imageUrl: studio.imageUrl,
+        images: studio.images,
+        urls: studio.urls,
+        parentStudio: studio.parentStudio
+          ? {
+              ...studio.parentStudio,
+              id: encodeCatalogEntityId(
+                'TPDB',
+                studio.parentStudio.id,
+                primary.providerKey,
+              ),
+            }
+          : null,
+        childStudios: studio.childStudios.map((child) => ({
+          ...child,
+          id: encodeCatalogEntityId('TPDB', child.id, primary.providerKey),
+        })),
+      };
+    }
+
     const [studio, networkFavorite] = await Promise.all([
-      this.stashdbAdapter.getStudioById(normalizedStudioId, { baseUrl, apiKey }),
+      this.stashdbAdapter.getStudioById(externalId, {
+        baseUrl: targetProvider.baseUrl,
+        apiKey: targetProvider.apiKey,
+      }),
       this.prisma.studioNetworkFavorite.findUnique({
         where: {
-          provider_studioId: { provider: providerKey, studioId: normalizedStudioId },
+          provider_studioId: {
+            provider: targetProvider.providerKey,
+            studioId: externalId,
+          },
         },
       }),
     ]);
 
     return {
-      id: studio.id,
+      id: encodeCatalogEntityId(
+        targetProvider.providerKey,
+        studio.id,
+        primary.providerKey,
+      ),
       name: studio.name,
       aliases: studio.aliases,
       deleted: studio.deleted,
@@ -98,8 +171,24 @@ export class StudiosService {
       imageUrl: studio.imageUrl,
       images: studio.images,
       urls: studio.urls,
-      parentStudio: studio.parentStudio,
-      childStudios: studio.childStudios,
+      parentStudio: studio.parentStudio
+        ? {
+            ...studio.parentStudio,
+            id: encodeCatalogEntityId(
+              targetProvider.providerKey,
+              studio.parentStudio.id,
+              primary.providerKey,
+            ),
+          }
+        : null,
+      childStudios: studio.childStudios.map((child) => ({
+        ...child,
+        id: encodeCatalogEntityId(
+          targetProvider.providerKey,
+          child.id,
+          primary.providerKey,
+        ),
+      })),
     };
   }
 
@@ -107,15 +196,30 @@ export class StudiosService {
     studioId: string,
     favorite: boolean,
   ): Promise<{ favorited: boolean }> {
-    const normalizedStudioId = this.normalizeStudioId(studioId);
-    const { providerKey, baseUrl, apiKey } =
+    const normalizedInput = this.normalizeStudioId(studioId);
+    const primary =
       await this.catalogProviderService.getConfiguredCatalogProvider();
-    const key = { provider: providerKey, studioId: normalizedStudioId };
+    const decoded = decodeCatalogEntityId(normalizedInput, primary.providerKey);
+    const targetProvider =
+      decoded.provider === primary.providerKey
+        ? primary
+        : await this.catalogProviderService.getCatalogProviderByKey(
+            decoded.provider,
+          );
+    const externalId = this.normalizeStudioId(decoded.externalId);
+
+    if (targetProvider.providerKey === 'TPDB') {
+      throw new BadRequestException(
+        'Studio network favorites are not supported for ThePornDB.',
+      );
+    }
+
+    const key = { provider: targetProvider.providerKey, studioId: externalId };
 
     if (favorite) {
-      const studio = await this.stashdbAdapter.getStudioById(normalizedStudioId, {
-        baseUrl,
-        apiKey,
+      const studio = await this.stashdbAdapter.getStudioById(externalId, {
+        baseUrl: targetProvider.baseUrl,
+        apiKey: targetProvider.apiKey,
       });
       if (studio.deleted || !studio.childStudios.some((child) => !child.deleted)) {
         throw new BadRequestException(

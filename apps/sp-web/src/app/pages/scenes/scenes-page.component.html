@@ -180,6 +180,22 @@
           panelStyleClass="app-overlay-panel"
         />
       </label>
+
+      @if (showSourceFilter()) {
+        <label class="control-field">
+          <span>Catalog Source</span>
+          <p-select
+            inputId="scenes-source"
+            [ngModel]="selectedSource()"
+            (ngModelChange)="onSourceChanged($event)"
+            [options]="sourceOptions()"
+            optionLabel="label"
+            optionValue="value"
+            [appendTo]="'body'"
+            panelStyleClass="app-overlay-panel"
+          />
+        </label>
+      }
     </div>
 
     <p class="controls-note">
@@ -227,6 +243,7 @@
         <app-scene-card
           [item]="item"
           [requestable]="isRequestable(item)"
+          [topBadges]="sceneCardBadges(item)"
           [sceneQueryParams]="{ returnTo: currentRouteUrl() }"
           studioBadgeRoute="scenes"
           (request)="openRequestModal($event)"

@@ -35,6 +35,12 @@ import { ProgressSpinner } from 'primeng/progressspinner';
 import { Select } from 'primeng/select';
 import { DiscoverService } from '../../core/api/discover.service';
 import {
+  ALL_CATALOG_PROVIDER_TYPES,
+  type CatalogProviderType,
+  integrationLabel,
+} from '../../core/api/integrations.types';
+import {
+  type CatalogSourceFilter,
   PerformerStudioOption,
   SceneFavoritesFilter,
   SceneFeedSort,
@@ -47,7 +53,10 @@ import {
 } from '../../core/api/discover.types';
 import { RuntimeHealthService } from '../../core/api/runtime-health.service';
 import { SetupStatusStore } from '../../core/api/setup-status.store';
-import { SceneCardComponent } from '../../shared/scene-card/scene-card.component';
+import {
+  type SceneCardBadge,
+  SceneCardComponent,
+} from '../../shared/scene-card/scene-card.component';
 import { SceneRequestModalComponent } from '../../shared/scene-request-modal/scene-request-modal.component';
 import {
   buildReadinessPageAlert,
@@ -186,6 +195,21 @@ export class ScenesPageComponent implements OnInit, AfterViewInit, OnDestroy {
   protected readonly selectedFavorites = signal<FavoritesFilterOption>(
     ScenesPageComponent.DEFAULT_FAVORITES,
   );
+  protected readonly selectedSource = signal<CatalogSourceFilter>('ALL');
+  protected readonly availableSources = computed<CatalogProviderType[]>(
+    () => this.setupStatusStore.status()?.catalogProviders ?? [],
+  );
+  protected readonly showSourceFilter = computed(
+    () => this.availableSources().length > 1 || this.selectedSource() !== 'ALL',
+  );
+  protected readonly sourceOptions = computed<
+    Array<{ label: string; value: CatalogSourceFilter }>
+  >(() => [
+    { label: 'All Sources', value: 'ALL' },
+    ...ALL_CATALOG_PROVIDER_TYPES.filter(
+      (type) => this.availableSources().includes(type) || this.selectedSource() === type,
+    ).map((type) => ({ label: integrationLabel(type), value: type })),
+  ]);
   protected readonly selectedPerformerMode = signal<SceneTagMatchMode>('OR');
   protected readonly performerMatchOptions = [
     { label: 'Any performer (OR)', value: 'OR' },
@@ -267,6 +291,36 @@ export class ScenesPageComponent implements OnInit, AfterViewInit, OnDestroy {
     return item.requestable && isSceneStatusRequestable(item.status);
   }
 
+  protected sceneCardBadges(item: SceneExplorerItem): SceneCardBadge[] {
+    const sources = item.sources?.length ? item.sources : [item.source];
+    const showBadge =
+      this.availableSources().length > 1 || item.source !== 'STASHDB' || sources.length > 1;
+    if (!showBadge) {
+      return [];
+    }
+
+    const label =
+      sources.length > 1
+        ? `${integrationLabel(item.source)} +${sources.length - 1}`
+        : integrationLabel(item.source);
+    return [{ label }];
+  }
+
+  protected onSourceChanged(nextValue: string): void {
+    const normalized: CatalogSourceFilter = ALL_CATALOG_PROVIDER_TYPES.includes(
+      nextValue as CatalogProviderType,
+    )
+      ? (nextValue as CatalogProviderType)
+      : 'ALL';
+    if (this.selectedSource() === normalized) {
+      return;
+    }
+
+    this.selectedSource.set(normalized);
+    this.syncUrlWithCurrentFilters(false);
+    this.resetFeedAndReload();
+  }
+
   protected openRequestModal(item: SceneRequestContext): void {
     this.requestContext.set(item);
     this.requestModalOpen.set(true);
@@ -342,6 +396,7 @@ export class ScenesPageComponent implements OnInit, AfterViewInit, OnDestroy {
       this.selectedSort() !== ScenesPageComponent.DEFAULT_SORT ||
       this.selectedDirection() !== ScenesPageComponent.DEFAULT_DIRECTION ||
       this.selectedFavorites() !== ScenesPageComponent.DEFAULT_FAVORITES ||
+      this.selectedSource() !== 'ALL' ||
       this.selectedTagMode() !== ScenesPageComponent.DEFAULT_TAG_MODE ||
       this.selectedPerformerMode() !== 'OR' ||
       this.selectedTags().length > 0 ||
@@ -358,6 +413,7 @@ export class ScenesPageComponent implements OnInit, AfterViewInit, OnDestroy {
     this.selectedSort.set(ScenesPageComponent.DEFAULT_SORT);
     this.selectedDirection.set(ScenesPageComponent.DEFAULT_DIRECTION);
     this.selectedFavorites.set(ScenesPageComponent.DEFAULT_FAVORITES);
+    this.selectedSource.set('ALL');
     this.selectedTagMode.set(ScenesPageComponent.DEFAULT_TAG_MODE);
     this.selectedPerformers.set([]);
     this.selectedPerformerMode.set('OR');
@@ -582,19 +638,39 @@ export class ScenesPageComponent implements OnInit, AfterViewInit, OnDestroy {
       this.loadMoreError.set(null);
     }
 
-    this.discoverService
-      .getScenesFeed(
-        nextPage,
-        ScenesPageComponent.PAGE_SIZE,
-        this.selectedSort(),
-        this.selectedDirection(),
-        this.selectedTagIds(),
-        this.selectedTagMode(),
-        this.selectedFavoritesFilter(),
-        this.selectedStudioIds(),
-        this.selectedPerformers().map((performer) => performer.id),
-        ...(this.selectedPerformerMode() === 'AND' ? ['AND' as const] : []),
-      )
+    const selectedSource =
+      this.selectedSource() === 'ALL'
+        ? undefined
+        : (this.selectedSource() as CatalogProviderType);
+    const performerIds = this.selectedPerformers().map((performer) => performer.id);
+    const performerMode = this.selectedPerformerMode();
+    const request$ = selectedSource
+      ? this.discoverService.getScenesFeed(
+          nextPage,
+          ScenesPageComponent.PAGE_SIZE,
+          this.selectedSort(),
+          this.selectedDirection(),
+          this.selectedTagIds(),
+          this.selectedTagMode(),
+          this.selectedFavoritesFilter(),
+          this.selectedStudioIds(),
+          performerIds,
+          performerMode,
+          selectedSource,
+        )
+      : this.discoverService.getScenesFeed(
+          nextPage,
+          ScenesPageComponent.PAGE_SIZE,
+          this.selectedSort(),
+          this.selectedDirection(),
+          this.selectedTagIds(),
+          this.selectedTagMode(),
+          this.selectedFavoritesFilter(),
+          this.selectedStudioIds(),
+          performerIds,
+          ...(performerMode === 'AND' ? (['AND'] as const) : ([] as const)),
+        );
+    request$
       .pipe(
         finalize(() => {
           this.inFlight.set(false);
@@ -728,6 +804,7 @@ export class ScenesPageComponent implements OnInit, AfterViewInit, OnDestroy {
     sort: SceneFeedSort;
     direction: SortDirection;
     favorites: FavoritesFilterOption;
+    source: CatalogSourceFilter;
     mode: SceneTagMatchMode;
     tagIds: string[];
     tagNamesById: Map<string, string>;
@@ -736,6 +813,12 @@ export class ScenesPageComponent implements OnInit, AfterViewInit, OnDestroy {
     performers: PerformerSelection[];
     performerMode: SceneTagMatchMode;
   } {
+    const sourceParam = queryParamMap.get('source')?.trim().toUpperCase();
+    const source: CatalogSourceFilter = ALL_CATALOG_PROVIDER_TYPES.includes(
+      sourceParam as CatalogProviderType,
+    )
+      ? (sourceParam as CatalogProviderType)
+      : 'ALL';
     const sortParam = queryParamMap.get('sort');
     const sort: SceneFeedSort =
       sortParam === 'DATE' ||
@@ -820,6 +903,7 @@ export class ScenesPageComponent implements OnInit, AfterViewInit, OnDestroy {
       sort,
       direction,
       favorites,
+      source,
       mode,
       tagIds,
       tagNamesById,
@@ -834,6 +918,7 @@ export class ScenesPageComponent implements OnInit, AfterViewInit, OnDestroy {
     sort: SceneFeedSort;
     direction: SortDirection;
     favorites: FavoritesFilterOption;
+    source: CatalogSourceFilter;
     mode: SceneTagMatchMode;
     tagIds: string[];
     tagNamesById: Map<string, string>;
@@ -850,6 +935,7 @@ export class ScenesPageComponent implements OnInit, AfterViewInit, OnDestroy {
       this.selectedSort() !== state.sort ||
       this.selectedDirection() !== state.direction ||
       this.selectedFavorites() !== state.favorites ||
+      this.selectedSource() !== state.source ||
       this.selectedTagMode() !== state.mode ||
       this.selectedPerformerMode() !== state.performerMode ||
       tagsChanged ||
@@ -865,6 +951,7 @@ export class ScenesPageComponent implements OnInit, AfterViewInit, OnDestroy {
     this.selectedSort.set(state.sort);
     this.selectedDirection.set(state.direction);
     this.selectedFavorites.set(state.favorites);
+    this.selectedSource.set(state.source);
     this.selectedTagMode.set(state.mode);
     this.selectedTagIdsModel.set(state.tagIds);
 
@@ -924,6 +1011,7 @@ export class ScenesPageComponent implements OnInit, AfterViewInit, OnDestroy {
         this.selectedFavorites() === ScenesPageComponent.DEFAULT_FAVORITES
           ? null
           : this.selectedFavorites(),
+      source: this.selectedSource() === 'ALL' ? null : this.selectedSource(),
       availability: null,
       lifecycle: null,
       stashFavPerformers: null,
@@ -970,6 +1058,7 @@ export class ScenesPageComponent implements OnInit, AfterViewInit, OnDestroy {
       (currentSort ?? null) === next.sort &&
       (currentDir ?? null) === next.dir &&
       (currentFav ?? null) === next.fav &&
+      (current.get('source') ?? null) === next.source &&
       (currentAvailability ?? null) === next.availability &&
       (currentLifecycle ?? null) === next.lifecycle &&
       (currentStashFavPerformers ?? null) === next.stashFavPerformers &&

@@ -14,6 +14,7 @@ export interface SceneCardItem extends SceneCardShellItem {
   id: string;
   releaseDate: string | null;
   status?: SceneStatus | null;
+  source?: string;
 }
 
 export type SceneCardVariant = 'default' | 'rail';
@@ -120,7 +121,19 @@ export class SceneCardComponent {
 
   protected footerBadgeText(): string | null {
     const label = this.footerBadgeLabel?.trim() ?? '';
-    return label.length > 0 ? label : null;
+    if (label.length > 0) {
+      return label;
+    }
+
+    if (
+      !this.requestable &&
+      (this.item.source === 'FANSDB' || this.item.source === 'TPDB') &&
+      this.item.status?.state === 'NOT_REQUESTED'
+    ) {
+      return 'Hydra only';
+    }
+
+    return null;
   }
 
   protected footerLinkIsExternal(): boolean {

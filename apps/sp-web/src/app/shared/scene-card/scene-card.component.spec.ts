@@ -168,4 +168,24 @@ describe('SceneCardComponent', () => {
     expect(footerBadge?.textContent?.trim()).toBe('Local only');
     expect(footerStatusBadge).toBeNull();
   });
+
+  it('renders a Hydra only footer pill instead of Request for unrequested non-StashDB scenes', async () => {
+    const { fixture, component } = await renderCard();
+    component.item = buildSceneCardItem({
+      id: 'tpdb:801',
+      source: 'TPDB',
+      status: { state: 'NOT_REQUESTED' },
+    });
+    component.requestable = false;
+
+    fixture.detectChanges();
+    await fixture.whenStable();
+    fixture.detectChanges();
+
+    const requestButton = fixture.nativeElement.querySelector('.request-cta');
+    const footerBadge = fixture.nativeElement.querySelector('.footer-pill') as HTMLElement | null;
+
+    expect(requestButton).toBeNull();
+    expect(footerBadge?.textContent?.trim()).toBe('Hydra only');
+  });
 });

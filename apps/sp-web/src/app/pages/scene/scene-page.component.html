@@ -95,6 +95,9 @@
             @if (formattedDuration(scene.duration); as duration) {
               <span class="meta-chip">{{ duration }}</span>
             }
+            @for (src of sceneSources(scene); track src) {
+              <span class="meta-chip source-chip">{{ sourceBadgeLabel(src) }}</span>
+            }
           </div>
 
           @if (scene.tags.length > 0) {
@@ -114,7 +117,12 @@
             </div>
           }
 
-          @if (hasStashCopy(scene) || hasWhisparrLink(scene) || canRequestScene(scene)) {
+          @if (
+            hasStashCopy(scene) ||
+            hasWhisparrLink(scene) ||
+            canRequestScene(scene) ||
+            isWhisparrBlockedBySource(scene)
+          ) {
             <div class="hero-actions app-action-row">
               @if (hasStashCopy(scene)) {
                 @if (hasMultipleStashCopies(scene)) {
@@ -194,6 +202,30 @@
                   Request in Whisparr
                 </button>
               }
+
+              @if (isWhisparrBlockedBySource(scene)) {
+                <app-hydra-search [sceneId]="scene.id" [sceneTitle]="scene.title" />
+                <span
+                  class="whisparr-disabled-tooltip-host"
+                  [pTooltip]="whisparrUnavailableTooltip(scene)"
+                  tooltipPosition="top"
+                  tooltipEvent="both"
+                  [showDelay]="0"
+                  [hideDelay]="0"
+                  appendTo="body"
+                  [attr.title]="whisparrUnavailableTooltip(scene)"
+                >
+                  <button
+                    pButton
+                    type="button"
+                    class="hero-action-button request-button"
+                    disabled
+                    [attr.aria-label]="'Request in Whisparr unavailable: ' + whisparrUnavailableTooltip(scene)"
+                  >
+                    Request in Whisparr
+                  </button>
+                </span>
+              }
             </div>
           }
 
@@ -207,18 +239,22 @@
     <div class="content-shell app-section-stack">
       <section class="section lifecycle-section app-section-panel">
         <h2>Lifecycle</h2>
-        @if (
-          scene.status.state === 'IMPORT_PENDING' ||
-          (scene.whisparr?.exists && !scene.stash?.exists)
-        ) {
-          <app-import-match-review [sceneId]="scene.id" />
+        @if (isWhisparrRequestableScene(scene)) {
+          @if (
+            scene.status.state === 'IMPORT_PENDING' ||
+            (scene.whisparr?.exists && !scene.stash?.exists)
+          ) {
+            <app-import-match-review [sceneId]="scene.id" />
+          }
+          <app-request-actions
+            [sceneId]="scene.id"
+            [sceneTitle]="scene.title"
+            [tracked]="scene.status.state !== 'NOT_REQUESTED' && scene.status.state !== 'AVAILABLE'"
+            (changed)="onRequestSubmitted(scene.id)"
+          />
+        } @else {
+          <p class="overview-text">{{ whisparrUnavailableTooltip(scene) }}</p>
         }
-        <app-request-actions
-          [sceneId]="scene.id"
-          [sceneTitle]="scene.title"
-          [tracked]="scene.status.state !== 'NOT_REQUESTED' && scene.status.state !== 'AVAILABLE'"
-          (changed)="onRequestSubmitted(scene.id)"
-        />
         <p class="overview-text">{{ lifecycleSummary(scene) }}</p>
 
         <div class="lifecycle-grid">

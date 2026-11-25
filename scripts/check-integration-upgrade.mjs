@@ -7,6 +7,7 @@ import { Client } from "pg";
 const UPGRADE = "20261027170000_integration_browser_defaults";
 const DIAGNOSTICS_UPGRADE = "20261029090000_request_diagnostics";
 const NETWORK_FAVORITES_UPGRADE = "20261113100000_studio_network_favorites";
+const MULTI_CATALOG_UPGRADE = "20261125100000_multi_catalog_providers";
 const NEW_FIELDS = [
   "browserUrl",
   "defaultRootFolderPath",
@@ -68,7 +69,7 @@ try {
   );
   assert.equal(
     migrations.at(-1),
-    NETWORK_FAVORITES_UPGRADE,
+    MULTI_CATALOG_UPGRADE,
     "Review this proof before adding a later migration",
   );
   for (const migration of migrations.filter(
@@ -270,12 +271,48 @@ try {
   assert.deepEqual((await networkFavorites()).rows, [
     { provider: "FANSDB", studioId: "ci-network" },
   ]);
+  stage = "applying multi catalog providers without changing existing records";
+  await database.query(
+    await readFile(
+      path.join(migrationRoot, MULTI_CATALOG_UPGRADE, "migration.sql"),
+      "utf8",
+    ),
+  );
+  assert.deepEqual(await capture(), beforeDiagnostics);
+  assert.deepEqual((await networkFavorites()).rows, [
+    { provider: "FANSDB", studioId: "ci-network" },
+  ]);
+  await database.query(`INSERT INTO "IntegrationConfig"
+    (id,type,enabled,status,"baseUrl","apiKey",config,"lastHealthyAt","updatedAt")
+    VALUES ('ci-tpdb','TPDB',true,'CONFIGURED','https://api.theporndb.net','synthetic-tpdb-key','{"additionalCatalogProvider":true}',NOW(),NOW())`);
+  const tpdbIntegration = await database.query(
+    `SELECT type, status FROM "IntegrationConfig" WHERE id='ci-tpdb'`,
+  );
+  assert.deepEqual(tpdbIntegration.rows, [
+    { type: "TPDB", status: "CONFIGURED" },
+  ]);
+  await database.query(`DELETE FROM "IntegrationConfig" WHERE id='ci-tpdb'`);
+  await database.query(`INSERT INTO "CatalogFavorite" (provider, "entityType", "entityId")
+    VALUES ('TPDB', 'PERFORMER', 'ci-perf'), ('FANSDB', 'PERFORMER', 'ci-perf')`);
+  const duplicateCatalogFavorite = await database.query(`INSERT INTO "CatalogFavorite" (provider, "entityType", "entityId")
+    VALUES ('TPDB', 'PERFORMER', 'ci-perf') ON CONFLICT DO NOTHING`);
+  assert.equal(duplicateCatalogFavorite.rowCount, 0);
+  await database.query(`DELETE FROM "CatalogFavorite"
+    WHERE provider='TPDB' AND "entityType"='PERFORMER' AND "entityId"='ci-perf'`);
+  const remainingCatalogFavorites = await database.query(
+    `SELECT provider, "entityType", "entityId" FROM "CatalogFavorite" ORDER BY provider`,
+  );
+  assert.deepEqual(remainingCatalogFavorites.rows, [
+    { provider: "FANSDB", entityType: "PERFORMER", entityId: "ci-perf" },
+  ]);
   const evidence = {
     sourceCommit: process.env.GITHUB_SHA ?? "local-isolated-check",
     migration: UPGRADE,
     diagnosticsMigration: DIAGNOSTICS_UPGRADE,
     networkFavoritesMigration: NETWORK_FAVORITES_UPGRADE,
     networkFavoritesProviderIsolationPassed: true,
+    multiCatalogProvidersMigration: MULTI_CATALOG_UPGRADE,
+    multiCatalogProvidersPassed: true,
     diagnosticsRecordsPreserved: true,
     diagnosticConcurrencyAndUncertaintyGuardsPassed: true,
     baselineMigrations: migrations.filter((migration) => migration < UPGRADE)

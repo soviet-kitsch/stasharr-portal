@@ -26,6 +26,7 @@ export class ScenesController {
       query.studioIds,
       query.performerIds,
       query.performerMode,
+      query.source,
     );
   }
 

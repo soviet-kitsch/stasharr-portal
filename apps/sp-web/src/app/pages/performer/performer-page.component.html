@@ -93,8 +93,16 @@
             <p class="aliases">Also known as: {{ performer.aliases.join(', ') }}</p>
           }
 
-          @if (performer.deleted || performer.mergedIntoId || performer.mergedIds.length > 0) {
+          @if (
+            performer.deleted ||
+            performer.mergedIntoId ||
+            performer.mergedIds.length > 0 ||
+            performerSourceLabels(performer).length > 0
+          ) {
             <div class="meta-flags">
+              @for (srcLabel of performerSourceLabels(performer); track srcLabel) {
+                <span class="meta-chip source-chip">{{ srcLabel }}</span>
+              }
               @if (performer.deleted) {
                 <span class="meta-chip warning">Marked Deleted</span>
               }
@@ -163,6 +171,22 @@
             <span>Enabled</span>
           </label>
         </label>
+
+        @if (showSourceFilter()) {
+          <label class="control-field app-control-field">
+            <span class="app-control-label">Catalog Source</span>
+            <p-select
+              inputId="performer-scenes-source"
+              [ngModel]="selectedSource()"
+              (ngModelChange)="onSceneSourceChanged($event)"
+              [options]="sourceOptions()"
+              optionLabel="label"
+              optionValue="value"
+              [appendTo]="'body'"
+              panelStyleClass="app-overlay-panel"
+            />
+          </label>
+        }
       </div>
 
       <div class="filter-grid">
@@ -249,6 +273,7 @@
           <app-scene-card
             [item]="item"
             [requestable]="isRequestable(item)"
+            [topBadges]="sceneCardBadges(item)"
             tone="surface"
             [sceneQueryParams]="{ returnTo: currentRouteUrl() }"
             studioBadgeRoute="scenes"

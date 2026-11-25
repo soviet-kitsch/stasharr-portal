@@ -59,6 +59,7 @@ function buildSetupStatus(
       ...(overrides.required ?? {}),
     },
     catalogProvider: overrides.catalogProvider ?? 'STASHDB',
+    ...(overrides.catalogProviders ? { catalogProviders: overrides.catalogProviders } : {}),
   };
 }
 
@@ -288,6 +289,7 @@ describe('ScenesPageComponent', () => {
         studioNames: null,
         performers: null,
         performerNames: null,
+        source: null,
       },
       queryParamsHandling: 'merge',
       replaceUrl: false,
@@ -332,6 +334,7 @@ describe('ScenesPageComponent', () => {
         studioNames: null,
         performers: null,
         performerNames: null,
+        source: null,
       },
       queryParamsHandling: 'merge',
       replaceUrl: true,
@@ -438,5 +441,58 @@ describe('ScenesPageComponent', () => {
     expect(c.selectedPerformers()).toEqual([]);
     queryParamMap$.next(convertToParamMap({ performerMode: 'bad' }));
     expect(c.selectedPerformerMode()).toBe('OR');
+  });
+
+  it('shows Catalog Source selector for multi-provider setups, forwards source changes, and renders non-StashDB scene badges', async () => {
+    const { fixture, discoverService, navigateSpy } = await renderPage(
+      {},
+      {
+        setupStatus: buildSetupStatus({
+          catalogProvider: 'STASHDB',
+          catalogProviders: ['STASHDB', 'FANSDB', 'TPDB'],
+        }),
+        feedResponse: buildFeedResponse([
+          buildScene({
+            id: 'tpdb:777',
+            source: 'TPDB',
+            sources: ['TPDB'],
+            requestable: false,
+            status: { state: 'NOT_REQUESTED' },
+          }),
+        ]),
+      },
+    );
+
+    const component = fixture.componentInstance as any;
+    expect(fixture.nativeElement.querySelector('#scenes-source')).toBeTruthy();
+    expect(fixture.nativeElement.querySelector('.top-badge')?.textContent?.trim()).toBe(
+      'ThePornDB',
+    );
+    expect(fixture.nativeElement.querySelector('.request-cta')).toBeNull();
+    expect(fixture.nativeElement.querySelector('.footer-pill')?.textContent?.trim()).toBe(
+      'Hydra only',
+    );
+
+    component.onSourceChanged('TPDB');
+    fixture.detectChanges();
+    await fixture.whenStable();
+    fixture.detectChanges();
+
+    expect(discoverService.getScenesFeed).toHaveBeenLastCalledWith(
+      1,
+      24,
+      'TRENDING',
+      'DESC',
+      [],
+      'OR',
+      undefined,
+      [],
+      [],
+      'OR',
+      'TPDB',
+    );
+    expect(navigateSpy.mock.lastCall?.[1]?.queryParams).toMatchObject({
+      source: 'TPDB',
+    });
   });
 });

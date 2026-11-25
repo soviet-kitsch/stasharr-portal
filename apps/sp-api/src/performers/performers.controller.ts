@@ -24,6 +24,7 @@ export class PerformersController {
       direction: query.direction,
       favoritesOnly: query.favoritesOnly,
       studioId: query.studioId,
+      source: query.source,
     });
   }
 
@@ -57,6 +58,7 @@ export class PerformersController {
         studioIds: query.studioIds,
         tagIds: query.tagIds,
         onlyFavoriteStudios: query.onlyFavoriteStudios,
+        source: query.source,
       },
     );
   }

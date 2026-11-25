@@ -23,6 +23,11 @@ import { IndexingService } from '../indexing/indexing.service';
 import { IntegrationsService } from '../integrations/integrations.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { CatalogProviderService } from '../providers/catalog/catalog-provider.service';
+import {
+  WHISPARR_STASHDB_ONLY_REASON,
+  decodeCatalogEntityId,
+  isWhisparrRequestableProvider,
+} from '../providers/catalog/catalog-provider.util';
 import { StashdbAdapter } from '../providers/stashdb/stashdb.adapter';
 import { ResumeSceneRequestDto } from './dto/resume-scene-request.dto';
 import {
@@ -53,10 +58,7 @@ export class RequestsService {
   ): Promise<RequestOptionsDto> {
     if (!['single', 'batch', 'resume'].includes(scope))
       throw new BadRequestException('Unsupported request settings scope.');
-    const normalizedStashId = stashId.trim();
-    if (!normalizedStashId) {
-      throw new BadRequestException('Scene stashId is required.');
-    }
+    const normalizedStashId = this.assertWhisparrRequestableId(stashId);
 
     const whisparrConfig = await this.getWhisparrConfig();
     const catalogConfig = await this.getActiveCatalogConfig();
@@ -186,7 +188,7 @@ export class RequestsService {
     dto: SubmitSceneRequestDto | ResumeSceneRequestDto,
     kind: 'REQUEST' | 'RE_REQUEST' = 'REQUEST',
   ): Promise<SubmitSceneRequestResponseDto> {
-    const id = this.normalizeId(stashId);
+    const id = this.assertWhisparrRequestableId(stashId);
     const payload = {
       monitored: dto.monitored,
       rootFolderPath: dto.rootFolderPath,
@@ -993,6 +995,21 @@ export class RequestsService {
       }
     }
     return { results };
+  }
+
+  private assertWhisparrRequestableId(stashId: string): string {
+    const normalized = stashId.trim();
+    if (!normalized) {
+      throw new BadRequestException('Scene stashId is required.');
+    }
+    const decoded = decodeCatalogEntityId(normalized, 'STASHDB');
+    if (decoded.qualified && !isWhisparrRequestableProvider(decoded.provider)) {
+      throw new BadRequestException(WHISPARR_STASHDB_ONLY_REASON);
+    }
+    if (!decoded.externalId) {
+      throw new BadRequestException('Scene stashId is required.');
+    }
+    return decoded.externalId;
   }
 
   private async getWhisparrConfig(): Promise<{

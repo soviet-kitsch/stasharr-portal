@@ -7,6 +7,10 @@ import {
   IsString,
   MaxLength,
 } from 'class-validator';
+import {
+  CATALOG_PROVIDER_KEYS,
+  type CatalogProviderKey,
+} from '../../providers/catalog/catalog-provider.util';
 import { DiscoverQueryDto } from '../../discover/dto/discover-query.dto';
 
 export const SCENE_FEED_SORT_VALUES = [
@@ -102,4 +106,8 @@ export class ScenesQueryDto extends DiscoverQueryDto {
   @IsOptional()
   @IsIn(SCENE_FAVORITES_FILTER_VALUES)
   favorites?: SceneFavoritesFilter;
+
+  @IsOptional()
+  @IsIn(CATALOG_PROVIDER_KEYS)
+  source?: CatalogProviderKey;
 }

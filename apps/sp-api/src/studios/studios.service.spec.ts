@@ -304,4 +304,63 @@ describe('StudiosService', () => {
       NotFoundException,
     );
   });
+
+  it('routes qualified tpdb studio details to tpdbAdapter and rejects tpdb network favorites', async () => {
+    const tpdbAdapter = {
+      getStudioById: jest.fn().mockResolvedValue({
+        id: '99',
+        name: 'TPDB Studio',
+        aliases: [],
+        deleted: false,
+        isFavorite: false,
+        createdAt: null,
+        updatedAt: null,
+        imageUrl: 'http://tpdb/studio.jpg',
+        images: [],
+        urls: [],
+        parentStudio: { id: '12', name: 'TPDB Network' },
+        childStudios: [{ id: '100', name: 'TPDB Child', aliases: [], deleted: false, isFavorite: false, createdAt: null, updatedAt: null, imageUrl: null }],
+      }),
+    };
+    const catalogFavorite = {
+      findUnique: jest.fn().mockResolvedValue({
+        provider: 'TPDB',
+        entityType: 'STUDIO',
+        entityId: '99',
+      }),
+    };
+    const multiCatalogService = new StudiosService(
+      {
+        ...catalogProviderService,
+        getCatalogProviderByKey: jest.fn().mockResolvedValue({
+          integrationType: 'TPDB',
+          providerKey: 'TPDB',
+          label: 'ThePornDB',
+          baseUrl: 'https://api.theporndb.net',
+          apiKey: 'tpdb-key',
+        }),
+      } as unknown as CatalogProviderService,
+      stashdbAdapter,
+      { studioNetworkFavorite, catalogFavorite } as unknown as PrismaService,
+      tpdbAdapter as any,
+    );
+
+    await expect(multiCatalogService.getStudioById('tpdb:99')).resolves.toMatchObject({
+      id: 'tpdb:99',
+      name: 'TPDB Studio',
+      isFavorite: true,
+      isNetworkFavorite: false,
+      parentStudio: { id: 'tpdb:12', name: 'TPDB Network' },
+      childStudios: [expect.objectContaining({ id: 'tpdb:100', name: 'TPDB Child' })],
+    });
+    expect(tpdbAdapter.getStudioById).toHaveBeenCalledWith('99', {
+      baseUrl: 'https://api.theporndb.net',
+      apiKey: 'tpdb-key',
+    });
+
+    await expect(
+      multiCatalogService.setNetworkFavorite('tpdb:99', true),
+    ).rejects.toThrow(BadRequestException);
+    expect(studioNetworkFavorite.createMany).not.toHaveBeenCalled();
+  });
 });

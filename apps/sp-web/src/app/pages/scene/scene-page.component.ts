@@ -6,8 +6,12 @@ import { ButtonDirective } from 'primeng/button';
 import { Message } from 'primeng/message';
 import { ProgressSpinner } from 'primeng/progressspinner';
 import { Select } from 'primeng/select';
+import { Tooltip } from 'primeng/tooltip';
 import { DiscoverService } from '../../core/api/discover.service';
-import { integrationLabel } from '../../core/api/integrations.types';
+import {
+  type CatalogProviderType,
+  integrationLabel,
+} from '../../core/api/integrations.types';
 import {
   FeedStateCache,
   RESTORE_FEED_NAVIGATION_STATE,
@@ -22,6 +26,7 @@ import {
 import { SceneRequestModalComponent } from '../../shared/scene-request-modal/scene-request-modal.component';
 import { SceneStatusBadgeComponent } from '../../shared/scene-status-badge/scene-status-badge.component';
 import { RequestActionsComponent } from '../../shared/request-actions/request-actions.component';
+import { HydraSearchComponent } from '../../shared/request-diagnostics/hydra-search.component';
 import { ImportMatchReviewComponent } from '../../shared/import-match-review/import-match-review.component';
 import {
   StudioFavoriteChange,
@@ -43,11 +48,13 @@ interface SceneLifecycleStep {
     Message,
     ProgressSpinner,
     Select,
+    Tooltip,
     ButtonDirective,
     StudioFavoriteComponent,
     SceneStatusBadgeComponent,
     SceneRequestModalComponent,
     RequestActionsComponent,
+    HydraSearchComponent,
     ImportMatchReviewComponent,
   ],
   templateUrl: './scene-page.component.html',
@@ -237,8 +244,31 @@ export class ScenePageComponent implements OnInit, OnDestroy {
     ];
   }
 
+  protected sceneSources(scene: SceneDetails): CatalogProviderType[] {
+    return scene.sources?.length ? scene.sources : [scene.source];
+  }
+
+  protected sourceBadgeLabel(source: CatalogProviderType): string {
+    return integrationLabel(source);
+  }
+
+  protected isWhisparrRequestableScene(scene: SceneDetails): boolean {
+    return scene.whisparrRequestable ?? scene.source === 'STASHDB';
+  }
+
+  protected isWhisparrBlockedBySource(scene: SceneDetails): boolean {
+    return !this.isWhisparrRequestableScene(scene);
+  }
+
+  protected whisparrUnavailableTooltip(scene: SceneDetails): string {
+    return (
+      scene.whisparrUnavailableReason?.trim() ||
+      'Whisparr v3 only supports StashDB scenes. Use Search Hydra to search indexers directly.'
+    );
+  }
+
   protected canRequestScene(scene: SceneDetails): boolean {
-    return isSceneStatusRequestable(scene.status);
+    return this.isWhisparrRequestableScene(scene) && isSceneStatusRequestable(scene.status);
   }
 
   protected failedRemediationVisible(scene: SceneDetails): boolean {

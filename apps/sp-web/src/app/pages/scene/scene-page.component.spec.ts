@@ -162,4 +162,44 @@ describe('ScenePageComponent', () => {
     );
     expect(logo?.getAttribute('href')).not.toContain('studio.local');
   });
+
+  it('renders source chip, Search Hydra, Stash link, and disabled Whisparr CTA with tooltip for non-StashDB scenes', async () => {
+    const reason = 'Whisparr requests are only available for StashDB scenes.';
+    const scene = buildScene({
+      id: 'tpdb:901',
+      source: 'TPDB',
+      sources: ['TPDB'],
+      whisparrRequestable: false,
+      whisparrUnavailableReason: reason,
+      stash: {
+        exists: true,
+        copies: [
+          {
+            id: '42',
+            title: 'Local Stash Copy',
+            viewUrl: 'http://stash.local/scenes/42',
+          },
+        ],
+      },
+      whisparr: null,
+    });
+
+    const { fixture } = await renderScene(scene);
+    const metaText = fixture.nativeElement.querySelector('.meta-row')?.textContent ?? '';
+    const tooltipHost = fixture.nativeElement.querySelector(
+      '.whisparr-disabled-tooltip-host',
+    ) as HTMLElement | null;
+    const disabledButton = tooltipHost?.querySelector(
+      'button.request-button',
+    ) as HTMLButtonElement | null;
+    const hydraSearch = fixture.nativeElement.querySelector('app-hydra-search');
+    const stashLink = fixture.nativeElement.querySelector('a[href="http://stash.local/scenes/42"]');
+
+    expect(metaText).toContain('ThePornDB');
+    expect(hydraSearch).toBeTruthy();
+    expect(stashLink).toBeTruthy();
+    expect(tooltipHost?.getAttribute('title')).toBe(reason);
+    expect(disabledButton?.disabled).toBe(true);
+    expect(disabledButton?.textContent).toContain('Request in Whisparr');
+  });
 });

@@ -138,20 +138,20 @@ describe('IntegrationsService', () => {
     ]);
   });
 
-  it('resets other catalog providers when saving the chosen catalog integration', async () => {
+  it('saves an additional catalog provider without resetting the chosen primary catalog integration', async () => {
     findMany.mockResolvedValue([
       {
-        type: IntegrationType.FANSDB,
+        type: IntegrationType.STASHDB,
         enabled: true,
         status: IntegrationStatus.CONFIGURED,
-        baseUrl: 'http://fansdb.old/graphql',
+        baseUrl: 'http://stashdb.old/graphql',
         config: buildCatalogProviderSelectionConfig(),
       },
       {
-        type: IntegrationType.STASHDB,
-        enabled: false,
-        status: IntegrationStatus.CONFIGURED,
-        baseUrl: 'http://stashdb.old/graphql',
+        type: IntegrationType.FANSDB,
+        enabled: true,
+        status: IntegrationStatus.NOT_CONFIGURED,
+        baseUrl: null,
         config: null,
       },
     ]);
@@ -160,10 +160,6 @@ describe('IntegrationsService', () => {
       type: IntegrationType.FANSDB,
       enabled: true,
     });
-    updateMany.mockResolvedValue({ count: 1 });
-    transaction.mockImplementation(async (operations: Promise<unknown>[]) =>
-      Promise.all(operations),
-    );
 
     await expect(
       service.upsert(IntegrationType.FANSDB, {
@@ -174,44 +170,19 @@ describe('IntegrationsService', () => {
       enabled: true,
     });
 
-    expect(updateMany).toHaveBeenCalledWith({
-      where: {
-        type: {
-          in: [IntegrationType.STASHDB],
-        },
-      },
-      data: {
-        enabled: true,
-        name: null,
-        baseUrl: null,
-        apiKey: null,
-        browserUrl: null,
-        defaultRootFolderPath: null,
-        defaultQualityProfileId: null,
-        config: Prisma.JsonNull,
-        status: IntegrationStatus.NOT_CONFIGURED,
-        lastHealthyAt: null,
-        lastErrorAt: null,
-        lastErrorMessage: null,
-      },
-    });
+    expect(updateMany).not.toHaveBeenCalled();
     expect(upsert).toHaveBeenCalledWith(
       expect.objectContaining({
         where: { type: IntegrationType.FANSDB },
         update: expect.objectContaining({
           enabled: true,
           baseUrl: 'http://fansdb.local/graphql',
-          config: buildCatalogProviderSelectionConfig(),
+          config: { additionalCatalogProvider: true },
           status: IntegrationStatus.NOT_CONFIGURED,
-          lastHealthyAt: null,
-          lastErrorAt: null,
-          lastErrorMessage: null,
         }),
       }),
     );
-    expect(clearRuntimeHealth).toHaveBeenCalledWith(
-      RuntimeHealthServiceKey.CATALOG,
-    );
+    expect(clearRuntimeHealth).not.toHaveBeenCalled();
   });
 
   it('preserves the stored API key when saving without a new one and clears readiness on connection changes', async () => {
@@ -291,7 +262,8 @@ describe('IntegrationsService', () => {
     expect(clearRuntimeHealth).not.toHaveBeenCalled();
   });
 
-  it('rejects configuring a different catalog provider until catalog setup is reset', async () => {
+  it('rejects clearing primary catalog settings until catalog setup is reset', async () => {
+    findUnique.mockResolvedValue(null);
     findMany.mockResolvedValue([
       {
         type: IntegrationType.FANSDB,
@@ -303,28 +275,43 @@ describe('IntegrationsService', () => {
     ]);
 
     await expect(
-      service.upsert(IntegrationType.STASHDB, {
-        baseUrl: 'http://stashdb.local/graphql',
-      }),
+      service.upsert(IntegrationType.FANSDB, {}),
     ).rejects.toThrow(
-      'This Stasharr instance is configured for FansDB. Reset catalog setup before configuring StashDB.',
+      'This Stasharr instance is configured for FansDB. Reset catalog setup before clearing or changing the catalog provider.',
     );
 
     expect(upsert).not.toHaveBeenCalled();
   });
 
-  it('resets both catalog providers when clearing one provider choice', async () => {
-    transaction.mockResolvedValue([
-      { type: IntegrationType.STASHDB },
-      { type: IntegrationType.FANSDB },
+  it('resets only the targeted catalog provider and clears runtime health only for the primary catalog', async () => {
+    findMany.mockResolvedValue([
+      {
+        type: IntegrationType.STASHDB,
+        enabled: true,
+        status: IntegrationStatus.CONFIGURED,
+        baseUrl: 'http://stashdb.local/graphql',
+        config: buildCatalogProviderSelectionConfig(),
+      },
+      {
+        type: IntegrationType.FANSDB,
+        enabled: true,
+        status: IntegrationStatus.CONFIGURED,
+        baseUrl: 'http://fansdb.local/graphql',
+        config: { additionalCatalogProvider: true },
+      },
     ]);
+    upsert.mockResolvedValue({
+      type: IntegrationType.FANSDB,
+    });
 
     const result = await service.reset(IntegrationType.FANSDB);
 
-    expect(transaction).toHaveBeenCalledTimes(1);
-    expect(clearRuntimeHealth).toHaveBeenCalledWith(
-      RuntimeHealthServiceKey.CATALOG,
+    expect(upsert).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { type: IntegrationType.FANSDB },
+      }),
     );
+    expect(clearRuntimeHealth).not.toHaveBeenCalled();
     expect(result).toEqual({ type: IntegrationType.FANSDB });
   });
 
@@ -460,27 +447,49 @@ describe('IntegrationsService', () => {
     );
   });
 
-  it('rejects testing a different catalog provider until catalog setup is reset', async () => {
+  it('allows testing an additional catalog provider without overriding primary CATALOG runtime health', async () => {
     findMany.mockResolvedValue([
       {
         type: IntegrationType.FANSDB,
         enabled: true,
-        status: IntegrationStatus.ERROR,
+        status: IntegrationStatus.CONFIGURED,
         baseUrl: 'http://fansdb.local/graphql',
         config: buildCatalogProviderSelectionConfig(),
       },
     ]);
+    findUnique.mockResolvedValue({
+      type: IntegrationType.STASHDB,
+      enabled: true,
+      baseUrl: 'http://stashdb.local/graphql',
+      apiKey: null,
+      status: IntegrationStatus.NOT_CONFIGURED,
+    });
+    stashdbTestConnection.mockResolvedValue(undefined);
+    upsert.mockResolvedValue({
+      type: IntegrationType.STASHDB,
+      status: IntegrationStatus.CONFIGURED,
+      baseUrl: 'http://stashdb.local/graphql',
+    });
 
     await expect(
       service.testIntegration(IntegrationType.STASHDB, {
         baseUrl: 'http://stashdb.local/graphql',
       }),
-    ).rejects.toThrow(
-      'This Stasharr instance is configured for FansDB. Reset catalog setup before configuring StashDB.',
-    );
+    ).resolves.toMatchObject({
+      type: IntegrationType.STASHDB,
+      status: IntegrationStatus.CONFIGURED,
+    });
 
-    expect(stashdbTestConnection).not.toHaveBeenCalled();
-    expect(upsert).not.toHaveBeenCalled();
+    expect(stashdbTestConnection).toHaveBeenCalledTimes(1);
+    expect(upsert).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { type: IntegrationType.STASHDB },
+        update: expect.objectContaining({
+          config: { additionalCatalogProvider: true },
+        }),
+      }),
+    );
+    expect(recordManualRecovery).not.toHaveBeenCalled();
   });
 
   it('stores error metadata when integration test fails', async () => {
@@ -638,5 +647,68 @@ describe('IntegrationsService', () => {
       apiKey: 'whisparr-token',
     });
     expect(getRuntimeHealthSummary).toHaveBeenCalledTimes(1);
+  });
+
+  it('configures and toggles additional catalog providers without replacing the primary catalog or clearing catalog runtime health', async () => {
+    findUnique.mockResolvedValue(null);
+    findMany.mockResolvedValue([
+      {
+        type: IntegrationType.STASHDB,
+        enabled: true,
+        status: IntegrationStatus.CONFIGURED,
+        baseUrl: 'https://stashdb.org/graphql',
+        config: buildCatalogProviderSelectionConfig(),
+      },
+    ]);
+    upsert.mockResolvedValue({
+      type: IntegrationType.TPDB,
+      enabled: true,
+      status: IntegrationStatus.NOT_CONFIGURED,
+      baseUrl: 'https://api.theporndb.net',
+    });
+
+    await service.upsert(IntegrationType.TPDB, {
+      enabled: true,
+      baseUrl: 'https://api.theporndb.net',
+      apiKey: 'tpdb-key',
+    });
+
+    expect(upsert).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { type: IntegrationType.TPDB },
+        create: expect.objectContaining({
+          enabled: true,
+          baseUrl: 'https://api.theporndb.net',
+          apiKey: 'tpdb-key',
+          config: { additionalCatalogProvider: true },
+        }),
+      }),
+    );
+    expect(clearRuntimeHealth).not.toHaveBeenCalled();
+
+    findUnique.mockResolvedValue({
+      type: IntegrationType.TPDB,
+      enabled: true,
+      name: 'ThePornDB',
+      baseUrl: 'https://api.theporndb.net',
+      apiKey: 'tpdb-key',
+      status: IntegrationStatus.CONFIGURED,
+      lastHealthyAt: new Date('2026-04-01T00:00:00.000Z'),
+      lastErrorAt: null,
+      lastErrorMessage: null,
+    });
+    await service.upsert(IntegrationType.TPDB, { enabled: false });
+
+    expect(upsert).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        where: { type: IntegrationType.TPDB },
+        update: expect.objectContaining({
+          enabled: false,
+          status: IntegrationStatus.CONFIGURED,
+          config: { additionalCatalogProvider: true },
+        }),
+      }),
+    );
+    expect(clearRuntimeHealth).not.toHaveBeenCalled();
   });
 });

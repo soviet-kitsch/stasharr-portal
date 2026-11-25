@@ -119,6 +119,22 @@
           </label>
         </div>
       </label>
+
+      @if (showSourceFilter()) {
+        <label class="control-field">
+          <span>Catalog Source</span>
+          <p-select
+            inputId="performers-source"
+            [ngModel]="selectedSource()"
+            (ngModelChange)="onSourceChanged($event)"
+            [options]="sourceOptions()"
+            optionLabel="label"
+            optionValue="value"
+            [appendTo]="'body'"
+            panelStyleClass="app-overlay-panel"
+          />
+        </label>
+      }
     </div>
     @if (selectedSort() === 'POPULARITY') {
       <p class="filter-note popularity-note">Based on community fingerprint submissions.</p>
@@ -183,6 +199,9 @@
                 <p class="performer-gender">{{ gender }}</p>
               }
               <p class="performer-scene-count">Scenes: {{ item.sceneCount }}</p>
+              @if (performerSourceLabel(item); as sourceLabel) {
+                <span class="performer-source-badge">{{ sourceLabel }}</span>
+              }
             </div>
           </div>
         </article>

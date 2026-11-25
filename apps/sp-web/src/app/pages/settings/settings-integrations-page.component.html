@@ -186,5 +186,62 @@
         </app-integration-repair-panel>
       }
     </section>
+
+    @if (additionalCatalogTypes().length > 0) {
+      <section class="additional-catalogs" aria-label="Additional catalog providers">
+        <div class="section-head">
+          <p class="eyebrow">Secondary Catalogs</p>
+          <h3>Additional catalog providers</h3>
+          <p class="lede">
+            Optional sources merged and deduplicated with your primary catalog. Whisparr requests
+            stay StashDB-only; secondary scenes support Stash availability and Search Hydra.
+          </p>
+        </div>
+
+        <div class="cards">
+          @for (type of additionalCatalogTypes(); track type) {
+            <app-integration-repair-panel
+              class="service-panel"
+              [label]="labelFor(type)"
+              [sectionLabel]="sectionLabel(type)"
+              [state]="readinessState(type)"
+              [summary]="readinessSummary(type)"
+              [helpText]="catalogProviderHelp(type)"
+              [form]="formFor(type)"
+              [hasStoredApiKey]="hasStoredApiKey(type)"
+              [enabledInputId]="'settings-enabled-' + type"
+              [showEnabledToggle]="showEnabledToggle(type)"
+              [showRequestDefaults]="false"
+              [lastHealthyAt]="lastHealthyAt(type)"
+              [lastErrorAt]="lastErrorAt(type)"
+              [errorMessage]="integrations()[type]?.lastErrorMessage ?? null"
+              [primaryActionLabel]="isSaveAndTesting(type) ? 'Saving & testing...' : 'Save & Test'"
+              [primaryDisabled]="pageMutationRunning()"
+              [secondaryActionLabel]="isSaving(type) ? 'Saving...' : 'Save only'"
+              [secondaryDisabled]="pageMutationRunning()"
+              [actionHint]="actionHint(type)"
+              [messages]="messagesFor(type)"
+              submitAction="primary"
+              (primaryAction)="saveAndTestIntegration(type)"
+              (secondaryAction)="saveIntegration(type)"
+            >
+              <div panel-footer class="danger-card">
+                <h3>{{ dangerTitle(type) }}</h3>
+                <p>{{ dangerSummary(type) }}</p>
+                <button
+                  pButton
+                  type="button"
+                  class="danger"
+                  [disabled]="pageMutationRunning()"
+                  (click)="requestIntegrationReset(type)"
+                >
+                  {{ resetActionLabel(type) }}
+                </button>
+              </div>
+            </app-integration-repair-panel>
+          }
+        </div>
+      </section>
+    }
   }
 </section>

@@ -1,5 +1,9 @@
 import { Transform, Type } from 'class-transformer';
 import { IsArray, IsBoolean, IsIn, IsInt, IsOptional, IsString, Max, Min } from 'class-validator';
+import {
+  CATALOG_PROVIDER_KEYS,
+  type CatalogProviderKey,
+} from '../../providers/catalog/catalog-provider.util';
 
 export const PERFORMER_SCENES_SORT_VALUES = [
   'TITLE',
@@ -95,4 +99,8 @@ export class PerformerScenesQueryDto {
   })
   @IsBoolean()
   onlyFavoriteStudios?: boolean;
+
+  @IsOptional()
+  @IsIn(CATALOG_PROVIDER_KEYS)
+  source?: CatalogProviderKey;
 }

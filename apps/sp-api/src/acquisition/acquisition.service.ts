@@ -18,6 +18,7 @@ import { IntegrationsService } from '../integrations/integrations.service';
 import { integrationBrowserBaseUrl } from '../integrations/browser-url.util';
 import { PrismaService } from '../prisma/prisma.service';
 import { CatalogProviderService } from '../providers/catalog/catalog-provider.service';
+import { type CatalogProviderKey } from '../providers/catalog/catalog-provider.util';
 import { withStashImageSize } from '../providers/stashdb/stashdb-image-url.util';
 import { WhisparrAdapter } from '../providers/whisparr/whisparr.adapter';
 import {
@@ -194,7 +195,7 @@ export class AcquisitionService {
   private toAcquisitionItem(
     row: SceneIndex,
     whisparrBaseUrl: string | null,
-    source: 'STASHDB' | 'FANSDB',
+    source: CatalogProviderKey,
     evidence: AcquisitionEvidence,
   ): AcquisitionSceneItemDto {
     const title = row.title?.trim() || row.stashId;

@@ -2,7 +2,12 @@ import { Injectable } from '@nestjs/common';
 import { IntegrationStatus, IntegrationType } from '@prisma/client';
 import { IntegrationsService } from '../integrations/integrations.service';
 import { CatalogProviderService } from '../providers/catalog/catalog-provider.service';
-import { type CatalogProviderIntegrationType } from '../providers/catalog/catalog-provider.util';
+import {
+  CATALOG_PROVIDER_KEYS,
+  type CatalogProviderIntegrationType,
+  type CatalogProviderKey,
+  isCatalogProviderReady,
+} from '../providers/catalog/catalog-provider.util';
 
 export interface SetupStatusResponse {
   setupComplete: boolean;
@@ -12,6 +17,7 @@ export interface SetupStatusResponse {
     whisparr: boolean;
   };
   catalogProvider: CatalogProviderIntegrationType | null;
+  catalogProviders?: CatalogProviderKey[];
 }
 
 @Injectable()
@@ -38,6 +44,13 @@ export class SetupService {
           !!integration.lastHealthyAt,
       );
 
+    const byType = new Map(
+      integrations.map((integration) => [integration.type, integration]),
+    );
+    const catalogProviders = CATALOG_PROVIDER_KEYS.filter((providerKey) =>
+      isCatalogProviderReady(byType.get(providerKey)),
+    );
+
     const required = {
       stash: isConfigured(IntegrationType.STASH),
       catalog:
@@ -50,6 +63,7 @@ export class SetupService {
       setupComplete: required.stash && required.catalog && required.whisparr,
       required,
       catalogProvider,
+      catalogProviders,
     };
   }
 }

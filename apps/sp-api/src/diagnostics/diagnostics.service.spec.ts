@@ -377,4 +377,61 @@ describe('explicit diagnostic searches', () => {
     ).rejects.toThrow('HTTP(S)');
     expect(f.db.hydraSearchSettings.upsert).not.toHaveBeenCalled();
   });
+
+  it('resolves Hydra search terms for fansdb and tpdb scene IDs without mutating diagnostic observations', async () => {
+    const f = fixture();
+    const getCatalogProviderByKey = jest.fn(async (key: string) => ({
+      providerKey: key,
+      baseUrl: key === 'TPDB' ? 'https://api.theporndb.net' : 'http://fansdb.local/graphql',
+      apiKey: 'key',
+    }));
+    const getSceneById = jest.fn().mockResolvedValue({
+      id: 'fansdb-1',
+      title: 'FansDB Scene',
+      studioName: 'FansDB Studio',
+      performers: [{ name: 'Alice' }],
+    });
+    const tpdbGetSceneById = jest.fn().mockResolvedValue({
+      id: 'tpdb-99',
+      title: 'TPDB Scene',
+      studioName: 'TPDB Studio',
+      performers: [{ name: 'Bob' }],
+    });
+    const service = new DiagnosticsService(
+      f.db,
+      f.integrations,
+      {} as any,
+      f.whis,
+      f.operations,
+      {
+        getConfiguredCatalogProvider: jest.fn().mockResolvedValue({
+          providerKey: 'STASHDB',
+          baseUrl: 'https://stashdb.org/graphql',
+          apiKey: 'key',
+        }),
+        getCatalogProviderByKey,
+      } as any,
+      { getSceneById } as any,
+      { getSceneById: tpdbGetSceneById } as any,
+    );
+
+    await expect(service.terms('fansdb:fansdb-1')).resolves.toEqual({
+      studio: 'FansDB Studio',
+      performers: ['Alice'],
+      title: 'FansDB Scene',
+    });
+    await expect(service.terms('tpdb:tpdb-99')).resolves.toEqual({
+      studio: 'TPDB Studio',
+      performers: ['Bob'],
+      title: 'TPDB Scene',
+    });
+    expect(getSceneById).toHaveBeenCalledWith(
+      'fansdb-1',
+      expect.objectContaining({ providerKey: 'FANSDB' }),
+    );
+    expect(tpdbGetSceneById).toHaveBeenCalledWith(
+      'tpdb-99',
+      expect.objectContaining({ providerKey: 'TPDB' }),
+    );
+  });
 });

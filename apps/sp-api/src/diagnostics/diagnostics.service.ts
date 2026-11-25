@@ -6,6 +6,7 @@ import {
   Logger,
   NotFoundException,
   OnApplicationBootstrap,
+  Optional,
 } from '@nestjs/common';
 import { Interval } from '@nestjs/schedule';
 import {
@@ -26,7 +27,9 @@ import { reconcileAcquisition } from '../acquisition/acquisition-reconciliation'
 import { WhisparrAdapter } from '../providers/whisparr/whisparr.adapter';
 import { RequestOperationsService } from '../requests/request-operations.service';
 import { CatalogProviderService } from '../providers/catalog/catalog-provider.service';
+import { decodeCatalogEntityId } from '../providers/catalog/catalog-provider.util';
 import { StashdbAdapter } from '../providers/stashdb/stashdb.adapter';
+import { TpdbAdapter } from '../providers/tpdb/tpdb.adapter';
 import {
   evidenceId,
   parseDecisions,
@@ -56,6 +59,7 @@ export class DiagnosticsService implements OnApplicationBootstrap {
     private readonly operations: RequestOperationsService,
     private readonly catalog: CatalogProviderService,
     private readonly stashdb: StashdbAdapter,
+    @Optional() private readonly tpdb?: TpdbAdapter,
   ) {}
 
   async onApplicationBootstrap() {
@@ -893,19 +897,39 @@ export class DiagnosticsService implements OnApplicationBootstrap {
     });
   }
   async terms(stashId: string) {
-    const provider = await this.catalog.getConfiguredCatalogProvider();
-    const scene = await this.stashdb.getSceneById(stashId, provider);
+    const primary = await this.catalog.getConfiguredCatalogProvider();
+    const decoded = decodeCatalogEntityId(stashId.trim(), primary.providerKey);
+    const provider =
+      decoded.provider === primary.providerKey
+        ? primary
+        : await this.catalog.getCatalogProviderByKey(decoded.provider);
+    const scene =
+      provider.providerKey === 'TPDB'
+        ? await this.loadTpdbScene(decoded.externalId, provider)
+        : await this.stashdb.getSceneById(decoded.externalId, provider);
     const performers = scene.performers.map((p) => p.name);
-    await this.prisma.requestDiagnosticObservation.updateMany({
-      where: { stashId },
-      data: {
-        performers,
-        performerText: performers.join(' '),
-        metadataAt: new Date(),
-        metadataSource: evidenceId(provider.providerKey, provider.baseUrl),
-      },
-    });
+    if (provider.providerKey === 'STASHDB') {
+      await this.prisma.requestDiagnosticObservation.updateMany({
+        where: { stashId: decoded.externalId },
+        data: {
+          performers,
+          performerText: performers.join(' '),
+          metadataAt: new Date(),
+          metadataSource: evidenceId(provider.providerKey, provider.baseUrl),
+        },
+      });
+    }
     return { studio: scene.studioName ?? '', performers, title: scene.title };
+  }
+
+  private async loadTpdbScene(
+    sceneId: string,
+    provider: { baseUrl: string; apiKey: string | null },
+  ) {
+    if (!this.tpdb) {
+      throw new BadRequestException('ThePornDB adapter is unavailable.');
+    }
+    return this.tpdb.getSceneById(sceneId, provider);
   }
 
   private async hydratePerformers() {

@@ -50,6 +50,7 @@ export function createEmptyIntegrationsRecord(): Record<
     WHISPARR: null,
     STASHDB: null,
     FANSDB: null,
+    TPDB: null,
   };
 }
 
@@ -79,6 +80,7 @@ export function createActionStateRecord(): Record<IntegrationType, IntegrationAc
     WHISPARR: createActionState(),
     STASHDB: createActionState(),
     FANSDB: createActionState(),
+    TPDB: createActionState(),
   };
 }
 
@@ -105,10 +107,11 @@ export function patchActionState(
 export function buildIntegrationPayload(
   type: IntegrationType,
   form: IntegrationForm,
+  forceEnabled = isCatalogProviderType(type),
 ): UpdateIntegrationPayload {
   const formValue = form.getRawValue();
   const payload: UpdateIntegrationPayload = {
-    enabled: isCatalogProviderType(type) ? true : formValue.enabled,
+    enabled: forceEnabled ? true : formValue.enabled,
     name: normalizeInput(formValue.name),
     baseUrl: normalizeInput(formValue.baseUrl),
   };

@@ -1,3 +1,4 @@
+import { type CatalogProviderKey } from '../../providers/catalog/catalog-provider.util';
 import { PerformerGender } from './performers-query.dto';
 
 export interface PerformerDetailsImageDto {
@@ -36,4 +37,6 @@ export interface PerformerDetailsDto {
   updatedAt: string | null;
   imageUrl: string | null;
   images: PerformerDetailsImageDto[];
+  source?: CatalogProviderKey;
+  sources?: CatalogProviderKey[];
 }

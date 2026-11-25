@@ -56,6 +56,7 @@ describe('SetupService', () => {
         whisparr: true,
       },
       catalogProvider: 'FANSDB',
+      catalogProviders: ['FANSDB'],
     });
   });
 
@@ -101,6 +102,7 @@ describe('SetupService', () => {
         whisparr: true,
       },
       catalogProvider: null,
+      catalogProviders: [],
     });
   });
 
@@ -148,6 +150,7 @@ describe('SetupService', () => {
         whisparr: true,
       },
       catalogProvider: 'FANSDB',
+      catalogProviders: ['FANSDB'],
     });
   });
 
@@ -187,6 +190,7 @@ describe('SetupService', () => {
         whisparr: true,
       },
       catalogProvider: 'FANSDB',
+      catalogProviders: [],
     });
   });
 
@@ -227,6 +231,7 @@ describe('SetupService', () => {
         whisparr: true,
       },
       catalogProvider: 'FANSDB',
+      catalogProviders: ['FANSDB'],
     });
   });
 
@@ -267,6 +272,55 @@ describe('SetupService', () => {
         whisparr: true,
       },
       catalogProvider: 'FANSDB',
+      catalogProviders: ['FANSDB'],
+    });
+  });
+
+  it('includes ready additional catalog providers in priority order', async () => {
+    integrationsService.findAll = jest.fn().mockResolvedValue([
+      {
+        type: IntegrationType.STASH,
+        enabled: true,
+        status: IntegrationStatus.CONFIGURED,
+        lastHealthyAt: new Date('2026-04-01T00:00:00.000Z'),
+      },
+      {
+        type: IntegrationType.WHISPARR,
+        enabled: true,
+        status: IntegrationStatus.CONFIGURED,
+        lastHealthyAt: new Date('2026-04-01T00:00:00.000Z'),
+      },
+      {
+        type: IntegrationType.TPDB,
+        enabled: true,
+        status: IntegrationStatus.CONFIGURED,
+        baseUrl: 'https://api.theporndb.net',
+        lastHealthyAt: new Date('2026-04-01T00:00:00.000Z'),
+      },
+      {
+        type: IntegrationType.STASHDB,
+        enabled: true,
+        status: IntegrationStatus.CONFIGURED,
+        baseUrl: 'https://stashdb.org/graphql',
+        lastHealthyAt: new Date('2026-04-01T00:00:00.000Z'),
+      },
+    ]);
+    catalogProviderService.getInstanceCatalogProviderType = jest
+      .fn()
+      .mockResolvedValue('STASHDB');
+    catalogProviderService.getConfiguredCatalogProviderType = jest
+      .fn()
+      .mockResolvedValue('STASHDB');
+
+    await expect(service.getStatus()).resolves.toEqual({
+      setupComplete: true,
+      required: {
+        stash: true,
+        catalog: true,
+        whisparr: true,
+      },
+      catalogProvider: 'STASHDB',
+      catalogProviders: ['STASHDB', 'TPDB'],
     });
   });
 });

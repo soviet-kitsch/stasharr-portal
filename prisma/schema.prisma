@@ -263,6 +263,16 @@ model StudioNetworkFavorite {
   @@id([provider, studioId])
 }
 
+model CatalogFavorite {
+  provider   IntegrationType
+  entityType String
+  entityId   String
+  createdAt  DateTime        @default(now())
+
+  @@id([provider, entityType, entityId])
+  @@index([provider, entityType])
+}
+
 enum RequestStatus {
   REQUESTED
   PROCESSING
@@ -316,6 +326,7 @@ enum HomeRailContentType {
 enum IntegrationType {
   STASHDB
   FANSDB
+  TPDB
   STASH
   WHISPARR
 }

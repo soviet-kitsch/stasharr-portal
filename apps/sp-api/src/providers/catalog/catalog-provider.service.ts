@@ -6,12 +6,14 @@ import {
 import { IntegrationStatus, IntegrationType } from '@prisma/client';
 import { IntegrationsService } from '../../integrations/integrations.service';
 import {
+  CATALOG_PROVIDER_KEYS,
   type CatalogProviderIntegrationType,
   type CatalogProviderKey,
   catalogProviderKeyFromIntegrationType,
+  getCatalogProviderLabel,
   instanceCatalogProviderTypeFromIntegrations,
   isCatalogProviderReady,
-  getCatalogProviderLabel,
+  sortCatalogProviders,
 } from './catalog-provider.util';
 
 export interface ConfiguredCatalogProvider {
@@ -20,6 +22,7 @@ export interface ConfiguredCatalogProvider {
   label: string;
   baseUrl: string;
   apiKey: string | null;
+  isPrimary?: boolean;
 }
 
 @Injectable()
@@ -62,30 +65,7 @@ export class CatalogProviderService {
       return null;
     }
 
-    try {
-      const integration = await this.integrationsService.findOne(
-        selectedType as IntegrationType,
-      );
-
-      if (integration.status !== IntegrationStatus.CONFIGURED) {
-        return null;
-      }
-
-      const baseUrl = integration.baseUrl?.trim();
-      if (!baseUrl) {
-        return null;
-      }
-
-      return {
-        integrationType: selectedType,
-        providerKey: catalogProviderKeyFromIntegrationType(selectedType),
-        label: getCatalogProviderLabel(selectedType),
-        baseUrl,
-        apiKey: integration.apiKey,
-      };
-    } catch {
-      return null;
-    }
+    return this.getCatalogProviderByKeyOrNull(selectedType, false);
   }
 
   async getConfiguredCatalogProvider(): Promise<ConfiguredCatalogProvider> {
@@ -96,10 +76,90 @@ export class CatalogProviderService {
       );
     }
 
-    const integration = await this.integrationsService.findOne(
-      selectedType as IntegrationType,
+    return this.getCatalogProviderByKey(selectedType);
+  }
+
+  async getConfiguredCatalogProviders(): Promise<ConfiguredCatalogProvider[]> {
+    const integrations = await this.integrationsService.findAll();
+    const primaryType = instanceCatalogProviderTypeFromIntegrations(
+      integrations.map((integration) => ({
+        type: integration.type,
+        enabled: integration.enabled,
+        status: integration.status,
+        baseUrl: integration.baseUrl,
+        config: integration.config,
+      })),
     );
-    const label = getCatalogProviderLabel(selectedType);
+    const byType = new Map(
+      integrations.map((integration) => [integration.type, integration]),
+    );
+    const ready: ConfiguredCatalogProvider[] = [];
+
+    for (const providerKey of CATALOG_PROVIDER_KEYS) {
+      const integration = byType.get(providerKey);
+      if (!integration || !isCatalogProviderReady(integration)) {
+        continue;
+      }
+      const baseUrl = integration.baseUrl?.trim();
+      if (!baseUrl) {
+        continue;
+      }
+
+      ready.push({
+        integrationType: providerKey,
+        providerKey,
+        label: getCatalogProviderLabel(providerKey),
+        baseUrl,
+        apiKey: integration.apiKey,
+        isPrimary: providerKey === primaryType,
+      });
+    }
+
+    return sortCatalogProviders(ready);
+  }
+
+  async getCatalogProviderByKeyOrNull(
+    providerKey: CatalogProviderKey,
+    includePrimaryFlag = false,
+  ): Promise<ConfiguredCatalogProvider | null> {
+    try {
+      const integration = await this.integrationsService.findOne(
+        providerKey as IntegrationType,
+      );
+
+      if (!isCatalogProviderReady(integration)) {
+        return null;
+      }
+
+      const baseUrl = integration.baseUrl?.trim();
+      if (!baseUrl) {
+        return null;
+      }
+
+      const provider: ConfiguredCatalogProvider = {
+        integrationType: providerKey,
+        providerKey: catalogProviderKeyFromIntegrationType(providerKey),
+        label: getCatalogProviderLabel(providerKey),
+        baseUrl,
+        apiKey: integration.apiKey,
+      };
+      if (includePrimaryFlag) {
+        const primaryType = await this.getInstanceCatalogProviderType();
+        provider.isPrimary = providerKey === primaryType;
+      }
+      return provider;
+    } catch {
+      return null;
+    }
+  }
+
+  async getCatalogProviderByKey(
+    providerKey: CatalogProviderKey,
+  ): Promise<ConfiguredCatalogProvider> {
+    const integration = await this.integrationsService.findOne(
+      providerKey as IntegrationType,
+    );
+    const label = getCatalogProviderLabel(providerKey);
     const baseUrl = integration.baseUrl?.trim();
 
     if (
@@ -117,8 +177,8 @@ export class CatalogProviderService {
     }
 
     return {
-      integrationType: selectedType,
-      providerKey: catalogProviderKeyFromIntegrationType(selectedType),
+      integrationType: providerKey,
+      providerKey: catalogProviderKeyFromIntegrationType(providerKey),
       label,
       baseUrl,
       apiKey: integration.apiKey,

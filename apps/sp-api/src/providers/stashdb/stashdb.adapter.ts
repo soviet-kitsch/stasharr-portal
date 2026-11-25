@@ -229,6 +229,8 @@ export interface StashdbScene {
   releaseDate: string | null;
   productionDate: string | null;
   duration: number | null;
+  sourceUrls?: string[];
+  performerNames?: string[];
 }
 
 export interface StashdbSceneMetadata {
@@ -276,6 +278,8 @@ export interface StashdbPerformerFeedItem {
   sceneCount: number;
   isFavorite: boolean;
   imageUrl: string | null;
+  aliases?: string[];
+  birthDate?: string | null;
 }
 
 export interface StashdbPerformersFeedResult {
@@ -751,7 +755,9 @@ export class StashdbAdapter {
           performers {
             id
             name
+            aliases
             gender
+            birth_date
             scene_count
             is_favorite
             images {
@@ -790,6 +796,13 @@ export class StashdbAdapter {
           return null;
         }
 
+        const aliases = this.normalizeStringArray(
+          (performer as { aliases?: unknown }).aliases,
+        );
+        const birthDate = this.normalizeOptionalString(
+          (performer as { birth_date?: unknown }).birth_date,
+        );
+
         return {
           id: performer.id,
           name: performer.name,
@@ -802,6 +815,8 @@ export class StashdbAdapter {
           imageUrl:
             this.selectPrimaryImage(this.normalizeImages(performer.images))
               ?.url ?? null,
+          ...(aliases.length > 0 ? { aliases } : {}),
+          ...(birthDate ? { birthDate } : {}),
         };
       })
       .filter(
@@ -1293,6 +1308,14 @@ export class StashdbAdapter {
                 height
               }
             }
+            urls {
+              url
+            }
+            performers {
+              performer {
+                name
+              }
+            }
             duration
           }
         }
@@ -1509,6 +1532,14 @@ export class StashdbAdapter {
                 url
                 width
                 height
+              }
+            }
+            urls {
+              url
+            }
+            performers {
+              performer {
+                name
               }
             }
             duration
@@ -1897,6 +1928,8 @@ export class StashdbAdapter {
           height?: unknown;
         }>;
       } | null;
+      urls?: Array<{ url?: unknown }>;
+      performers?: Array<{ performer?: { name?: unknown } | null }>;
       duration?: unknown;
     }>,
   ): StashdbScene[] {
@@ -1912,6 +1945,18 @@ export class StashdbAdapter {
         const studioImageUrl = this.selectPrimaryImage(
           this.normalizeImages(scene.studio?.images),
         )?.url;
+        const sourceUrls = Array.isArray(scene.urls)
+          ? scene.urls
+              .map((entry) => this.normalizeOptionalString(entry?.url))
+              .filter((url): url is string => !!url)
+          : [];
+        const performerNames = Array.isArray(scene.performers)
+          ? scene.performers
+              .map((entry) =>
+                this.normalizeOptionalString(entry?.performer?.name),
+              )
+              .filter((name): name is string => !!name)
+          : [];
 
         return {
           id: scene.id,
@@ -1946,6 +1991,8 @@ export class StashdbAdapter {
               ? scene.production_date
               : null,
           duration: typeof scene.duration === 'number' ? scene.duration : null,
+          ...(sourceUrls.length > 0 ? { sourceUrls } : {}),
+          ...(performerNames.length > 0 ? { performerNames } : {}),
         };
       })
       .filter((scene): scene is StashdbScene => scene !== null);

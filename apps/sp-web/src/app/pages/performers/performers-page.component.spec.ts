@@ -1,8 +1,11 @@
+import { signal } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { ActivatedRoute, Router, convertToParamMap, provideRouter } from '@angular/router';
 import { BehaviorSubject, Subject, of, throwError } from 'rxjs';
 import { DiscoverService } from '../../core/api/discover.service';
 import { PerformerFeedResponse, PerformerStudioOption } from '../../core/api/discover.types';
+import { SetupStatusStore } from '../../core/api/setup-status.store';
+import { SetupStatusResponse } from '../../core/api/setup.types';
 import { AppNotificationsService } from '../../core/notifications/app-notifications.service';
 import { PerformersPageComponent } from './performers-page.component';
 
@@ -43,15 +46,32 @@ describe('PerformersPageComponent discovery filters', () => {
     TestBed.resetTestingModule();
   });
 
-  async function renderPage(params: Record<string, string> = {}) {
+  async function renderPage(
+    params: Record<string, string> = {},
+    options?: {
+      feedResponse?: PerformerFeedResponse;
+      setupStatus?: SetupStatusResponse;
+    },
+  ) {
     const queryParamMap$ = new BehaviorSubject(convertToParamMap(params));
     const route = {
       queryParamMap: queryParamMap$.asObservable(),
       snapshot: { queryParamMap: convertToParamMap(params) },
     };
     const api = {
-      getPerformersFeed: vi.fn().mockReturnValue(of(feed())),
+      getPerformersFeed: vi.fn().mockReturnValue(of(options?.feedResponse ?? feed())),
       searchPerformerStudios: vi.fn().mockReturnValue(of([])),
+    };
+    const setupStatusStore = {
+      status: signal(
+        options?.setupStatus ?? {
+          setupComplete: true,
+          required: { stash: true, catalog: true, whisparr: true },
+          catalogProvider: 'STASHDB',
+          catalogProviders: ['STASHDB'],
+        },
+      ),
+      sync: vi.fn(),
     };
     await TestBed.configureTestingModule({
       imports: [PerformersPageComponent],
@@ -59,6 +79,7 @@ describe('PerformersPageComponent discovery filters', () => {
         provideRouter([]),
         { provide: ActivatedRoute, useValue: route },
         { provide: DiscoverService, useValue: api },
+        { provide: SetupStatusStore, useValue: setupStatusStore },
         {
           provide: AppNotificationsService,
           useValue: { success: vi.fn(), error: vi.fn(), info: vi.fn() },
@@ -225,5 +246,61 @@ describe('PerformersPageComponent discovery filters', () => {
       component.sortOptions.find((option: { value: string }) => option.value === 'SCENE_COUNT')
         .label,
     ).toBe('Scene Count');
+  });
+
+  it('hydrates source filter, renders source badges for secondary performers, and clears source on reset', async () => {
+    const { component, api, navigate, fixture } = await renderPage(
+      { source: 'TPDB' },
+      {
+        setupStatus: {
+          setupComplete: true,
+          required: { stash: true, catalog: true, whisparr: true },
+          catalogProvider: 'STASHDB',
+          catalogProviders: ['STASHDB', 'TPDB'],
+        },
+        feedResponse: {
+          total: 1,
+          page: 1,
+          perPage: 24,
+          hasMore: false,
+          items: [
+            {
+              id: 'tpdb:99',
+              name: 'TPDB Performer',
+              gender: 'FEMALE',
+              sceneCount: 5,
+              isFavorite: false,
+              imageUrl: null,
+              cardImageUrl: null,
+              source: 'TPDB',
+              sources: ['TPDB'],
+            },
+          ],
+        },
+      },
+    );
+
+    expect(component.selectedSource()).toBe('TPDB');
+    expect(api.getPerformersFeed).toHaveBeenCalledWith(1, 24, {
+      name: undefined,
+      gender: undefined,
+      sort: 'NAME',
+      direction: 'ASC',
+      favoritesOnly: false,
+      studioId: undefined,
+      source: 'TPDB',
+    });
+    expect(fixture.nativeElement.querySelector('#performers-source')).toBeTruthy();
+    expect(
+      fixture.nativeElement.querySelector('.performer-source-badge')?.textContent?.trim(),
+    ).toBe('ThePornDB');
+
+    (fixture.nativeElement.querySelector('.reset-filters-button') as HTMLButtonElement).click();
+    fixture.detectChanges();
+
+    expect(component.selectedSource()).toBe('ALL');
+    expect(navigate.mock.lastCall?.[1]?.queryParams).toMatchObject({
+      source: null,
+    });
   });
 });

@@ -6,6 +6,7 @@ import {
   OnDestroy,
   OnInit,
   ViewChild,
+  computed,
   inject,
   signal,
 } from '@angular/core';
@@ -29,8 +30,15 @@ import { ProgressSpinner } from 'primeng/progressspinner';
 import { Select } from 'primeng/select';
 import { ToggleSwitch } from 'primeng/toggleswitch';
 import { DiscoverService } from '../../core/api/discover.service';
+import {
+  ALL_CATALOG_PROVIDER_TYPES,
+  type CatalogProviderType,
+  integrationLabel,
+} from '../../core/api/integrations.types';
+import { SetupStatusStore } from '../../core/api/setup-status.store';
 import { AppNotificationsService } from '../../core/notifications/app-notifications.service';
 import {
+  type CatalogSourceFilter,
   DiscoverItem,
   PerformerDetails,
   PerformerGender,
@@ -41,7 +49,10 @@ import {
   SceneTagOption,
   isSceneStatusRequestable,
 } from '../../core/api/discover.types';
-import { SceneCardComponent } from '../../shared/scene-card/scene-card.component';
+import {
+  type SceneCardBadge,
+  SceneCardComponent,
+} from '../../shared/scene-card/scene-card.component';
 import { SceneRequestModalComponent } from '../../shared/scene-request-modal/scene-request-modal.component';
 import {
   FeedState,
@@ -98,6 +109,7 @@ export class PerformerPageComponent implements OnInit, AfterViewInit, OnDestroy 
   ];
 
   private readonly discoverService = inject(DiscoverService);
+  private readonly setupStatusStore = inject(SetupStatusStore);
   private readonly notifications = inject(AppNotificationsService);
   private readonly route = inject(ActivatedRoute);
   private readonly router = inject(Router);
@@ -150,6 +162,21 @@ export class PerformerPageComponent implements OnInit, AfterViewInit, OnDestroy 
     PerformerPageComponent.DEFAULT_DIRECTION,
   );
   protected readonly onlyFavoriteStudios = signal(false);
+  protected readonly selectedSource = signal<CatalogSourceFilter>('ALL');
+  protected readonly availableSources = computed<CatalogProviderType[]>(
+    () => this.setupStatusStore.status()?.catalogProviders ?? [],
+  );
+  protected readonly showSourceFilter = computed(
+    () => this.availableSources().length > 1 || this.selectedSource() !== 'ALL',
+  );
+  protected readonly sourceOptions = computed<
+    Array<{ label: string; value: CatalogSourceFilter }>
+  >(() => [
+    { label: 'All Sources', value: 'ALL' },
+    ...ALL_CATALOG_PROVIDER_TYPES.filter(
+      (type) => this.availableSources().includes(type) || this.selectedSource() === type,
+    ).map((type) => ({ label: integrationLabel(type), value: type })),
+  ]);
   protected readonly studioSearchTerm = signal('');
   protected readonly selectedStudios = signal<SelectedStudioChip[]>([]);
   protected readonly studioOptions = signal<PerformerStudioOption[]>([]);
@@ -315,7 +342,48 @@ export class PerformerPageComponent implements OnInit, AfterViewInit, OnDestroy 
   }
 
   protected isRequestable(item: DiscoverItem): boolean {
-    return isSceneStatusRequestable(item.status);
+    return item.source === 'STASHDB' && isSceneStatusRequestable(item.status);
+  }
+
+  protected performerSourceLabels(performer: PerformerDetails): string[] {
+    const sources = performer.sources?.length
+      ? performer.sources
+      : performer.source
+        ? [performer.source]
+        : [];
+    const showBadge =
+      this.availableSources().length > 1 ||
+      sources.some((source) => source !== 'STASHDB');
+    return showBadge ? sources.map(integrationLabel) : [];
+  }
+
+  protected sceneCardBadges(item: DiscoverItem): SceneCardBadge[] {
+    const sources = item.sources?.length ? item.sources : [item.source];
+    const showBadge =
+      this.availableSources().length > 1 || item.source !== 'STASHDB' || sources.length > 1;
+    if (!showBadge) {
+      return [];
+    }
+    const label =
+      sources.length > 1
+        ? `${integrationLabel(item.source)} +${sources.length - 1}`
+        : integrationLabel(item.source);
+    return [{ label }];
+  }
+
+  protected onSceneSourceChanged(nextValue: string): void {
+    const normalized: CatalogSourceFilter = ALL_CATALOG_PROVIDER_TYPES.includes(
+      nextValue as CatalogProviderType,
+    )
+      ? (nextValue as CatalogProviderType)
+      : 'ALL';
+    if (this.selectedSource() === normalized) {
+      return;
+    }
+
+    this.selectedSource.set(normalized);
+    this.syncUrlWithCurrentFilters(false);
+    this.resetScenesAndReload();
   }
 
   protected openRequestModal(item: SceneRequestContext): void {
@@ -648,6 +716,9 @@ export class PerformerPageComponent implements OnInit, AfterViewInit, OnDestroy 
           studioIds: this.selectedStudiosIds(),
           tagIds: this.selectedTags().map((tag) => tag.id),
           onlyFavoriteStudios: this.onlyFavoriteStudios(),
+          ...(this.selectedSource() !== 'ALL'
+            ? { source: this.selectedSource() as CatalogProviderType }
+            : {}),
         },
       )
       .pipe(
@@ -774,7 +845,14 @@ export class PerformerPageComponent implements OnInit, AfterViewInit, OnDestroy 
     onlyFavoriteStudios: boolean;
     studioIds: string[];
     tagIds: string[];
+    source: CatalogSourceFilter;
   } {
+    const sourceParam = queryParamMap.get('source')?.trim().toUpperCase();
+    const source: CatalogSourceFilter = ALL_CATALOG_PROVIDER_TYPES.includes(
+      sourceParam as CatalogProviderType,
+    )
+      ? (sourceParam as CatalogProviderType)
+      : 'ALL';
     const sortParam = queryParamMap.get('sort');
     const sort: SceneFeedSort =
       sortParam === 'DATE' ||
@@ -814,6 +892,7 @@ export class PerformerPageComponent implements OnInit, AfterViewInit, OnDestroy 
       onlyFavoriteStudios,
       studioIds,
       tagIds,
+      source,
     };
   }
 
@@ -823,6 +902,7 @@ export class PerformerPageComponent implements OnInit, AfterViewInit, OnDestroy 
     onlyFavoriteStudios: boolean;
     studioIds: string[];
     tagIds: string[];
+    source: CatalogSourceFilter;
   }): boolean {
     const currentStudioIds = this.selectedStudiosIds();
     const currentTagIds = this.selectedTags().map((tag) => tag.id);
@@ -832,6 +912,7 @@ export class PerformerPageComponent implements OnInit, AfterViewInit, OnDestroy 
       this.sceneSort() !== state.sort ||
       this.sceneSortDirection() !== state.direction ||
       this.onlyFavoriteStudios() !== state.onlyFavoriteStudios ||
+      this.selectedSource() !== state.source ||
       studiosChanged ||
       tagsChanged;
 
@@ -842,6 +923,7 @@ export class PerformerPageComponent implements OnInit, AfterViewInit, OnDestroy 
     this.sceneSort.set(state.sort);
     this.sceneSortDirection.set(state.direction);
     this.onlyFavoriteStudios.set(state.onlyFavoriteStudios);
+    this.selectedSource.set(state.source);
 
     if (studiosChanged) {
       const previousLabels = new Map(
@@ -896,6 +978,7 @@ export class PerformerPageComponent implements OnInit, AfterViewInit, OnDestroy 
               .map((tag) => tag.id)
               .join(',')
           : null,
+      source: this.selectedSource() === 'ALL' ? null : this.selectedSource(),
     };
 
     const current = this.route.snapshot.queryParamMap;
@@ -904,7 +987,8 @@ export class PerformerPageComponent implements OnInit, AfterViewInit, OnDestroy 
       (current.get('dir') ?? null) === next.dir &&
       (current.get('favStudios') ?? null) === next.favStudios &&
       (current.get('studios') ?? null) === next.studios &&
-      (current.get('tags') ?? null) === next.tags
+      (current.get('tags') ?? null) === next.tags &&
+      (current.get('source') ?? null) === next.source
     ) {
       return;
     }

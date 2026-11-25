@@ -1,3 +1,4 @@
+import { type CatalogProviderKey } from '../../providers/catalog/catalog-provider.util';
 import { PerformerGender } from './performers-query.dto';
 
 export interface PerformerFeedItemDto {
@@ -8,4 +9,6 @@ export interface PerformerFeedItemDto {
   isFavorite: boolean;
   imageUrl: string | null;
   cardImageUrl: string | null;
+  source?: CatalogProviderKey;
+  sources?: CatalogProviderKey[];
 }
