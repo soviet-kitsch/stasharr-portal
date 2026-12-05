@@ -7,6 +7,10 @@ import {
   IsString,
 } from 'class-validator';
 import { DiscoverQueryDto } from '../../discover/dto/discover-query.dto';
+import {
+  DISCOVERY_SOURCE_FILTERS,
+  type DiscoverySourceFilter,
+} from '../../providers/catalog/catalog-provider.util';
 
 export const LIBRARY_SCENE_SORT_VALUES = [
   'CREATED_AT',
@@ -39,6 +43,10 @@ function parseStringArray(value: unknown): string[] {
 }
 
 export class LibraryScenesQueryDto extends DiscoverQueryDto {
+  @IsOptional()
+  @IsIn(DISCOVERY_SOURCE_FILTERS)
+  source?: DiscoverySourceFilter;
+
   @IsOptional()
   @Transform(({ value }) =>
     typeof value === 'string' ? value.trim() || undefined : undefined,

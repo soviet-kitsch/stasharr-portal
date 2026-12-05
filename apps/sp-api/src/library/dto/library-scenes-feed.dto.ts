@@ -1,3 +1,5 @@
+import { type DiscoverySource } from '../../providers/catalog/catalog-provider.util';
+
 export class LibrarySceneFeedItemDto {
   id!: string;
   activeCatalogSceneId!: string | null;
@@ -14,6 +16,7 @@ export class LibrarySceneFeedItemDto {
   localCreatedAt!: Date | null;
   type!: 'SCENE';
   source!: 'STASH';
+  sources?: DiscoverySource[];
   viewUrl!: string;
 }
 

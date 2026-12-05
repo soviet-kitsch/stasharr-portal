@@ -206,6 +206,8 @@ describe('ScenesPageComponent', () => {
       undefined,
       [],
       [],
+      'OR',
+      'ALL',
     );
     expect(navigateSpy).not.toHaveBeenCalled();
     expect(resetButton?.disabled).toBe(true);
@@ -269,6 +271,8 @@ describe('ScenesPageComponent', () => {
       undefined,
       [],
       [],
+      'OR',
+      'ALL',
     );
     expect(navigateSpy).toHaveBeenCalledWith([], {
       relativeTo: expect.anything(),
@@ -314,6 +318,8 @@ describe('ScenesPageComponent', () => {
       undefined,
       [],
       [],
+      'OR',
+      'ALL',
     );
     expect(navigateSpy).toHaveBeenCalledWith([], {
       relativeTo: expect.anything(),
@@ -401,6 +407,8 @@ describe('ScenesPageComponent', () => {
       undefined,
       ['studio-1'],
       ['p-1', 'p-2'],
+      'OR',
+      'ALL',
     );
   });
 
@@ -431,7 +439,7 @@ describe('ScenesPageComponent', () => {
     expect(discoverService.getScenesFeed.mock.lastCall?.[9]).toBe('AND');
     c.onPerformerModeChanged('OR');
     expect(discoverService.getScenesFeed.mock.lastCall?.[0]).toBe(1);
-    expect(discoverService.getScenesFeed.mock.lastCall?.[9]).toBeUndefined();
+    expect(discoverService.getScenesFeed.mock.lastCall?.[9]).toBe('OR');
     expect(navigateSpy.mock.lastCall?.[1]?.queryParams.performerMode).toBeNull();
     queryParamMap$.next(convertToParamMap({ performers: 'p-1,p-2', performerMode: 'AND' }));
     expect(c.selectedPerformerMode()).toBe('AND');
@@ -494,5 +502,43 @@ describe('ScenesPageComponent', () => {
     expect(navigateSpy.mock.lastCall?.[1]?.queryParams).toMatchObject({
       source: 'TPDB',
     });
+  });
+
+  it('loads a popularity link and carries the sort only between supported catalogs', async () => {
+    const { fixture, discoverService, navigateSpy } = await renderPage(
+      { source: 'STASHDB', sort: 'POPULARITY' },
+      {
+        setupStatus: buildSetupStatus({ catalogProviders: ['STASHDB', 'FANSDB', 'TPDB'] }),
+      },
+    );
+    const component = fixture.componentInstance as any;
+
+    expect(discoverService.getScenesFeed.mock.lastCall?.slice(0, 4)).toEqual([
+      1,
+      24,
+      'POPULARITY',
+      'DESC',
+    ]);
+    expect(component.sortOptions()).toContainEqual({ value: 'POPULARITY', label: 'Most popular' });
+
+    component.onSourceChanged('FANSDB');
+    expect(discoverService.getScenesFeed.mock.lastCall?.[10]).toBe('FANSDB');
+    expect(discoverService.getScenesFeed.mock.lastCall?.[2]).toBe('POPULARITY');
+
+    component.onSourceChanged('TPDB');
+    expect(discoverService.getScenesFeed.mock.lastCall?.[10]).toBe('TPDB');
+    expect(discoverService.getScenesFeed.mock.lastCall?.[2]).toBe('DATE');
+    expect(
+      component.sortOptions().some(({ value }: { value: string }) => value === 'POPULARITY'),
+    ).toBe(false);
+    expect(navigateSpy.mock.lastCall?.[1]?.queryParams).toMatchObject({
+      source: 'TPDB',
+      sort: 'DATE',
+    });
+
+    component.onSourceChanged('ALL');
+    expect(
+      component.sortOptions().some(({ value }: { value: string }) => value === 'POPULARITY'),
+    ).toBe(false);
   });
 });

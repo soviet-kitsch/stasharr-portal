@@ -1,5 +1,6 @@
 import { IntegrationStatus, IntegrationType } from '@prisma/client';
 import { IntegrationsService } from '../integrations/integrations.service';
+import { LibrarySceneQueryService } from '../library/library-scene-query.service';
 import { CatalogProviderService } from '../providers/catalog/catalog-provider.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { StashAdapter } from '../providers/stash/stash.adapter';
@@ -17,6 +18,8 @@ describe('ScenesService', () => {
   } as unknown as IntegrationsService;
   const catalogProviderService = {
     getConfiguredCatalogProvider: jest.fn(),
+    getConfiguredCatalogProviders: jest.fn(),
+    getCatalogProviderByKey: jest.fn(),
   } as unknown as CatalogProviderService;
   const studioNetworkFavorite = { findMany: jest.fn(), findUnique: jest.fn() };
 
@@ -117,6 +120,9 @@ describe('ScenesService', () => {
         baseUrl: stashdbIntegration.baseUrl,
         apiKey: stashdbIntegration.apiKey,
       });
+    catalogProviderService.getConfiguredCatalogProviders = jest
+      .fn()
+      .mockResolvedValue([]);
 
     stashdbAdapter.getSceneById = jest.fn().mockResolvedValue(sceneDetails);
     stashdbAdapter.getScenesBySort = jest.fn().mockResolvedValue({
@@ -301,6 +307,93 @@ describe('ScenesService', () => {
       tagFilter: undefined,
       studioIds: [],
     });
+  });
+
+  it.each(['STASHDB', 'FANSDB'] as const)(
+    'keeps the native popularity order and pagination for %s',
+    async (source) => {
+      const baseUrl = `https://${source.toLowerCase()}.local/graphql`;
+      catalogProviderService.getCatalogProviderByKey = jest
+        .fn()
+        .mockResolvedValue({ providerKey: source, baseUrl, apiKey: null });
+      stashdbAdapter.getScenesBySort = jest.fn().mockResolvedValue({
+        total: 50,
+        scenes: [
+          { id: 'older', releaseDate: '2021-01-01' },
+          { id: 'newer', releaseDate: '2026-01-01' },
+        ],
+      });
+
+      const feed = await service.getScenesFeed(
+        2,
+        2,
+        'POPULARITY',
+        'DESC',
+        [],
+        'OR',
+        undefined,
+        [],
+        [],
+        'OR',
+        source,
+      );
+
+      expect(
+        feed.items.map((scene) => [scene.source, scene.releaseDate]),
+      ).toEqual([
+        [source, '2021-01-01'],
+        [source, '2026-01-01'],
+      ]);
+      expect(feed).toMatchObject({ page: 2, total: 50, hasMore: true });
+      expect(stashdbAdapter.getScenesBySort).toHaveBeenCalledWith(
+        expect.objectContaining({
+          page: 2,
+          perPage: 2,
+          sort: 'POPULARITY',
+          direction: 'DESC',
+        }),
+      );
+      if (source === 'FANSDB') {
+        expect(
+          catalogProviderService.getCatalogProviderByKey,
+        ).toHaveBeenCalledWith('FANSDB');
+        expect(stashdbAdapter.getScenesBySort).toHaveBeenCalledWith(
+          expect.objectContaining({ baseUrl }),
+        );
+      }
+    },
+  );
+
+  it('rejects popularity for a combined feed or ThePornDB', async () => {
+    const tpdb = { providerKey: 'TPDB' };
+    catalogProviderService.getCatalogProviderByKey = jest
+      .fn()
+      .mockResolvedValue(tpdb);
+    catalogProviderService.getConfiguredCatalogProviders = jest
+      .fn()
+      .mockResolvedValue([{ providerKey: 'STASHDB' }, tpdb]);
+
+    await expect(service.getScenesFeed(1, 24, 'POPULARITY')).rejects.toThrow(
+      'Select StashDB or FansDB',
+    );
+    await expect(
+      service.getScenesFeed(
+        1,
+        24,
+        'POPULARITY',
+        'DESC',
+        [],
+        'OR',
+        undefined,
+        [],
+        [],
+        'OR',
+        'TPDB',
+      ),
+    ).rejects.toThrow(
+      'ThePornDB does not support sorting scenes by popularity',
+    );
+    expect(stashdbAdapter.getScenesBySort).not.toHaveBeenCalled();
   });
 
   it('forwards ALL favorites filter to stashdb adapter', async () => {
@@ -632,6 +725,7 @@ describe('ScenesService', () => {
     const librarySceneIndex = {
       findMany: jest.fn().mockResolvedValue([
         {
+          stashSceneId: '711',
           linkedCatalogRefs: ['TPDB|9002'],
         },
       ]),
@@ -694,6 +788,22 @@ describe('ScenesService', () => {
         catalogFavorite,
       } as unknown as PrismaService,
       tpdbAdapter as any,
+      {
+        getScenesFeed: jest.fn().mockResolvedValue({
+          total: 1,
+          hasMore: false,
+          items: [
+            {
+              id: '711',
+              title: 'Local title can differ',
+              releaseDate: '2026-02-09',
+              source: 'STASH',
+              sources: ['STASH', 'TPDB'],
+              viewUrl: 'http://stash.local/scenes/711',
+            },
+          ],
+        }),
+      } as unknown as LibrarySceneQueryService,
     );
 
     stashdbAdapter.getScenesBySort = jest
@@ -755,7 +865,7 @@ describe('ScenesService', () => {
     expect(feed.items[1]).toMatchObject({
       id: 'tpdb:9002',
       source: 'TPDB',
-      sources: ['TPDB'],
+      sources: ['TPDB', 'STASH'],
       status: { state: 'AVAILABLE' },
       requestable: false,
     });
@@ -778,6 +888,43 @@ describe('ScenesService', () => {
     );
     expect(filteredFeed.items[0].id).toBe('tpdb:9001');
     expect(filteredFeed.items[0].requestable).toBe(false);
+
+    const browse = (source: 'ALL' | 'STASH' | 'TPDB') =>
+      multiCatalogService.getScenesFeed(
+        1,
+        24,
+        'DATE',
+        'DESC',
+        [],
+        'OR',
+        undefined,
+        [],
+        [],
+        'OR',
+        source,
+      );
+    const all = await browse('ALL');
+    expect(all.items).toHaveLength(2);
+    expect(all.items[1]).toMatchObject({
+      id: 'tpdb:9002',
+      sources: ['TPDB', 'STASH'],
+    });
+    const stash = await browse('STASH');
+    expect(stash.items).toMatchObject([
+      {
+        id: 'stash:711',
+        source: 'STASH',
+        sources: ['STASH', 'TPDB'],
+        viewUrl: 'http://stash.local/scenes/711',
+        status: { state: 'AVAILABLE' },
+      },
+    ]);
+    expect((await browse('TPDB')).items[1]).toMatchObject({
+      id: 'tpdb:9002',
+      source: 'TPDB',
+      sources: ['TPDB', 'STASH'],
+      status: { state: 'AVAILABLE' },
+    });
   });
 
   it('loads fansdb and tpdb scene details without Whisparr lookup and stores tpdb studio favorites locally', async () => {

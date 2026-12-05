@@ -9,6 +9,6 @@ import { LibraryService } from './library.service';
   imports: [PrismaModule, StashModule],
   controllers: [LibraryController],
   providers: [LibraryService, LibrarySceneQueryService],
-  exports: [LibraryService],
+  exports: [LibraryService, LibrarySceneQueryService],
 })
 export class LibraryModule {}

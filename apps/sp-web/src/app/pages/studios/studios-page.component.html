@@ -1,7 +1,6 @@
 <main>
   <header>
     <h1>Studios</h1>
-    <p>Studio feed from the catalog provider configured for this instance.</p>
     @if (!loading() && !error()) {
       <p class="state">Total studios: {{ total() }}</p>
     }
@@ -9,6 +8,20 @@
 
   <section class="controls-shell" aria-label="Studios controls">
     <div class="controls-row">
+      <label class="control-field app-control-field">
+        <span>Source</span>
+        <p-select
+          inputId="studios-source"
+          [ngModel]="selectedSource()"
+          (ngModelChange)="onSourceChanged($event)"
+          [options]="sourceOptions()"
+          optionLabel="label"
+          optionValue="value"
+          [appendTo]="'body'"
+          panelStyleClass="app-overlay-panel"
+        />
+      </label>
+
       <label class="control-field">
         <span>Filter Studio Name</span>
         <input
@@ -81,20 +94,23 @@
         <article class="studio-card">
           <a
             class="studio-link-stretch"
-            [routerLink]="['/studio', item.id]"
+            [routerLink]="item.source === 'STASH' ? null : ['/studio', item.id]"
+            [attr.href]="item.viewUrl ?? null"
             [queryParams]="{ returnTo: currentRouteUrl() }"
             [attr.aria-label]="'View studio ' + item.name"
           ></a>
 
-          <app-studio-favorite
-            class="favorite-star"
-            [studioId]="item.id"
-            [studioName]="item.name"
-            [isFavorite]="item.isFavorite"
-            [isNetworkFavorite]="item.isNetworkFavorite"
-            [canFavoriteNetwork]="item.canFavoriteNetwork"
-            (favoriteChange)="onStudioFavoriteChange($event)"
-          />
+          @if (item.source !== 'STASH') {
+            <app-studio-favorite
+              class="favorite-star"
+              [studioId]="item.id"
+              [studioName]="item.name"
+              [isFavorite]="item.isFavorite"
+              [isNetworkFavorite]="item.isNetworkFavorite"
+              [canFavoriteNetwork]="item.canFavoriteNetwork"
+              (favoriteChange)="onStudioFavoriteChange($event)"
+            />
+          }
 
           @if (item.imageUrl) {
             <img class="studio-image" [src]="item.imageUrl" [alt]="item.name + ' logo'" loading="lazy" />
@@ -106,6 +122,9 @@
 
           <div class="studio-meta">
             <p class="studio-name">{{ item.name }}</p>
+            @if (studioSourceLabel(item); as sourceLabel) {
+              <p class="state">{{ sourceLabel }}</p>
+            }
             @if (item.childStudios.length > 0) {
               <p class="child-summary">
                 Child studios: {{ item.childStudios.length }}

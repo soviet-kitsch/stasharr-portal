@@ -1,3 +1,8 @@
+import {
+  discoverySourceOptions,
+  readSourceFilter,
+  type DiscoverySourceFilter,
+} from '../../core/api/discovery-source';
 import { studioOptionsForGroup } from '../../shared/studio-options';
 import {
   FeedState,
@@ -35,12 +40,9 @@ import { ProgressSpinner } from 'primeng/progressspinner';
 import { Select } from 'primeng/select';
 import { DiscoverService } from '../../core/api/discover.service';
 import {
-  ALL_CATALOG_PROVIDER_TYPES,
-  type CatalogProviderType,
   integrationLabel,
 } from '../../core/api/integrations.types';
 import {
-  type CatalogSourceFilter,
   PerformerStudioOption,
   SceneFavoritesFilter,
   SceneFeedSort,
@@ -113,6 +115,7 @@ export class ScenesPageComponent implements OnInit, AfterViewInit, OnDestroy {
     label: string;
   }> = [
     { value: 'TRENDING', label: 'Trending' },
+    { value: 'POPULARITY', label: 'Most popular' },
     { value: 'DATE', label: 'Release Date' },
     { value: 'TITLE', label: 'Title' },
     { value: 'CREATED_AT', label: 'Created At' },
@@ -195,21 +198,14 @@ export class ScenesPageComponent implements OnInit, AfterViewInit, OnDestroy {
   protected readonly selectedFavorites = signal<FavoritesFilterOption>(
     ScenesPageComponent.DEFAULT_FAVORITES,
   );
-  protected readonly selectedSource = signal<CatalogSourceFilter>('ALL');
-  protected readonly availableSources = computed<CatalogProviderType[]>(
-    () => this.setupStatusStore.status()?.catalogProviders ?? [],
+  protected readonly selectedSource = signal<DiscoverySourceFilter>('ALL');
+  protected readonly sourceOptions = computed(() =>
+    discoverySourceOptions(this.setupStatusStore.status(), this.selectedSource()),
   );
+  protected readonly availableSources = computed(() => this.sourceOptions().slice(1));
   protected readonly showSourceFilter = computed(
     () => this.availableSources().length > 1 || this.selectedSource() !== 'ALL',
   );
-  protected readonly sourceOptions = computed<
-    Array<{ label: string; value: CatalogSourceFilter }>
-  >(() => [
-    { label: 'All Sources', value: 'ALL' },
-    ...ALL_CATALOG_PROVIDER_TYPES.filter(
-      (type) => this.availableSources().includes(type) || this.selectedSource() === type,
-    ).map((type) => ({ label: integrationLabel(type), value: type })),
-  ]);
   protected readonly selectedPerformerMode = signal<SceneTagMatchMode>('OR');
   protected readonly performerMatchOptions = [
     { label: 'Any performer (OR)', value: 'OR' },
@@ -233,7 +229,13 @@ export class ScenesPageComponent implements OnInit, AfterViewInit, OnDestroy {
   protected readonly studioSearchError = signal<string | null>(null);
   protected readonly tagSearchLoading = signal(false);
   protected readonly tagSearchError = signal<string | null>(null);
-  protected readonly sortOptions = ScenesPageComponent.SORT_OPTIONS;
+  protected readonly sortOptions = computed(() =>
+    ScenesPageComponent.SORT_OPTIONS.filter(
+      (option) =>
+        (option.value !== 'POPULARITY' || this.canSortByPopularity(this.selectedSource())) &&
+        (option.value !== 'TRENDING' || this.selectedSource() !== 'STASH'),
+    ),
+  );
   protected readonly favoritesOptions = ScenesPageComponent.FAVORITES_OPTIONS;
   protected readonly tagMatchOptions = ScenesPageComponent.TAG_MATCH_OPTIONS;
   protected readonly pageAlert = computed(() =>
@@ -299,24 +301,22 @@ export class ScenesPageComponent implements OnInit, AfterViewInit, OnDestroy {
       return [];
     }
 
-    const label =
-      sources.length > 1
-        ? `${integrationLabel(item.source)} +${sources.length - 1}`
-        : integrationLabel(item.source);
-    return [{ label }];
+    return [{ label: sources.map(integrationLabel).join(' ? ') }];
   }
 
   protected onSourceChanged(nextValue: string): void {
-    const normalized: CatalogSourceFilter = ALL_CATALOG_PROVIDER_TYPES.includes(
-      nextValue as CatalogProviderType,
-    )
-      ? (nextValue as CatalogProviderType)
-      : 'ALL';
+    const normalized = readSourceFilter(nextValue);
     if (this.selectedSource() === normalized) {
       return;
     }
 
     this.selectedSource.set(normalized);
+    if (
+      (this.selectedSort() === 'POPULARITY' && !this.canSortByPopularity(normalized)) ||
+      (normalized === 'STASH' && this.selectedSort() === 'TRENDING')
+    ) {
+      this.selectedSort.set('DATE');
+    }
     this.syncUrlWithCurrentFilters(false);
     this.resetFeedAndReload();
   }
@@ -327,21 +327,21 @@ export class ScenesPageComponent implements OnInit, AfterViewInit, OnDestroy {
   }
 
   protected onSortChanged(nextValue: string): void {
-    if (
-      nextValue === 'DATE' ||
-      nextValue === 'TITLE' ||
-      nextValue === 'TRENDING' ||
-      nextValue === 'CREATED_AT' ||
-      nextValue === 'UPDATED_AT'
-    ) {
-      if (this.selectedSort() === nextValue) {
-        return;
-      }
-
-      this.selectedSort.set(nextValue);
-      this.syncUrlWithCurrentFilters(false);
-      this.resetFeedAndReload();
+    const sort = this.sortOptions().find((option) => option.value === nextValue)?.value;
+    if (!sort || this.selectedSort() === sort) {
+      return;
     }
+
+    this.selectedSort.set(sort);
+    if (sort === 'POPULARITY') {
+      this.selectedDirection.set('DESC');
+    }
+    this.syncUrlWithCurrentFilters(false);
+    this.resetFeedAndReload();
+  }
+
+  private canSortByPopularity(source: DiscoverySourceFilter): boolean {
+    return source === 'STASHDB' || source === 'FANSDB';
   }
 
   protected onDirectionChanged(nextValue: string): void {
@@ -638,38 +638,22 @@ export class ScenesPageComponent implements OnInit, AfterViewInit, OnDestroy {
       this.loadMoreError.set(null);
     }
 
-    const selectedSource =
-      this.selectedSource() === 'ALL'
-        ? undefined
-        : (this.selectedSource() as CatalogProviderType);
+    const source = this.selectedSource();
     const performerIds = this.selectedPerformers().map((performer) => performer.id);
     const performerMode = this.selectedPerformerMode();
-    const request$ = selectedSource
-      ? this.discoverService.getScenesFeed(
-          nextPage,
-          ScenesPageComponent.PAGE_SIZE,
-          this.selectedSort(),
-          this.selectedDirection(),
-          this.selectedTagIds(),
-          this.selectedTagMode(),
-          this.selectedFavoritesFilter(),
-          this.selectedStudioIds(),
-          performerIds,
-          performerMode,
-          selectedSource,
-        )
-      : this.discoverService.getScenesFeed(
-          nextPage,
-          ScenesPageComponent.PAGE_SIZE,
-          this.selectedSort(),
-          this.selectedDirection(),
-          this.selectedTagIds(),
-          this.selectedTagMode(),
-          this.selectedFavoritesFilter(),
-          this.selectedStudioIds(),
-          performerIds,
-          ...(performerMode === 'AND' ? (['AND'] as const) : ([] as const)),
-        );
+    const request$ = this.discoverService.getScenesFeed(
+      nextPage,
+      ScenesPageComponent.PAGE_SIZE,
+      this.selectedSort(),
+      this.selectedDirection(),
+      this.selectedTagIds(),
+      this.selectedTagMode(),
+      this.selectedFavoritesFilter(),
+      this.selectedStudioIds(),
+      performerIds,
+      performerMode,
+      source,
+    );
     request$
       .pipe(
         finalize(() => {
@@ -804,7 +788,7 @@ export class ScenesPageComponent implements OnInit, AfterViewInit, OnDestroy {
     sort: SceneFeedSort;
     direction: SortDirection;
     favorites: FavoritesFilterOption;
-    source: CatalogSourceFilter;
+    source: DiscoverySourceFilter;
     mode: SceneTagMatchMode;
     tagIds: string[];
     tagNamesById: Map<string, string>;
@@ -813,21 +797,16 @@ export class ScenesPageComponent implements OnInit, AfterViewInit, OnDestroy {
     performers: PerformerSelection[];
     performerMode: SceneTagMatchMode;
   } {
-    const sourceParam = queryParamMap.get('source')?.trim().toUpperCase();
-    const source: CatalogSourceFilter = ALL_CATALOG_PROVIDER_TYPES.includes(
-      sourceParam as CatalogProviderType,
-    )
-      ? (sourceParam as CatalogProviderType)
-      : 'ALL';
+    const source = readSourceFilter(queryParamMap.get('source'));
     const sortParam = queryParamMap.get('sort');
-    const sort: SceneFeedSort =
-      sortParam === 'DATE' ||
-      sortParam === 'TITLE' ||
-      sortParam === 'TRENDING' ||
-      sortParam === 'CREATED_AT' ||
-      sortParam === 'UPDATED_AT'
-        ? sortParam
-        : ScenesPageComponent.DEFAULT_SORT;
+    const requestedSort =
+      ScenesPageComponent.SORT_OPTIONS.find((option) => option.value === sortParam)?.value ??
+      ScenesPageComponent.DEFAULT_SORT;
+    const sort =
+      (requestedSort === 'POPULARITY' && !this.canSortByPopularity(source)) ||
+      (source === 'STASH' && requestedSort === 'TRENDING')
+        ? 'DATE'
+        : requestedSort;
 
     const favoritesParam = queryParamMap.get('fav');
     const favorites: FavoritesFilterOption =
@@ -918,7 +897,7 @@ export class ScenesPageComponent implements OnInit, AfterViewInit, OnDestroy {
     sort: SceneFeedSort;
     direction: SortDirection;
     favorites: FavoritesFilterOption;
-    source: CatalogSourceFilter;
+    source: DiscoverySourceFilter;
     mode: SceneTagMatchMode;
     tagIds: string[];
     tagNamesById: Map<string, string>;
@@ -1109,7 +1088,7 @@ export class ScenesPageComponent implements OnInit, AfterViewInit, OnDestroy {
           this.tagSearchLoading.set(true);
           this.tagSearchError.set(null);
 
-          return this.discoverService.searchSceneTags(query).pipe(
+          return this.discoverService.searchSceneTags(query, this.selectedSource()).pipe(
             catchError(() => {
               this.tagSearchError.set('Failed to load tag options.');
               return of<SceneTagOption[]>([]);
@@ -1143,7 +1122,7 @@ export class ScenesPageComponent implements OnInit, AfterViewInit, OnDestroy {
           this.studioSearchLoading.set(true);
           this.studioSearchError.set(null);
 
-          return this.discoverService.searchPerformerStudios(query).pipe(
+          return this.discoverService.searchPerformerStudios(query, this.selectedSource()).pipe(
             catchError(() => {
               this.studioSearchError.set('Failed to load studio options.');
               return of<PerformerStudioOption[]>([]);

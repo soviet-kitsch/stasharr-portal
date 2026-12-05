@@ -171,6 +171,8 @@ describe('StudioPageComponent', () => {
       ['studio-1'],
       ['p-1', 'p-2'],
       'AND',
+      'ALL',
+      { name: 'Studio One', parentName: undefined },
     );
     queryParamMap$.next(convertToParamMap({ performers: 'p-2', performerMode: 'OR', mode: 'AND' }));
     expect(discoverService.getScenesFeed.mock.lastCall?.slice(5)).toEqual([
@@ -179,6 +181,8 @@ describe('StudioPageComponent', () => {
       ['studio-1'],
       ['p-2'],
       'OR',
+      'ALL',
+      { name: 'Studio One', parentName: undefined },
     ]);
     paramMap$.next(convertToParamMap({ studioId: 'studio-2' }));
     expect(discoverService.getScenesFeed.mock.lastCall?.[7]).toEqual(['studio-2']);
@@ -242,6 +246,8 @@ describe('StudioPageComponent', () => {
       ['network:studio-1'],
       ['p-1', 'p-2'],
       'AND',
+      'ALL',
+      { name: 'Studio One', parentName: undefined },
     );
     expect(navigateSpy.mock.lastCall?.[1]?.queryParams.includeChildStudios).toBe('true');
     queryParamMap$.next(convertToParamMap({ performers: 'p-1,p-2', performerMode: 'AND' }));

@@ -6,6 +6,7 @@ import { LibraryService } from './library.service';
 const librarySceneListSelect = {
   stashSceneId: true,
   linkedStashId: true,
+  linkedCatalogRefs: true,
   title: true,
   description: true,
   imageUrl: true,
@@ -93,6 +94,35 @@ describe('LibraryService', () => {
     jest.mocked(stashAdapter.searchStudios).mockResolvedValue([]);
   });
 
+  it('applies catalog membership before counting or paginating local scenes', async () => {
+    librarySceneIndexFindManyMock.mockResolvedValue([
+      buildLibraryRow({ linkedCatalogRefs: ['STASHDB|stash-411', 'TPDB|42'] }),
+    ]);
+
+    const feed = await service.getScenesFeed(
+      2,
+      1,
+      'RELEASE_DATE',
+      'DESC',
+      undefined,
+      [],
+      'OR',
+      [],
+      false,
+      false,
+      false,
+      'TPDB',
+    );
+    const where = { AND: [{ catalogSources: { has: 'TPDB' } }] };
+    expect(librarySceneIndexFindManyMock).toHaveBeenCalledWith(
+      expect.objectContaining({ where, skip: 1, take: 1 }),
+    );
+    expect(librarySceneIndexAggregateMock).toHaveBeenCalledWith(
+      expect.objectContaining({ where }),
+    );
+    expect(feed.items[0].sources).toEqual(['STASH', 'STASHDB', 'TPDB']);
+  });
+
   it('builds the library feed from the local-library projection', async () => {
     const result = await service.getScenesFeed(1, 2);
 
@@ -116,6 +146,7 @@ describe('LibraryService', () => {
         localCreatedAt: new Date('2026-03-23T00:00:00.000Z'),
         type: 'SCENE',
         source: 'STASH',
+        sources: ['STASH', 'STASHDB'],
         viewUrl: 'http://stash.local/scenes/411',
       },
     ]);
@@ -174,6 +205,7 @@ describe('LibraryService', () => {
         localCreatedAt: new Date('2026-03-23T00:00:00.000Z'),
         type: 'SCENE',
         source: 'STASH',
+        sources: ['STASH', 'STASHDB'],
         viewUrl: 'http://stash.local/scenes/411',
       },
     ]);

@@ -4,7 +4,6 @@ import {
   SCENE_TAG_MATCH_MODE_VALUES,
   SORT_DIRECTION_VALUES,
   type SceneFavoritesFilter,
-  type SceneFeedSort,
   type SceneTagMatchMode,
   type SortDirection,
 } from '../../scenes/dto/scenes-query.dto';
@@ -29,7 +28,8 @@ export const HOME_RAIL_SCENE_LIMIT_MIN = 6;
 export const HOME_RAIL_SCENE_LIMIT_MAX = 30;
 export const HOME_RAIL_SCENE_LIMIT_DEFAULT = 16;
 
-export const HOME_RAIL_STASHDB_SCENE_SORT_VALUES = SCENE_FEED_SORT_VALUES;
+export const HOME_RAIL_STASHDB_SCENE_SORT_VALUES =
+  SCENE_FEED_SORT_VALUES.filter((sort) => sort !== 'POPULARITY');
 export const HOME_RAIL_STASH_SCENE_SORT_VALUES = [
   'CREATED_AT',
   'UPDATED_AT',
@@ -39,8 +39,10 @@ export const HOME_RAIL_DIRECTION_VALUES = SORT_DIRECTION_VALUES;
 export const HOME_RAIL_FAVORITES_VALUES = SCENE_FAVORITES_FILTER_VALUES;
 export const HOME_RAIL_TAG_MODE_VALUES = SCENE_TAG_MATCH_MODE_VALUES;
 
-export type HomeRailStashdbSceneSort = SceneFeedSort;
-export type HomeRailStashSceneSort = (typeof HOME_RAIL_STASH_SCENE_SORT_VALUES)[number];
+export type HomeRailStashdbSceneSort =
+  (typeof HOME_RAIL_STASHDB_SCENE_SORT_VALUES)[number];
+export type HomeRailStashSceneSort =
+  (typeof HOME_RAIL_STASH_SCENE_SORT_VALUES)[number];
 export type HomeRailDirection = SortDirection;
 export type HomeRailFavorites = SceneFavoritesFilter;
 export type HomeRailTagMode = SceneTagMatchMode;

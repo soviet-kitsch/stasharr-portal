@@ -14,6 +14,7 @@ import {
 import { LibraryStudioOptionDto } from './dto/library-studio-option.dto';
 import { LibraryTagOptionDto } from './dto/library-tag-option.dto';
 import { LibrarySceneQueryService } from './library-scene-query.service';
+import { type DiscoverySourceFilter } from '../providers/catalog/catalog-provider.util';
 
 @Injectable()
 export class LibraryService {
@@ -35,6 +36,7 @@ export class LibraryService {
     favoritePerformersOnly = false,
     favoriteStudiosOnly = false,
     favoriteTagsOnly = false,
+    source?: DiscoverySourceFilter,
   ): Promise<LibraryScenesFeedDto> {
     return this.librarySceneQueryService.getScenesFeed(page, perPage, {
       sort,
@@ -46,6 +48,7 @@ export class LibraryService {
       favoritePerformersOnly,
       favoriteStudiosOnly,
       favoriteTagsOnly,
+      source,
     });
   }
 

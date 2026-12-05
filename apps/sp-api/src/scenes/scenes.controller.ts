@@ -27,6 +27,9 @@ export class ScenesController {
       query.performerIds,
       query.performerMode,
       query.source,
+      query.studioName
+        ? { name: query.studioName, parentName: query.studioParentName }
+        : undefined,
     );
   }
 
@@ -34,7 +37,7 @@ export class ScenesController {
   getSceneTagOptions(
     @Query() query: ScenesTagsQueryDto,
   ): Promise<SceneTagOptionDto[]> {
-    return this.scenesService.searchSceneTags(query.query);
+    return this.scenesService.searchSceneTags(query.query, query.source);
   }
 
   @Post('studios/:studioId/favorite')

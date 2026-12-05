@@ -47,6 +47,7 @@
       <label class="control-field">
         <span>Performers in Scene</span>
         <app-performer-picker
+          [source]="selectedSource()"
           [selected]="selectedPerformers()"
           (selectionChange)="onPerformersChanged($event)"
         />
@@ -149,7 +150,7 @@
             inputId="scenes-sort"
             [ngModel]="selectedSort()"
             (ngModelChange)="onSortChanged($event)"
-            [options]="sortOptions"
+            [options]="sortOptions()"
             optionLabel="label"
             optionValue="value"
             [appendTo]="'body'"
@@ -183,7 +184,7 @@
 
       @if (showSourceFilter()) {
         <label class="control-field">
-          <span>Catalog Source</span>
+          <span>Source</span>
           <p-select
             inputId="scenes-source"
             [ngModel]="selectedSource()"
@@ -245,7 +246,9 @@
           [requestable]="isRequestable(item)"
           [topBadges]="sceneCardBadges(item)"
           [sceneQueryParams]="{ returnTo: currentRouteUrl() }"
-          studioBadgeRoute="scenes"
+          [primaryLinkMode]="item.source === 'STASH' ? 'external' : 'scene'"
+          [externalHref]="item.viewUrl ?? null"
+          [studioBadgeRoute]="item.source === 'STASH' ? 'none' : 'scenes'"
           (request)="openRequestModal($event)"
         />
       }

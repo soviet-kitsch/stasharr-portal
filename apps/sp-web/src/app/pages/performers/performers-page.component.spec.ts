@@ -118,6 +118,7 @@ describe('PerformersPageComponent discovery filters', () => {
       direction: 'DESC',
       favoritesOnly: false,
       studioId: 'studio-1',
+      source: 'ALL',
     });
     expect(component.selectedStudio()).toEqual({ id: 'studio-1', label: 'Studio, Inc.' });
     expect(component.studioSelectOptions()[0].items[0].label).toBe('Studio, Inc.');
@@ -186,6 +187,7 @@ describe('PerformersPageComponent discovery filters', () => {
       direction: 'ASC',
       favoritesOnly: false,
       studioId: undefined,
+      source: 'ALL',
     });
     expect(navigate.mock.lastCall?.[1]?.queryParams).toMatchObject({
       studio: null,

@@ -24,6 +24,7 @@ import {
   parseCatalogSceneRef,
   type CatalogProviderKey,
 } from '../providers/catalog/catalog-provider.util';
+import { linkedSceneSources } from '../providers/catalog/catalog-dedup.util';
 import { CatalogProviderService } from '../providers/catalog/catalog-provider.service';
 import {
   StashAdapter,
@@ -2414,6 +2415,7 @@ export class IndexingService {
 
     await this.prisma.$transaction(async (tx) => {
       for (const item of items) {
+        const catalogSources = linkedSceneSources(item.linkedCatalogRefs ?? []);
         await tx.librarySceneIndex.upsert({
           where: {
             stashSceneId: item.id,
@@ -2422,6 +2424,7 @@ export class IndexingService {
             stashSceneId: item.id,
             linkedStashId: item.activeCatalogSceneId,
             linkedCatalogRefs: item.linkedCatalogRefs,
+            catalogSources,
             title: item.title,
             description: item.description,
             imageUrl: item.imageUrl,
@@ -2445,6 +2448,7 @@ export class IndexingService {
           update: {
             linkedStashId: item.activeCatalogSceneId,
             linkedCatalogRefs: item.linkedCatalogRefs,
+            catalogSources,
             title: item.title,
             description: item.description,
             imageUrl: item.imageUrl,

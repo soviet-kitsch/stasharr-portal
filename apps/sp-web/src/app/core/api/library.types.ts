@@ -1,3 +1,5 @@
+import { type DiscoverySource } from './discovery-source';
+
 export type LibrarySceneSort = 'CREATED_AT' | 'UPDATED_AT' | 'TITLE' | 'RELEASE_DATE';
 
 export type LibrarySortDirection = 'ASC' | 'DESC';
@@ -30,6 +32,7 @@ export interface LibrarySceneItem {
   localCreatedAt: string | null;
   type: 'SCENE';
   source: 'STASH';
+  sources?: DiscoverySource[];
   viewUrl: string;
 }
 

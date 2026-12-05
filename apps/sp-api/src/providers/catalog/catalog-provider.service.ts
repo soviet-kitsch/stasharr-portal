@@ -5,6 +5,7 @@ import {
 } from '@nestjs/common';
 import { IntegrationStatus, IntegrationType } from '@prisma/client';
 import { IntegrationsService } from '../../integrations/integrations.service';
+import { integrationBrowserBaseUrl } from '../../integrations/browser-url.util';
 import {
   CATALOG_PROVIDER_KEYS,
   type CatalogProviderIntegrationType,
@@ -28,6 +29,25 @@ export interface ConfiguredCatalogProvider {
 @Injectable()
 export class CatalogProviderService {
   constructor(private readonly integrationsService: IntegrationsService) {}
+
+  async getStashSource() {
+    const config = await this.integrationsService.findOne(
+      IntegrationType.STASH,
+    );
+    if (
+      !config.enabled ||
+      config.status !== IntegrationStatus.CONFIGURED ||
+      !config.baseUrl?.trim()
+    ) {
+      return null;
+    }
+    return {
+      providerKey: 'STASH' as const,
+      baseUrl: config.baseUrl.trim(),
+      apiKey: config.apiKey,
+      browserBase: integrationBrowserBaseUrl(config),
+    };
+  }
 
   async getInstanceCatalogProviderType(): Promise<CatalogProviderIntegrationType | null> {
     const integrations = await this.integrationsService.findAll();

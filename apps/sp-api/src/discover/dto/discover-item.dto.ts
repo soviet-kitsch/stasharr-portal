@@ -1,5 +1,5 @@
 import { SceneStatusDto } from '../../scene-status/dto/scene-status.dto';
-import { type CatalogProviderKey } from '../../providers/catalog/catalog-provider.util';
+import { type DiscoverySource } from '../../providers/catalog/catalog-provider.util';
 
 export class DiscoverItemDto {
   id!: string;
@@ -13,8 +13,9 @@ export class DiscoverItemDto {
   releaseDate!: string | null;
   duration!: number | null;
   type!: 'SCENE';
-  source!: CatalogProviderKey;
-  sources?: CatalogProviderKey[];
+  source!: DiscoverySource;
+  sources?: DiscoverySource[];
+  viewUrl?: string;
   status!: SceneStatusDto;
 }
 

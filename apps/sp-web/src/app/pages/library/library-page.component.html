@@ -41,6 +41,20 @@
     </div>
 
     <div class="controls-row app-control-grid">
+      <label class="control-field app-control-field">
+        <span>Source</span>
+        <p-select
+          inputId="library-source"
+          [ngModel]="selectedSource()"
+          (ngModelChange)="onSourceChanged($event)"
+          [options]="sourceOptions"
+          optionLabel="label"
+          optionValue="value"
+          [appendTo]="'body'"
+          panelStyleClass="app-overlay-panel"
+        />
+      </label>
+
       <label class="control-field control-field--query app-control-field">
         <span class="app-control-label">Text Query</span>
         <input
@@ -280,7 +294,7 @@
           [sceneQueryParams]="item.activeCatalogSceneId ? { returnTo: currentRouteUrl() } : null"
           [externalHref]="item.activeCatalogSceneId ? null : item.viewUrl"
           studioBadgeRoute="library"
-          [topBadges]="localCardBadges"
+          [topBadges]="localCardBadges.concat(librarySourceBadges(item))"
           [footerLink]="libraryFooterLink(item)"
           [footerLinkLabel]="item.activeCatalogSceneId ? 'View in Stash' : null"
           [footerBadgeLabel]="item.activeCatalogSceneId ? null : 'Local only'"

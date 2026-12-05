@@ -32,7 +32,7 @@ export class PerformersController {
   getStudioOptions(
     @Query() query: PerformerStudiosQueryDto,
   ): Promise<PerformerStudioOptionDto[]> {
-    return this.performersService.searchStudios(query.query);
+    return this.performersService.searchStudios(query.query, query.source);
   }
 
   @Get('network-suggestions')

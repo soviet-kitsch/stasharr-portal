@@ -241,6 +241,8 @@ interface StashTagRecord {
 interface StashStudioSearchRecord {
   id?: unknown;
   name?: unknown;
+  favorite?: boolean;
+  image_path?: string | null;
   parent_studio?: {
     id?: unknown;
     name?: unknown;
@@ -263,7 +265,20 @@ interface StashGraphqlResponse {
       tags?: StashTagRecord[];
     };
     findStudios?: {
+      count?: number;
       studios?: StashStudioSearchRecord[];
+    };
+    findPerformers?: {
+      count?: number;
+      performers?: Array<{
+        id: string;
+        name: string;
+        gender: string | null;
+        birthdate: string | null;
+        alias_list: string[];
+        favorite: boolean;
+        scene_count: number;
+      }>;
     };
   };
   errors?: Array<{ message?: unknown }>;
@@ -733,6 +748,142 @@ export class StashAdapter {
       async (query, variables) =>
         (await this.executeQuery(config, query, variables)).data,
     );
+  }
+
+  async browseStudios(
+    config: StashAdapterBaseConfig,
+    filters: {
+      page: number;
+      perPage: number;
+      name?: string;
+      sort?: string;
+      direction?: 'ASC' | 'DESC';
+      favoritesOnly?: boolean;
+    },
+  ) {
+    const data = (
+      await this.executeQuery(
+        config,
+        `
+      query BrowseStudios($filter: FindFilterType, $studio: StudioFilterType) {
+        findStudios(filter: $filter, studio_filter: $studio) {
+          count
+          studios {
+            id name favorite image_path
+            parent_studio { id name }
+            child_studios { id name }
+          }
+        }
+      }`,
+        {
+          filter: {
+            q: filters.name?.trim() || undefined,
+            page: filters.page,
+            per_page: filters.perPage,
+            sort: (filters.sort ?? 'NAME').toLowerCase(),
+            direction: filters.direction ?? 'ASC',
+          },
+          studio: filters.favoritesOnly ? { favorite: true } : undefined,
+        },
+      )
+    ).data?.findStudios;
+    const summary = (
+      value: { id?: unknown; name?: unknown } | null | undefined,
+    ) =>
+      typeof value?.id === 'string' && typeof value.name === 'string'
+        ? { id: value.id, name: value.name }
+        : null;
+    return {
+      total: data?.count ?? 0,
+      studios: (data?.studios ?? []).flatMap((studio) => {
+        const item = summary(studio);
+        return item
+          ? [
+              {
+                ...item,
+                isFavorite: studio.favorite === true,
+                canFavoriteNetwork: false,
+                imageUrl: studio.image_path
+                  ? `/api/media/stash/studios/${encodeURIComponent(item.id)}/logo`
+                  : null,
+                parentStudio: summary(studio.parent_studio),
+                childStudios: (studio.child_studios ?? []).flatMap(
+                  (child) => summary(child) ?? [],
+                ),
+              },
+            ]
+          : [];
+      }),
+    };
+  }
+
+  async browsePerformers(
+    config: StashAdapterBaseConfig,
+    filters: {
+      page: number;
+      perPage: number;
+      name?: string;
+      gender?: string;
+      sort?: string;
+      direction?: 'ASC' | 'DESC';
+      favoritesOnly?: boolean;
+      studioId?: string;
+    },
+  ) {
+    const sortFields: Record<string, string> = {
+      NAME: 'name',
+      BIRTHDATE: 'birthdate',
+      SCENE_COUNT: 'scenes_count',
+      CAREER_START_YEAR: 'career_start',
+      LAST_SCENE: 'latest_scene',
+      CREATED_AT: 'created_at',
+      UPDATED_AT: 'updated_at',
+    };
+    const data = (
+      await this.executeQuery(
+        config,
+        `
+      query BrowsePerformers($filter: FindFilterType, $performer: PerformerFilterType) {
+        findPerformers(filter: $filter, performer_filter: $performer) {
+          count
+          performers { id name gender birthdate alias_list favorite scene_count }
+        }
+      }`,
+        {
+          filter: {
+            q: filters.name?.trim() || undefined,
+            page: filters.page,
+            per_page: filters.perPage,
+            sort: sortFields[filters.sort ?? 'NAME'] ?? 'name',
+            direction: filters.direction ?? 'ASC',
+          },
+          performer: {
+            filter_favorites: filters.favoritesOnly || undefined,
+            gender:
+              filters.gender && filters.gender !== 'UNKNOWN'
+                ? { value: filters.gender, modifier: 'EQUALS' }
+                : undefined,
+            is_missing: filters.gender === 'UNKNOWN' ? 'gender' : undefined,
+            studios: filters.studioId
+              ? { value: [filters.studioId], modifier: 'INCLUDES', depth: 0 }
+              : undefined,
+          },
+        },
+      )
+    ).data?.findPerformers;
+    return {
+      total: data?.count ?? 0,
+      performers: (data?.performers ?? []).map((performer) => ({
+        id: performer.id,
+        name: performer.name,
+        gender: performer.gender,
+        sceneCount: performer.scene_count,
+        isFavorite: performer.favorite,
+        imageUrl: null,
+        aliases: performer.alias_list,
+        birthDate: performer.birthdate,
+      })),
+    };
   }
 
   async searchStudios(

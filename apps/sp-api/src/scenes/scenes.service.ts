@@ -6,11 +6,17 @@ import {
 } from '@nestjs/common';
 import { IntegrationStatus, IntegrationType } from '@prisma/client';
 import { IntegrationsService } from '../integrations/integrations.service';
+import { LibrarySceneQueryService } from '../library/library-scene-query.service';
+import { LibrarySceneFeedItemDto } from '../library/dto/library-scenes-feed.dto';
 import { integrationBrowserBaseUrl } from '../integrations/browser-url.util';
 import { PrismaService } from '../prisma/prisma.service';
 import {
   buildCrossRefGroupMap,
+  buildSceneSourceRef,
   deduplicateScenes,
+  linkedSceneSources,
+  normalizeComparableText,
+  sceneSourcePriority,
   type CatalogEntityRef,
   type DeduplicatableScene,
 } from '../providers/catalog/catalog-dedup.util';
@@ -19,13 +25,15 @@ import {
   ConfiguredCatalogProvider,
 } from '../providers/catalog/catalog-provider.service';
 import {
-  CATALOG_PROVIDER_PRIORITY,
   WHISPARR_STASHDB_ONLY_REASON,
   buildCatalogSceneRef,
+  catalogSourceFilter,
   decodeCatalogEntityId,
   encodeCatalogEntityId,
   isWhisparrRequestableProvider,
   type CatalogProviderKey,
+  type DiscoverySource,
+  type DiscoverySourceFilter,
 } from '../providers/catalog/catalog-provider.util';
 import { StashAdapter } from '../providers/stash/stash.adapter';
 import {
@@ -58,6 +66,7 @@ import {
 
 interface SourcedScene extends DeduplicatableScene {
   sequenceIndex: number;
+  localItem?: LibrarySceneFeedItemDto;
 }
 
 @Injectable()
@@ -77,6 +86,7 @@ export class ScenesService {
     private readonly whisparrAdapter: WhisparrAdapter,
     private readonly prisma: PrismaService,
     @Optional() private readonly tpdbAdapter?: TpdbAdapter,
+    @Optional() private readonly libraryScenes?: LibrarySceneQueryService,
   ) {}
 
   async getScenesFeed(
@@ -90,14 +100,137 @@ export class ScenesService {
     studioIds: string[] = [],
     performerIds: string[] = [],
     performerMode: SceneTagMatchMode = 'OR',
-    source?: CatalogProviderKey,
+    source?: DiscoverySourceFilter,
+    studioIdentity?: { name: string; parentName?: string },
   ): Promise<ScenesFeedResponseDto> {
-    const { primary, providers } = await this.resolveTargetProviders(source);
+    if (source === 'STASH' && sort === 'POPULARITY') {
+      throw new BadRequestException(
+        'Select StashDB or FansDB to sort scenes by popularity.',
+      );
+    }
+
+    const localFeed = async (targetPage: number, targetPerPage: number) => {
+      if (!this.libraryScenes) return null;
+      const localIds = (ids: string[]) =>
+        ids
+          .filter((id) => id.startsWith('stash:'))
+          .map((id) => id.slice('stash:'.length));
+      const localTagIds = localIds(tagIds);
+      let localStudioIds = studioIds.flatMap((id) =>
+        id.startsWith('network:stash:')
+          ? [`network:${id.slice('network:stash:'.length)}`]
+          : localIds([id]),
+      );
+      if (studioIdentity && studioIds.length === 1 && !localStudioIds.length) {
+        const stash = await this.catalogProviderService.getStashSource();
+        if (stash) {
+          const studios = await this.stashAdapter.browseStudios(stash, {
+            page: 1,
+            perPage: 25,
+            name: studioIdentity.name,
+          });
+          const match = this.findStudioMatch(studios.studios, studioIdentity);
+          if (match)
+            localStudioIds = [
+              studioIds[0].startsWith('network:')
+                ? `network:${match.id}`
+                : match.id,
+            ];
+        }
+      }
+      const localPerformerIds = localIds(performerIds);
+      if (
+        (tagIds.length &&
+          (!localTagIds.length ||
+            (tagMode === 'AND' && localTagIds.length !== tagIds.length))) ||
+        (studioIds.length && !localStudioIds.length) ||
+        (performerIds.length &&
+          (!localPerformerIds.length ||
+            (performerMode === 'AND' &&
+              localPerformerIds.length !== performerIds.length)))
+      ) {
+        return null;
+      }
+      return this.libraryScenes.getScenesFeed(targetPage, targetPerPage, {
+        sort:
+          sort === 'DATE' || sort === 'TRENDING' || sort === 'POPULARITY'
+            ? 'RELEASE_DATE'
+            : sort,
+        direction,
+        tagIds: localTagIds,
+        tagMode,
+        studioIds: localStudioIds,
+        performerIds: localPerformerIds,
+        performerMode,
+        favoriteMatch: favorites,
+      });
+    };
+
+    if (source === 'STASH') {
+      const local = await localFeed(page, perPage);
+      return {
+        total: local?.total ?? 0,
+        page,
+        perPage,
+        hasMore: local?.hasMore ?? false,
+        items: local?.items.map((item) => this.toLocalScene(item)) ?? [],
+      };
+    }
+
+    const { primary, providers } = await this.resolveTargetProviders(
+      catalogSourceFilter(source),
+    );
+    const includeStash = source === 'ALL' && !!this.libraryScenes;
+    if (sort === 'POPULARITY') {
+      if (providers.length !== 1 || includeStash) {
+        throw new BadRequestException(
+          'Select StashDB or FansDB to sort scenes by popularity.',
+        );
+      }
+      if (providers[0].providerKey === 'TPDB') {
+        throw new BadRequestException(
+          'ThePornDB does not support sorting scenes by popularity.',
+        );
+      }
+    }
+
     const normalizedTagIds = this.normalizeIds(tagIds);
     const normalizedStudioIds = this.normalizeIds(studioIds);
     const normalizedPerformerIds = this.normalizeIds(performerIds);
+    const resolveStudioIds = async (provider: ConfiguredCatalogProvider) => {
+      if (!studioIdentity || normalizedStudioIds.length !== 1)
+        return normalizedStudioIds;
+      if (
+        !this.partitionStudioIdsForProvider(
+          normalizedStudioIds,
+          provider.providerKey,
+          primary.providerKey,
+        ).excludedByOtherProvider
+      ) {
+        return normalizedStudioIds;
+      }
+      const query = {
+        ...provider,
+        page: 1,
+        perPage: 25,
+        name: studioIdentity.name,
+      };
+      const result = await (provider.providerKey === 'TPDB'
+        ? this.tpdbAdapter?.getStudiosFeed(query)
+        : this.stashdbAdapter.getStudiosFeed(query));
+      const match = this.findStudioMatch(result?.studios ?? [], studioIdentity);
+      if (!match) return normalizedStudioIds;
+      const id = encodeCatalogEntityId(
+        provider.providerKey,
+        match.id,
+        primary.providerKey,
+      );
+      return [
+        normalizedStudioIds[0].startsWith('network:') ? `network:${id}` : id,
+      ];
+    };
 
-    if (providers.length === 1) {
+    if (providers.length === 1 && !includeStash) {
       return this.getSingleProviderScenesFeed(
         providers[0],
         primary.providerKey,
@@ -109,7 +242,7 @@ export class ScenesService {
           tagIds: normalizedTagIds,
           tagMode,
           favorites,
-          studioIds: normalizedStudioIds,
+          studioIds: await resolveStudioIds(providers[0]),
           performerIds: normalizedPerformerIds,
           performerMode,
         },
@@ -124,26 +257,32 @@ export class ScenesService {
     const fetchPerPage =
       fetchPage === 1 ? fetchWindow : perPage;
 
-    const results = await Promise.allSettled(
-      providers.map((provider) =>
-        this.fetchProviderScenesFeed(
-          provider,
-          primary.providerKey,
-          {
-            page: fetchPage,
-            perPage: fetchPerPage,
-            sort,
-            direction,
-            tagIds: normalizedTagIds,
-            tagMode,
-            favorites,
-            studioIds: normalizedStudioIds,
-            performerIds: normalizedPerformerIds,
-            performerMode,
-          },
-        ),
+    const catalogResults = Promise.allSettled(
+      providers.map(async (provider) =>
+        this.fetchProviderScenesFeed(provider, primary.providerKey, {
+          page: fetchPage,
+          perPage: fetchPerPage,
+          sort,
+          direction,
+          tagIds: normalizedTagIds,
+          tagMode,
+          favorites,
+          studioIds: await resolveStudioIds(provider),
+          performerIds: normalizedPerformerIds,
+          performerMode,
+        }),
       ),
     );
+    const [results, localOutcome] = await Promise.all([
+      catalogResults,
+      Promise.allSettled(
+        includeStash ? [localFeed(fetchPage, fetchPerPage)] : [],
+      ),
+    ]);
+    const local =
+      localOutcome[0]?.status === 'fulfilled' ? localOutcome[0].value : null;
+    if (localOutcome[0]?.status === 'rejected')
+      this.logger.warn('Failed to query Stash scenes for the combined feed.');
 
     const successful: Array<{
       provider: ConfiguredCatalogProvider;
@@ -173,7 +312,7 @@ export class ScenesService {
       );
     });
 
-    if (successful.length === 0) {
+    if (successful.length === 0 && !local) {
       throw primaryError ?? firstError;
     }
 
@@ -203,12 +342,34 @@ export class ScenesService {
         });
       });
     }
+    if (local) {
+      rawTotalSum += local.total;
+      rawReturnedCount += local.items.length;
+      local.items.forEach((item, index) =>
+        sourcedItems.push({
+          rawId: item.id,
+          title: item.title,
+          details: item.description,
+          imageUrl: item.imageUrl,
+          studioId: item.studioId,
+          studioName: item.studio,
+          studioImageUrl: item.studioImageUrl,
+          date: item.releaseDate,
+          releaseDate: item.releaseDate,
+          productionDate: null,
+          duration: item.duration,
+          source: 'STASH',
+          sequenceIndex: index,
+          localItem: item,
+        }),
+      );
+    }
 
-    const allCatalogRefs = sourcedItems
-      .map((item) => buildCatalogSceneRef(item.source, item.rawId))
+    const allSourceRefs = sourcedItems
+      .map((item) => buildSceneSourceRef(item.source, item.rawId))
       .filter((ref): ref is string => !!ref);
-    const { crossRefGroups, stashOwnedRefs } =
-      await this.loadLibrarySceneCrossRefs(allCatalogRefs);
+    const { crossRefGroups, stashOwnedRefs, membership } =
+      await this.loadLibrarySceneCrossRefs(allSourceRefs);
 
     const deduped = deduplicateScenes(sourcedItems, crossRefGroups);
     const removedDuplicates = Math.max(0, rawReturnedCount - deduped.length);
@@ -238,7 +399,16 @@ export class ScenesService {
       items: pageWinners.map((entry) =>
         this.toFeedDtoFromWinner(
           entry.scene,
-          entry.sources,
+          [
+            ...new Set([
+              ...entry.sources,
+              ...entry.matchedRefs.flatMap(
+                ({ provider, rawId }) =>
+                  membership.get(buildSceneSourceRef(provider, rawId) ?? '') ??
+                  [],
+              ),
+            ]),
+          ],
           entry.matchedRefs,
           primary.providerKey,
           stashdbStatuses,
@@ -248,15 +418,49 @@ export class ScenesService {
     };
   }
 
-  async searchSceneTags(query?: string): Promise<SceneTagOptionDto[]> {
+  private findStudioMatch<
+    T extends { name: string; parentStudio: { name: string } | null },
+  >(
+    candidates: T[],
+    studio: { name: string; parentName?: string },
+  ): T | undefined {
+    const name = normalizeComparableText(studio.name);
+    const parent = normalizeComparableText(studio.parentName);
+    const matches = candidates.filter(
+      (candidate) =>
+        normalizeComparableText(candidate.name) === name &&
+        normalizeComparableText(candidate.parentStudio?.name) === parent,
+    );
+    return matches.length === 1 ? matches[0] : undefined;
+  }
+
+  async searchSceneTags(
+    query?: string,
+    source?: DiscoverySourceFilter,
+  ): Promise<SceneTagOptionDto[]> {
     const normalizedQuery = query?.trim() ?? '';
     if (!normalizedQuery) {
       return [];
     }
 
-    const { primary, providers } = await this.resolveTargetProviders();
-    const settled = await Promise.allSettled(
-      providers.map(async (provider) => {
+    const localOptions = async (): Promise<SceneTagOptionDto[]> => {
+      const config = await this.catalogProviderService.getStashSource();
+      if (!config) return [];
+      const tags = await this.stashAdapter.searchTags(normalizedQuery, config);
+      return tags.map(({ id, name }) => ({
+        id: `stash:${id}`,
+        name: source === 'ALL' ? `${name} (Stash)` : name,
+        description: null,
+        aliases: [],
+      }));
+    };
+    if (source === 'STASH') return localOptions();
+
+    const { primary, providers } = await this.resolveTargetProviders(
+      catalogSourceFilter(source),
+    );
+    const settled = await Promise.allSettled([
+      ...providers.map(async (provider) => {
         const config = { baseUrl: provider.baseUrl, apiKey: provider.apiKey };
         const options =
           provider.providerKey === 'TPDB'
@@ -284,7 +488,8 @@ export class ScenesService {
               : option.name,
         }));
       }),
-    );
+      ...(source === 'ALL' ? [localOptions()] : []),
+    ]);
 
     const merged: SceneTagOptionDto[] = [];
     for (const outcome of settled) {
@@ -519,17 +724,15 @@ export class ScenesService {
     );
 
     const rawIds = scenes.scenes.map((scene) => scene.id);
-    let statuses = new Map<string, SceneStatusDto>();
-    let stashOwnedRefs = new Set<string>();
-
-    if (isWhisparrRequestableProvider(provider.providerKey)) {
-      statuses = await this.sceneStatusService.resolveForScenes(rawIds);
-    } else {
-      const refs = rawIds
-        .map((rawId) => buildCatalogSceneRef(provider.providerKey, rawId))
-        .filter((ref): ref is string => !!ref);
-      ({ stashOwnedRefs } = await this.loadLibrarySceneCrossRefs(refs));
-    }
+    const refs = rawIds
+      .map((rawId) => buildCatalogSceneRef(provider.providerKey, rawId))
+      .filter((ref): ref is string => !!ref);
+    const [statuses, { membership }] = await Promise.all([
+      isWhisparrRequestableProvider(provider.providerKey)
+        ? this.sceneStatusService.resolveForScenes(rawIds)
+        : new Map<string, SceneStatusDto>(),
+      this.loadLibrarySceneCrossRefs(refs),
+    ]);
 
     return {
       total: scenes.total,
@@ -538,11 +741,13 @@ export class ScenesService {
       hasMore: options.page * options.perPage < scenes.total,
       items: scenes.scenes.map((scene) => {
         const ref = buildCatalogSceneRef(provider.providerKey, scene.id);
-        const status = isWhisparrRequestableProvider(provider.providerKey)
-          ? (statuses.get(scene.id) ?? { state: 'NOT_REQUESTED' })
-          : ref && stashOwnedRefs.has(ref)
-            ? ({ state: 'AVAILABLE' } as const)
-            : ({ state: 'NOT_REQUESTED' } as const);
+        const linkedSources = membership.get(ref ?? '') ?? [];
+        const resolvedStatus = statuses.get(scene.id);
+        const status: SceneStatusDto =
+          linkedSources.includes('STASH') &&
+          (!resolvedStatus || resolvedStatus.state === 'NOT_REQUESTED')
+            ? { state: 'AVAILABLE' }
+            : (resolvedStatus ?? { state: 'NOT_REQUESTED' });
         const requestable =
           isWhisparrRequestableProvider(provider.providerKey) &&
           isSceneStatusRequestable(status);
@@ -564,7 +769,7 @@ export class ScenesService {
               : null,
           },
           provider.providerKey,
-          [provider.providerKey],
+          [...new Set([provider.providerKey, ...linkedSources])],
           status,
           requestable,
         );
@@ -793,43 +998,62 @@ export class ScenesService {
   private async loadLibrarySceneCrossRefs(refs: string[]): Promise<{
     crossRefGroups: Map<string, string>;
     stashOwnedRefs: Set<string>;
+    membership: Map<string, DiscoverySource[]>;
   }> {
+    const membership = new Map<string, DiscoverySource[]>();
     if (refs.length === 0 || !this.prisma.librarySceneIndex?.findMany) {
       return {
         crossRefGroups: new Map(),
         stashOwnedRefs: new Set(),
+        membership,
       };
     }
 
+    const localIds = refs
+      .filter((ref) => ref.startsWith('STASH|'))
+      .map((ref) => ref.slice(6));
+    const catalogRefs = refs.filter((ref) => !ref.startsWith('STASH|'));
     const rows = await this.prisma.librarySceneIndex.findMany({
       where: {
-        linkedCatalogRefs: {
-          hasSome: refs,
-        },
+        OR: [
+          { linkedCatalogRefs: { hasSome: catalogRefs } },
+          ...(localIds.length ? [{ stashSceneId: { in: localIds } }] : []),
+        ],
       },
       select: {
+        stashSceneId: true,
         linkedCatalogRefs: true,
       },
     });
 
     const stashOwnedRefs = new Set<string>();
     for (const row of rows) {
-      for (const ref of row.linkedCatalogRefs) {
+      const sourceKeys: DiscoverySource[] = [
+        'STASH',
+        ...linkedSceneSources(row.linkedCatalogRefs),
+      ];
+      const rowRefs = [...row.linkedCatalogRefs];
+      if (row.stashSceneId) rowRefs.push(`STASH|${row.stashSceneId}`);
+      for (const ref of rowRefs) {
         stashOwnedRefs.add(ref);
+        membership.set(ref, [
+          ...new Set([...(membership.get(ref) ?? []), ...sourceKeys]),
+        ]);
       }
     }
 
     return {
       crossRefGroups: buildCrossRefGroupMap(rows),
       stashOwnedRefs,
+      membership,
     };
   }
 
   private sortDedupedScenes(
     items: Array<{
       scene: SourcedScene;
-      sources: CatalogProviderKey[];
-      matchedRefs: CatalogEntityRef[];
+      sources: DiscoverySource[];
+      matchedRefs: CatalogEntityRef<DiscoverySource>[];
     }>,
     sort: SceneFeedSort,
     direction: SortDirection,
@@ -856,22 +1080,28 @@ export class ScenesService {
       }
 
       return (
-        CATALOG_PROVIDER_PRIORITY[a.scene.source] -
-        CATALOG_PROVIDER_PRIORITY[b.scene.source]
+        sceneSourcePriority(a.scene.source) -
+        sceneSourcePriority(b.scene.source)
       );
     });
   }
 
   private toFeedDtoFromWinner(
     scene: SourcedScene,
-    sources: CatalogProviderKey[],
-    matchedRefs: CatalogEntityRef[],
+    sources: DiscoverySource[],
+    matchedRefs: CatalogEntityRef<DiscoverySource>[],
     primaryProviderKey: CatalogProviderKey,
     stashdbStatuses: Map<string, SceneStatusDto>,
     stashOwnedRefs: Set<string>,
   ): ScenesFeedItemDto {
+    if (scene.source === 'STASH' && scene.localItem) {
+      return this.toLocalScene(scene.localItem, sources);
+    }
+
+    if (scene.source === 'STASH') throw new Error('Missing local scene data');
+
     const anyOwnedInStash = matchedRefs.some((ref) => {
-      const key = buildCatalogSceneRef(ref.provider, ref.rawId);
+      const key = buildSceneSourceRef(ref.provider, ref.rawId);
       return key ? stashOwnedRefs.has(key) : false;
     });
 
@@ -908,6 +1138,20 @@ export class ScenesService {
       status,
       requestable,
     );
+  }
+
+  private toLocalScene(
+    item: LibrarySceneFeedItemDto,
+    sources = item.sources,
+  ): ScenesFeedItemDto {
+    return {
+      ...item,
+      id: `stash:${item.id}`,
+      studioId: item.studioId ? `stash:${item.studioId}` : null,
+      sources: sources ?? ['STASH'],
+      status: { state: 'AVAILABLE' },
+      requestable: false,
+    };
   }
 
   private async resolveStashAvailability(
@@ -975,7 +1219,7 @@ export class ScenesService {
       | 'duration'
     >,
     source: CatalogProviderKey,
-    sources: CatalogProviderKey[],
+    sources: DiscoverySource[],
     status: SceneStatusDto,
     requestable: boolean,
   ): ScenesFeedItemDto {
@@ -1011,6 +1255,7 @@ export class ScenesService {
     }
     const matchingIds: string[] = [];
     for (const id of ids) {
+      if (id.startsWith('stash:')) continue;
       const decoded = decodeCatalogEntityId(id, primaryProvider);
       if (decoded.provider === targetProvider && decoded.externalId) {
         matchingIds.push(decoded.externalId);
@@ -1034,6 +1279,7 @@ export class ScenesService {
     for (const rawValue of ids) {
       const isNetwork = rawValue.startsWith('network:');
       const inner = isNetwork ? rawValue.slice('network:'.length) : rawValue;
+      if (inner.startsWith('stash:')) continue;
       const decoded = decodeCatalogEntityId(inner, primaryProvider);
       if (decoded.provider === targetProvider && decoded.externalId) {
         matchingIds.push(

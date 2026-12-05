@@ -1,7 +1,9 @@
 import {
   CATALOG_PROVIDER_PRIORITY,
   type CatalogProviderKey,
+  type DiscoverySource,
   buildCatalogSceneRef,
+  parseCatalogSceneRef,
 } from './catalog-provider.util';
 import { sceneSourceUrl } from './catalog-source-identity.service';
 
@@ -17,20 +19,42 @@ export interface DeduplicatableScene {
   releaseDate: string | null;
   productionDate: string | null;
   duration: number | null;
-  source: CatalogProviderKey;
+  source: DiscoverySource;
   sourceUrls?: string[];
   performerNames?: string[];
 }
 
-export interface CatalogEntityRef {
-  provider: CatalogProviderKey;
+export interface CatalogEntityRef<
+  T extends DiscoverySource = CatalogProviderKey,
+> {
+  provider: T;
   rawId: string;
 }
 
 export interface DeduplicatedSceneResult<T extends DeduplicatableScene> {
   scene: T;
-  sources: CatalogProviderKey[];
-  matchedRefs: CatalogEntityRef[];
+  sources: T['source'][];
+  matchedRefs: CatalogEntityRef<T['source']>[];
+}
+
+export function buildSceneSourceRef(
+  source: DiscoverySource,
+  id: string,
+): string | null {
+  return source === 'STASH' ? `STASH|${id}` : buildCatalogSceneRef(source, id);
+}
+
+export function linkedSceneSources(
+  refs: readonly string[],
+): CatalogProviderKey[] {
+  return [
+    ...new Set(
+      refs.flatMap((ref) => {
+        const catalogRef = parseCatalogSceneRef(ref);
+        return catalogRef ? [catalogRef.providerKey] : [];
+      }),
+    ),
+  ];
 }
 
 export interface DeduplicatablePerformer {
@@ -42,13 +66,13 @@ export interface DeduplicatablePerformer {
   sceneCount: number;
   isFavorite: boolean;
   imageUrl: string | null;
-  source: CatalogProviderKey;
+  source: DiscoverySource;
 }
 
 export interface DeduplicatedPerformerResult<T extends DeduplicatablePerformer> {
   performer: T;
-  sources: CatalogProviderKey[];
-  matchedRefs: CatalogEntityRef[];
+  sources: T['source'][];
+  matchedRefs: CatalogEntityRef<T['source']>[];
 }
 
 export function normalizeComparableText(
@@ -67,7 +91,10 @@ export function normalizeComparableText(
 }
 
 export function buildCrossRefGroupMap(
-  rows: ReadonlyArray<{ linkedCatalogRefs: readonly string[] }>,
+  rows: ReadonlyArray<{
+    linkedCatalogRefs: readonly string[];
+    stashSceneId?: string;
+  }>,
 ): Map<string, string> {
   const parent = new Map<string, string>();
   const find = (key: string): string => {
@@ -97,6 +124,7 @@ export function buildCrossRefGroupMap(
     const refs = row.linkedCatalogRefs
       .map((entry) => entry.trim())
       .filter((entry) => entry.length > 0);
+    if (row.stashSceneId) refs.push(`STASH|${row.stashSceneId}`);
     if (refs.length < 2) {
       continue;
     }
@@ -118,9 +146,7 @@ export function deduplicateScenes<T extends DeduplicatableScene>(
   crossRefGroups?: ReadonlyMap<string, string>,
 ): DeduplicatedSceneResult<T>[] {
   const ordered = [...items].sort(
-    (a, b) =>
-      CATALOG_PROVIDER_PRIORITY[a.source] -
-      CATALOG_PROVIDER_PRIORITY[b.source],
+    (a, b) => sceneSourcePriority(a.source) - sceneSourcePriority(b.source),
   );
 
   interface WinnerRecord {
@@ -139,7 +165,7 @@ export function deduplicateScenes<T extends DeduplicatableScene>(
   const byNormalizedUrl = new Map<string, WinnerRecord>();
 
   for (const item of ordered) {
-    const refKey = buildCatalogSceneRef(item.source, item.rawId);
+    const refKey = buildSceneSourceRef(item.source, item.rawId);
     const groupKey = refKey ? (crossRefGroups?.get(refKey) ?? null) : null;
     const normalizedUrls = new Set(
       (item.sourceUrls ?? [])
@@ -177,7 +203,12 @@ export function deduplicateScenes<T extends DeduplicatableScene>(
       }
     }
 
-    if (!match && releaseDate && normalizedTitle.length >= 4) {
+    if (
+      !match &&
+      item.source !== 'STASH' &&
+      releaseDate &&
+      normalizedTitle.length >= 4
+    ) {
       match =
         winners.find((candidate) => {
           if (candidate.result.scene.source === item.source) {
@@ -286,9 +317,7 @@ export function deduplicatePerformers<T extends DeduplicatablePerformer>(
   items: readonly T[],
 ): DeduplicatedPerformerResult<T>[] {
   const ordered = [...items].sort(
-    (a, b) =>
-      CATALOG_PROVIDER_PRIORITY[a.source] -
-      CATALOG_PROVIDER_PRIORITY[b.source],
+    (a, b) => sceneSourcePriority(a.source) - sceneSourcePriority(b.source),
   );
 
   interface PerformerWinner {
@@ -394,10 +423,14 @@ export function deduplicatePerformers<T extends DeduplicatablePerformer>(
   return winners.map((entry) => entry.result);
 }
 
-function sortSources(sources: readonly CatalogProviderKey[]): CatalogProviderKey[] {
+function sortSources<T extends DiscoverySource>(sources: readonly T[]): T[] {
   return [...sources].sort(
-    (a, b) => CATALOG_PROVIDER_PRIORITY[a] - CATALOG_PROVIDER_PRIORITY[b],
+    (a, b) => sceneSourcePriority(a) - sceneSourcePriority(b),
   );
+}
+
+export function sceneSourcePriority(source: DiscoverySource): number {
+  return source === 'STASH' ? 3 : CATALOG_PROVIDER_PRIORITY[source];
 }
 
 function normalizeDate(value: string | null | undefined): string | null {

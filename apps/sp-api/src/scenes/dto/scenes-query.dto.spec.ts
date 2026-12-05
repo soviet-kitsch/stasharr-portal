@@ -5,6 +5,15 @@ import { ScenesQueryDto } from './scenes-query.dto';
 import { PerformersQueryDto } from '../../performers/dto/performers-query.dto';
 
 describe('Discovery filter query validation', () => {
+  it('accepts scene popularity with an explicit catalog source', async () => {
+    const dto = plainToInstance(ScenesQueryDto, {
+      sort: 'POPULARITY',
+      source: 'FANSDB',
+    });
+
+    expect(await validate(dto)).toEqual([]);
+  });
+
   it('validates performer match modes independently of tag modes', async () => {
     for (const performerMode of ['AND', 'OR', undefined])
       expect(

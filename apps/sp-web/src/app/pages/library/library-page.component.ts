@@ -1,3 +1,9 @@
+import { integrationLabel } from '../../core/api/integrations.types';
+import {
+  DISCOVERY_SOURCES,
+  readSourceFilter,
+  type DiscoverySourceFilter,
+} from '../../core/api/discovery-source';
 import { studioOptionsForGroup } from '../../shared/studio-options';
 import { HttpErrorResponse } from '@angular/common/http';
 import {
@@ -188,6 +194,12 @@ export class LibraryPageComponent implements OnInit, AfterViewInit, OnDestroy {
   protected readonly studioSelectOptions = signal<MultiSelectOption[]>([]);
   protected readonly studioSearchLoading = signal(false);
   protected readonly studioSearchError = signal<string | null>(null);
+  protected librarySourceBadges(item: LibrarySceneItem): SceneCardBadge[] {
+    return (item.sources ?? [])
+      .filter((source) => source !== 'STASH')
+      .map((source) => ({ label: integrationLabel(source) }));
+  }
+
   protected readonly sortOptions = LibraryPageComponent.SORT_OPTIONS;
   protected readonly tagMatchOptions = LibraryPageComponent.TAG_MATCH_OPTIONS;
   protected readonly localCardBadges = LibraryPageComponent.LOCAL_CARD_BADGES;
@@ -213,6 +225,20 @@ export class LibraryPageComponent implements OnInit, AfterViewInit, OnDestroy {
       message: `${alert.message}${freshnessHint}`,
     };
   });
+
+  protected readonly selectedSource = signal<DiscoverySourceFilter>('ALL');
+  protected readonly sourceOptions = [
+    { label: 'All Sources', value: 'ALL' },
+    ...DISCOVERY_SOURCES.map((value) => ({ label: integrationLabel(value), value })),
+  ];
+
+  protected onSourceChanged(value: string): void {
+    const source = readSourceFilter(value);
+    if (source === this.selectedSource()) return;
+    this.selectedSource.set(source);
+    this.syncUrlWithCurrentFilters(false);
+    this.resetFeedAndReload();
+  }
 
   ngOnInit(): void {
     this.runtimeHealthService.ensureStarted();
@@ -327,6 +353,7 @@ export class LibraryPageComponent implements OnInit, AfterViewInit, OnDestroy {
       this.favoritePerformersOnly() ||
       this.favoriteStudiosOnly() ||
       this.favoriteTagsOnly() ||
+      this.selectedSource() !== 'ALL' ||
       this.selectedTagMode() !== LibraryPageComponent.DEFAULT_TAG_MODE ||
       this.selectedTags().length > 0 ||
       this.selectedStudios().length > 0
@@ -348,6 +375,7 @@ export class LibraryPageComponent implements OnInit, AfterViewInit, OnDestroy {
     this.favoritePerformersOnly.set(false);
     this.favoriteStudiosOnly.set(false);
     this.favoriteTagsOnly.set(false);
+    this.selectedSource.set('ALL');
     this.selectedTagMode.set(LibraryPageComponent.DEFAULT_TAG_MODE);
     this.selectedTags.set([]);
     this.selectedTagIdsModel.set([]);
@@ -661,6 +689,7 @@ export class LibraryPageComponent implements OnInit, AfterViewInit, OnDestroy {
         favoritePerformersOnly: this.favoritePerformersOnly(),
         favoriteStudiosOnly: this.favoriteStudiosOnly(),
         favoriteTagsOnly: this.favoriteTagsOnly(),
+        ...(this.selectedSource() !== 'ALL' ? { source: this.selectedSource() } : {}),
       })
       .pipe(
         finalize(() => {
@@ -795,6 +824,7 @@ export class LibraryPageComponent implements OnInit, AfterViewInit, OnDestroy {
 
   private readUrlState(queryParamMap: import('@angular/router').ParamMap): {
     query: string;
+    source: DiscoverySourceFilter;
     sort: LibrarySceneSort;
     direction: LibrarySortDirection;
     favoritePerformersOnly: boolean;
@@ -863,6 +893,7 @@ export class LibraryPageComponent implements OnInit, AfterViewInit, OnDestroy {
 
     return {
       query,
+      source: readSourceFilter(queryParamMap.get('source')),
       sort,
       direction,
       favoritePerformersOnly,
@@ -878,6 +909,7 @@ export class LibraryPageComponent implements OnInit, AfterViewInit, OnDestroy {
 
   private applyUrlState(state: {
     query: string;
+    source: DiscoverySourceFilter;
     sort: LibrarySceneSort;
     direction: LibrarySortDirection;
     favoritePerformersOnly: boolean;
@@ -894,6 +926,7 @@ export class LibraryPageComponent implements OnInit, AfterViewInit, OnDestroy {
     const tagsChanged = !this.areStringArraysEqual(currentSelectedIds, state.tagIds);
     const studiosChanged = !this.areStringArraysEqual(currentSelectedStudioIds, state.studioIds);
     const changed =
+      this.selectedSource() !== state.source ||
       this.queryTerm() !== state.query ||
       this.selectedSort() !== state.sort ||
       this.selectedDirection() !== state.direction ||
@@ -909,6 +942,7 @@ export class LibraryPageComponent implements OnInit, AfterViewInit, OnDestroy {
     }
 
     this.queryTerm.set(state.query);
+    this.selectedSource.set(state.source);
     this.selectedSort.set(state.sort);
     this.selectedDirection.set(state.direction);
     this.favoritePerformersOnly.set(state.favoritePerformersOnly);
@@ -947,6 +981,7 @@ export class LibraryPageComponent implements OnInit, AfterViewInit, OnDestroy {
 
   private syncUrlWithCurrentFilters(replaceUrl: boolean): void {
     const next = {
+      source: this.selectedSource() === 'ALL' ? null : this.selectedSource(),
       query: this.queryTerm().trim().length > 0 ? this.queryTerm().trim() : null,
       sort: this.selectedSort() === LibraryPageComponent.DEFAULT_SORT ? null : this.selectedSort(),
       dir:
@@ -978,6 +1013,7 @@ export class LibraryPageComponent implements OnInit, AfterViewInit, OnDestroy {
 
     const current = this.route.snapshot.queryParamMap;
     if (
+      (current.get('source') ?? null) === next.source &&
       (current.get('query') ?? null) === next.query &&
       (current.get('sort') ?? null) === next.sort &&
       (current.get('dir') ?? null) === next.dir &&

@@ -1,6 +1,14 @@
+import { SetupStatusStore } from '../../core/api/setup-status.store';
+import { integrationLabel } from '../../core/api/integrations.types';
+import {
+  discoverySourceOptions,
+  readSourceFilter,
+  type DiscoverySourceFilter,
+} from '../../core/api/discovery-source';
 import {
   AfterViewInit,
   Component,
+  computed,
   ElementRef,
   OnDestroy,
   OnInit,
@@ -56,6 +64,7 @@ export class StudiosPageComponent implements OnInit, AfterViewInit, OnDestroy {
     { value: 'UPDATED_AT', label: 'Updated At' },
   ];
 
+  private readonly setupStatusStore = inject(SetupStatusStore);
   private readonly discoverService = inject(DiscoverService);
   private readonly router = inject(Router);
   private readonly route = inject(ActivatedRoute);
@@ -108,7 +117,24 @@ export class StudiosPageComponent implements OnInit, AfterViewInit, OnDestroy {
     StudiosPageComponent.DEFAULT_DIRECTION,
   );
   protected readonly favoritesOnly = signal(false);
+  protected studioSourceLabel(item: StudioFeedItem): string {
+    return (item.sources ?? []).map(integrationLabel).join(' ? ');
+  }
+
   protected readonly sortOptions = StudiosPageComponent.SORT_OPTIONS;
+
+  protected readonly selectedSource = signal<DiscoverySourceFilter>('ALL');
+  protected readonly sourceOptions = computed(() =>
+    discoverySourceOptions(this.setupStatusStore.status(), this.selectedSource()),
+  );
+
+  protected onSourceChanged(value: string): void {
+    const source = readSourceFilter(value);
+    if (source === this.selectedSource()) return;
+    this.selectedSource.set(source);
+    this.syncUrlWithCurrentFilters(false);
+    this.resetFeedAndReload();
+  }
 
   ngOnInit(): void {
     this.setupNameFilterDebounce();
@@ -264,6 +290,7 @@ export class StudiosPageComponent implements OnInit, AfterViewInit, OnDestroy {
         sort: this.selectedSort(),
         direction: this.selectedDirection(),
         favoritesOnly: this.favoritesOnly(),
+        source: this.selectedSource(),
       })
       .pipe(
         finalize(() => {
@@ -340,6 +367,7 @@ export class StudiosPageComponent implements OnInit, AfterViewInit, OnDestroy {
 
   private readUrlState(queryParamMap: import('@angular/router').ParamMap): {
     name: string;
+    source: DiscoverySourceFilter;
     sort: StudioFeedSort;
     direction: SortDirection;
     favoritesOnly: boolean;
@@ -362,6 +390,7 @@ export class StudiosPageComponent implements OnInit, AfterViewInit, OnDestroy {
 
     return {
       name,
+      source: readSourceFilter(queryParamMap.get('source')),
       sort,
       direction,
       favoritesOnly,
@@ -370,11 +399,13 @@ export class StudiosPageComponent implements OnInit, AfterViewInit, OnDestroy {
 
   private applyUrlState(state: {
     name: string;
+    source: DiscoverySourceFilter;
     sort: StudioFeedSort;
     direction: SortDirection;
     favoritesOnly: boolean;
   }): boolean {
     const changed =
+      this.selectedSource() !== state.source ||
       this.nameFilter() !== state.name ||
       this.selectedSort() !== state.sort ||
       this.selectedDirection() !== state.direction ||
@@ -385,6 +416,7 @@ export class StudiosPageComponent implements OnInit, AfterViewInit, OnDestroy {
     }
 
     this.nameFilter.set(state.name);
+    this.selectedSource.set(state.source);
     this.selectedSort.set(state.sort);
     this.selectedDirection.set(state.direction);
     this.favoritesOnly.set(state.favoritesOnly);
@@ -394,6 +426,7 @@ export class StudiosPageComponent implements OnInit, AfterViewInit, OnDestroy {
   private syncUrlWithCurrentFilters(replaceUrl: boolean): void {
     const normalizedName = this.nameFilter().trim();
     const next = {
+      source: this.selectedSource() === 'ALL' ? null : this.selectedSource(),
       q: normalizedName.length > 0 ? normalizedName : null,
       sort: this.selectedSort() === StudiosPageComponent.DEFAULT_SORT ? null : this.selectedSort(),
       dir:
@@ -405,6 +438,7 @@ export class StudiosPageComponent implements OnInit, AfterViewInit, OnDestroy {
 
     const current = this.route.snapshot.queryParamMap;
     if (
+      (current.get('source') ?? null) === next.source &&
       (current.get('q') ?? null) === next.q &&
       (current.get('sort') ?? null) === next.sort &&
       (current.get('dir') ?? null) === next.dir &&

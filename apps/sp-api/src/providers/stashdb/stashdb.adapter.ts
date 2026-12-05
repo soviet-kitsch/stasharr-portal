@@ -31,6 +31,7 @@ export interface StashdbAdapterTrendingConfig extends StashdbAdapterBaseConfig {
 export type StashdbSceneFeedSort =
   | 'DATE'
   | 'TRENDING'
+  | 'POPULARITY'
   | 'TITLE'
   | 'CREATED_AT'
   | 'UPDATED_AT';

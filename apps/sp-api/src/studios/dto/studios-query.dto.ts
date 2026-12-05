@@ -1,6 +1,10 @@
 import { Transform } from 'class-transformer';
 import { IsBoolean, IsIn, IsOptional, IsString, MaxLength } from 'class-validator';
 import { DiscoverQueryDto } from '../../discover/dto/discover-query.dto';
+import {
+  DISCOVERY_SOURCE_FILTERS,
+  type DiscoverySourceFilter,
+} from '../../providers/catalog/catalog-provider.util';
 
 export const STUDIO_SORT_VALUES = ['NAME', 'CREATED_AT', 'UPDATED_AT'] as const;
 export type StudioSort = (typeof STUDIO_SORT_VALUES)[number];
@@ -8,6 +12,10 @@ export const STUDIO_SORT_DIRECTION_VALUES = ['ASC', 'DESC'] as const;
 export type StudioSortDirection = (typeof STUDIO_SORT_DIRECTION_VALUES)[number];
 
 export class StudiosQueryDto extends DiscoverQueryDto {
+  @IsOptional()
+  @IsIn(DISCOVERY_SOURCE_FILTERS)
+  source?: DiscoverySourceFilter;
+
   @IsOptional()
   @IsIn(STUDIO_SORT_VALUES)
   sort?: StudioSort;

@@ -6,6 +6,22 @@ const CATALOG_PROVIDER_SELECTION_KEY = 'selectedForInstanceCatalogProvider';
 export const ADDITIONAL_CATALOG_PROVIDER_KEY = 'additionalCatalogProvider';
 
 export type CatalogProviderKey = (typeof CATALOG_PROVIDER_KEYS)[number];
+export const DISCOVERY_SOURCE_KEYS = [
+  'STASH',
+  ...CATALOG_PROVIDER_KEYS,
+] as const;
+export const DISCOVERY_SOURCE_FILTERS = [
+  'ALL',
+  ...DISCOVERY_SOURCE_KEYS,
+] as const;
+export type DiscoverySource = (typeof DISCOVERY_SOURCE_KEYS)[number];
+export type DiscoverySourceFilter = (typeof DISCOVERY_SOURCE_FILTERS)[number];
+
+export function catalogSourceFilter(
+  source?: DiscoverySourceFilter,
+): CatalogProviderKey | undefined {
+  return source === 'ALL' || source === 'STASH' ? undefined : source;
+}
 export type PrimaryCatalogProviderKey =
   (typeof PRIMARY_CATALOG_PROVIDER_KEYS)[number];
 export type CatalogProviderIntegrationType = CatalogProviderKey;

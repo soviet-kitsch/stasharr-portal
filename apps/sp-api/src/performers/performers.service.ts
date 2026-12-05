@@ -6,11 +6,15 @@ import {
 } from '@nestjs/common';
 import { DiscoverResponseDto } from '../discover/dto/discover-item.dto';
 import { PrismaService } from '../prisma/prisma.service';
+import { StashAdapter } from '../providers/stash/stash.adapter';
+import { ScenesService } from '../scenes/scenes.service';
+import { appendBrowserPath } from '../integrations/browser-url.util';
 import {
   buildCrossRefGroupMap,
   deduplicatePerformers,
   deduplicateScenes,
   normalizeComparableText,
+  sceneSourcePriority,
   type CatalogEntityRef,
   type DeduplicatablePerformer,
   type DeduplicatableScene,
@@ -22,10 +26,13 @@ import {
 import {
   CATALOG_PROVIDER_PRIORITY,
   buildCatalogSceneRef,
+  catalogSourceFilter,
   decodeCatalogEntityId,
   encodeCatalogEntityId,
   isWhisparrRequestableProvider,
   type CatalogProviderKey,
+  type DiscoverySource,
+  type DiscoverySourceFilter,
 } from '../providers/catalog/catalog-provider.util';
 import { hasStudioNetworks } from '../providers/studio-selection';
 import {
@@ -54,9 +61,11 @@ import {
 interface SourcedPerformer extends DeduplicatablePerformer {
   gender: PerformerGender | null;
   sequenceIndex: number;
+  viewUrl?: string;
 }
 
 interface SourcedPerformerScene extends DeduplicatableScene {
+  source: CatalogProviderKey;
   sequenceIndex: number;
 }
 
@@ -79,6 +88,8 @@ export class PerformersService {
     private readonly sceneStatusService: SceneStatusService,
     @Optional() private readonly tpdbAdapter?: TpdbAdapter,
     @Optional() private readonly prisma?: PrismaService,
+    @Optional() private readonly stashAdapter?: StashAdapter,
+    @Optional() private readonly scenesService?: ScenesService,
   ) {}
 
   async getPerformersFeed(
@@ -91,11 +102,70 @@ export class PerformersService {
       direction?: PerformerSortDirection;
       favoritesOnly?: boolean;
       studioId?: string;
-      source?: CatalogProviderKey;
+      source?: DiscoverySourceFilter;
     },
   ): Promise<PerformerFeedResponseDto> {
+    const source = filters?.source;
+    const stash =
+      this.stashAdapter && (source === 'ALL' || source === 'STASH')
+        ? await this.catalogProviderService.getStashSource()
+        : null;
+    const browseStash = async (
+      targetPage: number,
+      targetPerPage: number,
+    ): Promise<PerformerFeedResponseDto> => {
+      const localStudioId = filters?.studioId?.startsWith('stash:')
+        ? filters.studioId.slice(6)
+        : undefined;
+      if (
+        !stash ||
+        !this.stashAdapter ||
+        (filters?.studioId && !localStudioId)
+      ) {
+        return {
+          total: 0,
+          page: targetPage,
+          perPage: targetPerPage,
+          hasMore: false,
+          items: [],
+        };
+      }
+      const result = await this.stashAdapter.browsePerformers(stash, {
+        ...filters,
+        page: targetPage,
+        perPage: targetPerPage,
+        studioId: localStudioId,
+      });
+      return {
+        total: result.total,
+        page: targetPage,
+        perPage: targetPerPage,
+        hasMore: targetPage * targetPerPage < result.total,
+        items: result.performers.map((performer) => ({
+          ...performer,
+          id: `stash:${performer.id}`,
+          gender: performer.gender as PerformerGender | null,
+          cardImageUrl: performer.imageUrl,
+          source: 'STASH',
+          sources: ['STASH'],
+          viewUrl: stash.browserBase
+            ? (appendBrowserPath(
+                stash.browserBase,
+                `performers/${encodeURIComponent(performer.id)}`,
+              ) ?? undefined)
+            : undefined,
+        })),
+      };
+    };
+    if (
+      source === 'STASH' ||
+      (filters?.studioId?.startsWith('stash:') && source === 'ALL')
+    ) {
+      return browseStash(page, perPage);
+    }
+
     const { primary, providers } = await this.resolveTargetProviders(
-      filters?.source,
+      catalogSourceFilter(source),
     );
     const trimmedStudioId = filters?.studioId?.trim();
     const decodedStudio = trimmedStudioId
@@ -112,7 +182,7 @@ export class PerformersService {
       return { total: 0, page, perPage, hasMore: false, items: [] };
     }
 
-    if (eligibleProviders.length === 1) {
+    if (eligibleProviders.length === 1 && (!stash || trimmedStudioId)) {
       const target = eligibleProviders[0];
       const performers = await this.fetchProviderPerformersFeed(target, {
         page,
@@ -165,7 +235,7 @@ export class PerformersService {
     const direction =
       filters?.direction ?? PerformersService.DEFAULT_PERFORMERS_SORT_DIRECTION;
 
-    const results = await Promise.allSettled(
+    const catalogResults = Promise.allSettled(
       eligibleProviders.map((provider) =>
         this.fetchProviderPerformersFeed(provider, {
           page: fetchPage,
@@ -179,6 +249,20 @@ export class PerformersService {
         }),
       ),
     );
+    const [results, localOutcome] = await Promise.all([
+      catalogResults,
+      Promise.allSettled(
+        stash && !trimmedStudioId && sort !== 'POPULARITY'
+          ? [browseStash(fetchPage, fetchPerPage)]
+          : [],
+      ),
+    ]);
+    const local =
+      localOutcome[0]?.status === 'fulfilled' ? localOutcome[0].value : null;
+    if (localOutcome[0]?.status === 'rejected')
+      this.logger.warn(
+        'Failed to query Stash performers for the combined feed.',
+      );
 
     const successful: Array<{
       provider: ConfiguredCatalogProvider;
@@ -206,7 +290,7 @@ export class PerformersService {
       );
     });
 
-    if (successful.length === 0) {
+    if (successful.length === 0 && !local) {
       throw primaryError ?? firstError;
     }
 
@@ -231,6 +315,23 @@ export class PerformersService {
         });
       });
     }
+    if (local) {
+      rawTotalSum += local.total;
+      rawReturnedCount += local.items.length;
+      local.items.forEach((performer, index) => {
+        sourced.push({
+          rawId: performer.id.slice(6),
+          name: performer.name,
+          gender: performer.gender,
+          sceneCount: performer.sceneCount,
+          isFavorite: performer.isFavorite,
+          imageUrl: performer.imageUrl,
+          source: 'STASH',
+          sequenceIndex: index,
+          viewUrl: performer.viewUrl,
+        });
+      });
+    }
 
     const deduped = deduplicatePerformers(sourced);
     const removedDuplicates = Math.max(0, rawReturnedCount - deduped.length);
@@ -246,11 +347,14 @@ export class PerformersService {
       perPage,
       hasMore: page * perPage < total,
       items: pageWinners.map((entry) => ({
-        id: encodeCatalogEntityId(
-          entry.performer.source,
-          entry.performer.rawId,
-          primary.providerKey,
-        ),
+        id:
+          entry.performer.source === 'STASH'
+            ? `stash:${entry.performer.rawId}`
+            : encodeCatalogEntityId(
+                entry.performer.source,
+                entry.performer.rawId,
+                primary.providerKey,
+              ),
         name: entry.performer.name,
         gender: entry.performer.gender,
         sceneCount: entry.performer.sceneCount,
@@ -262,6 +366,9 @@ export class PerformersService {
             : withStashImageSize(entry.performer.imageUrl, 300),
         source: entry.performer.source,
         sources: entry.sources,
+        ...(entry.performer.viewUrl
+          ? { viewUrl: entry.performer.viewUrl }
+          : {}),
       })),
     };
   }
@@ -346,7 +453,7 @@ export class PerformersService {
       sort?: PerformerScenesSort;
       direction?: PerformerScenesSortDirection;
       onlyFavoriteStudios?: boolean;
-      source?: CatalogProviderKey;
+      source?: DiscoverySourceFilter;
     },
   ): Promise<DiscoverResponseDto> {
     const normalizedInput = performerId.trim();
@@ -379,10 +486,12 @@ export class PerformersService {
     const sort = filters?.sort ?? 'DATE';
     const direction =
       filters?.direction ?? PerformersService.DEFAULT_SCENES_SORT_DIRECTION;
+    const source = filters?.source;
+    const browseLocal = source === 'STASH' || source === 'ALL';
 
     const shouldUseSingleProviderFastPath =
       configuredProviders.length <= 1 &&
-      (!filters?.source || filters.source === targetProvider.providerKey);
+      (!source || source === targetProvider.providerKey);
 
     if (shouldUseSingleProviderFastPath) {
       return this.getSingleProviderPerformerScenes(
@@ -406,13 +515,12 @@ export class PerformersService {
       externalId,
     );
 
-    const providerTargets = filters?.source
-      ? configuredProviders.filter((p) => p.providerKey === filters.source)
-      : configuredProviders;
-
-    if (providerTargets.length === 0) {
-      return { total: 0, page, perPage, hasMore: false, items: [] };
-    }
+    const providerTargets =
+      source === 'STASH'
+        ? []
+        : catalogSourceFilter(source)
+          ? configuredProviders.filter((p) => p.providerKey === source)
+          : configuredProviders;
 
     const matchedProviderPerformers = await Promise.all(
       providerTargets.map(async (provider) => {
@@ -431,6 +539,36 @@ export class PerformersService {
       (entry): entry is { provider: ConfiguredCatalogProvider; matchedId: string } =>
         entry !== null,
     );
+
+    if (browseLocal && this.scenesService) {
+      const performerIds = activeTargets.map(({ provider, matchedId }) =>
+        encodeCatalogEntityId(
+          provider.providerKey,
+          matchedId,
+          primary.providerKey,
+        ),
+      );
+      const localId = await this.findStashPerformerId(
+        basePerformer,
+        source === 'STASH',
+      );
+      if (localId) performerIds.push(`stash:${localId}`);
+      if (!performerIds.length)
+        return { total: 0, page, perPage, hasMore: false, items: [] };
+      return this.scenesService.getScenesFeed(
+        page,
+        perPage,
+        sort,
+        direction,
+        normalizedTagIds,
+        'OR',
+        filters?.onlyFavoriteStudios ? 'STUDIO' : undefined,
+        normalizedStudioIds,
+        performerIds,
+        'OR',
+        source,
+      );
+    }
 
     if (activeTargets.length === 0) {
       return { total: 0, page, perPage, hasMore: false, items: [] };
@@ -589,15 +727,77 @@ export class PerformersService {
     };
   }
 
-  async searchStudios(query?: string): Promise<PerformerStudioOptionDto[]> {
+  private async findStashPerformerId(
+    reference: StashdbPerformerDetails,
+    required: boolean,
+  ) {
+    if (!this.stashAdapter) return null;
+    try {
+      const stash = await this.catalogProviderService.getStashSource();
+      if (!stash) return null;
+      const names = new Set(
+        [reference.name, ...reference.aliases].map(normalizeComparableText),
+      );
+      const result = await this.stashAdapter.browsePerformers(stash, {
+        page: 1,
+        perPage: 25,
+        name: reference.name,
+      });
+      const matches = result.performers.filter(
+        (performer) =>
+          names.has(normalizeComparableText(performer.name)) &&
+          (!reference.birthDate ||
+            !performer.birthDate ||
+            reference.birthDate === performer.birthDate) &&
+          (!reference.gender ||
+            reference.gender === 'UNKNOWN' ||
+            !performer.gender ||
+            reference.gender === performer.gender),
+      );
+      return matches.length === 1 ? matches[0].id : null;
+    } catch (error) {
+      if (required) throw error;
+      this.logger.warn('Could not look up the performer in Stash.');
+      return null;
+    }
+  }
+
+  async searchStudios(
+    query?: string,
+    source?: DiscoverySourceFilter,
+  ): Promise<PerformerStudioOptionDto[]> {
     const normalizedQuery = query?.trim() ?? '';
     if (!normalizedQuery) {
       return [];
     }
 
-    const { primary, providers } = await this.resolveTargetProviders();
-    const settled = await Promise.allSettled(
-      providers.map(async (provider) => {
+    const localOptions = async (): Promise<PerformerStudioOptionDto[]> => {
+      const config =
+        this.stashAdapter &&
+        (await this.catalogProviderService.getStashSource());
+      if (!config || !this.stashAdapter) return [];
+      const studios = await this.stashAdapter.searchStudios(
+        normalizedQuery,
+        config,
+      );
+      const label = (name: string) =>
+        source === 'ALL' ? `${name} (Stash)` : name;
+      return studios.map(({ id, name, childStudios }) => ({
+        id: `stash:${id}`,
+        name: label(name),
+        childStudios: childStudios.map((child) => ({
+          id: `stash:${child.id}`,
+          name: label(child.name),
+        })),
+      }));
+    };
+    if (source === 'STASH') return localOptions();
+
+    const { primary, providers } = await this.resolveTargetProviders(
+      catalogSourceFilter(source),
+    );
+    const settled = await Promise.allSettled([
+      ...providers.map(async (provider) => {
         const config = { baseUrl: provider.baseUrl, apiKey: provider.apiKey };
         const options =
           provider.providerKey === 'TPDB'
@@ -630,7 +830,8 @@ export class PerformersService {
           })),
         }));
       }),
-    );
+      ...(source === 'ALL' ? [localOptions()] : []),
+    ]);
 
     const merged: PerformerStudioOptionDto[] = [];
     for (const outcome of settled) {
@@ -1152,8 +1353,8 @@ export class PerformersService {
   private sortDedupedPerformers(
     items: Array<{
       performer: SourcedPerformer;
-      sources: CatalogProviderKey[];
-      matchedRefs: CatalogEntityRef[];
+      sources: DiscoverySource[];
+      matchedRefs: CatalogEntityRef<DiscoverySource>[];
     }>,
     sort: PerformerSort,
     direction: PerformerSortDirection,
@@ -1171,8 +1372,8 @@ export class PerformersService {
         return a.performer.sequenceIndex - b.performer.sequenceIndex;
       }
       return (
-        CATALOG_PROVIDER_PRIORITY[a.performer.source] -
-        CATALOG_PROVIDER_PRIORITY[b.performer.source]
+        sceneSourcePriority(a.performer.source) -
+        sceneSourcePriority(b.performer.source)
       );
     });
   }

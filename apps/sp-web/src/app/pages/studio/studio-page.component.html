@@ -219,6 +219,19 @@
         </label>
       }
       <div class="controls-row app-control-grid">
+        <label class="control-field app-control-field">
+          <span class="app-control-label">Source</span>
+          <p-select
+            inputId="studio-scenes-source"
+            [ngModel]="selectedSource()"
+            (ngModelChange)="onSceneSourceChanged($event)"
+            [options]="sourceOptions()"
+            optionLabel="label"
+            optionValue="value"
+            [appendTo]="'body'"
+            panelStyleClass="app-overlay-panel"
+          />
+        </label>
         <div class="control-field app-control-field">
           <span class="app-control-label">Sort</span>
           <div class="sort-with-direction app-control-inline">
@@ -263,6 +276,7 @@
         <div class="filter-panel performer-filter">
           <span class="app-control-label">Performers in Scene</span>
           <app-performer-picker
+            [source]="selectedSource()"
             [studioId]="studioSelection()"
             [selected]="selectedPerformers()"
             (selectionChange)="onPerformersChanged($event)"
@@ -347,9 +361,12 @@
         @for (item of scenes(); track item.id) {
           <app-scene-card
             [item]="item"
+            [topBadges]="sceneSourceBadges(item)"
             [requestable]="isRequestable(item)"
             [sceneQueryParams]="{ returnTo: currentRouteUrl() }"
-            studioBadgeRoute="scenes"
+            [primaryLinkMode]="item.source === 'STASH' ? 'external' : 'scene'"
+            [externalHref]="item.viewUrl ?? null"
+            [studioBadgeRoute]="item.source === 'STASH' ? 'none' : 'scenes'"
             (request)="openRequestModal($event)"
           />
         }

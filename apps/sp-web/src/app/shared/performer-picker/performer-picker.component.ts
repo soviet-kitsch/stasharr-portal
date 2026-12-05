@@ -1,3 +1,4 @@
+import { type DiscoverySourceFilter } from '../../core/api/discovery-source';
 import { isStudioNetwork } from '../studio-options';
 import { Component, Input, Output, EventEmitter, OnDestroy, inject, signal } from '@angular/core';
 import { FormsModule } from '@angular/forms';
@@ -69,6 +70,14 @@ export class PerformerPickerComponent implements OnDestroy {
     this.rebuild();
     this.search(this.term);
   }
+  private activeSource?: DiscoverySourceFilter;
+  @Input() set source(value: DiscoverySourceFilter | undefined) {
+    if (this.activeSource === value) return;
+    this.activeSource = value;
+    this.results = [];
+    this.rebuild();
+    this.search(this.term);
+  }
   private term = '';
   protected readonly selectedIds = signal<string[]>([]);
   protected readonly options = signal<PerformerSelection[]>([]);
@@ -120,6 +129,7 @@ export class PerformerPickerComponent implements OnDestroy {
       name,
       sort: 'NAME',
       direction: 'ASC',
+      ...(this.activeSource ? { source: this.activeSource } : {}),
       ...(this.studio ? { studioId: this.studio } : {}),
     });
   }

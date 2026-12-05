@@ -1,3 +1,8 @@
+import {
+  discoverySourceOptions,
+  readSourceFilter,
+  type DiscoverySourceFilter,
+} from '../../core/api/discovery-source';
 import { studioOptionsForGroup } from '../../shared/studio-options';
 import {
   AfterViewInit,
@@ -31,14 +36,11 @@ import { Select } from 'primeng/select';
 import { ToggleSwitch } from 'primeng/toggleswitch';
 import { DiscoverService } from '../../core/api/discover.service';
 import {
-  ALL_CATALOG_PROVIDER_TYPES,
-  type CatalogProviderType,
   integrationLabel,
 } from '../../core/api/integrations.types';
 import { SetupStatusStore } from '../../core/api/setup-status.store';
 import { AppNotificationsService } from '../../core/notifications/app-notifications.service';
 import {
-  type CatalogSourceFilter,
   DiscoverItem,
   PerformerDetails,
   PerformerGender,
@@ -162,21 +164,14 @@ export class PerformerPageComponent implements OnInit, AfterViewInit, OnDestroy 
     PerformerPageComponent.DEFAULT_DIRECTION,
   );
   protected readonly onlyFavoriteStudios = signal(false);
-  protected readonly selectedSource = signal<CatalogSourceFilter>('ALL');
-  protected readonly availableSources = computed<CatalogProviderType[]>(
-    () => this.setupStatusStore.status()?.catalogProviders ?? [],
+  protected readonly selectedSource = signal<DiscoverySourceFilter>('ALL');
+  protected readonly sourceOptions = computed(() =>
+    discoverySourceOptions(this.setupStatusStore.status(), this.selectedSource()),
   );
+  protected readonly availableSources = computed(() => this.sourceOptions().slice(1));
   protected readonly showSourceFilter = computed(
     () => this.availableSources().length > 1 || this.selectedSource() !== 'ALL',
   );
-  protected readonly sourceOptions = computed<
-    Array<{ label: string; value: CatalogSourceFilter }>
-  >(() => [
-    { label: 'All Sources', value: 'ALL' },
-    ...ALL_CATALOG_PROVIDER_TYPES.filter(
-      (type) => this.availableSources().includes(type) || this.selectedSource() === type,
-    ).map((type) => ({ label: integrationLabel(type), value: type })),
-  ]);
   protected readonly studioSearchTerm = signal('');
   protected readonly selectedStudios = signal<SelectedStudioChip[]>([]);
   protected readonly studioOptions = signal<PerformerStudioOption[]>([]);
@@ -364,19 +359,11 @@ export class PerformerPageComponent implements OnInit, AfterViewInit, OnDestroy 
     if (!showBadge) {
       return [];
     }
-    const label =
-      sources.length > 1
-        ? `${integrationLabel(item.source)} +${sources.length - 1}`
-        : integrationLabel(item.source);
-    return [{ label }];
+    return [{ label: sources.map(integrationLabel).join(' ? ') }];
   }
 
   protected onSceneSourceChanged(nextValue: string): void {
-    const normalized: CatalogSourceFilter = ALL_CATALOG_PROVIDER_TYPES.includes(
-      nextValue as CatalogProviderType,
-    )
-      ? (nextValue as CatalogProviderType)
-      : 'ALL';
+    const normalized = readSourceFilter(nextValue);
     if (this.selectedSource() === normalized) {
       return;
     }
@@ -716,9 +703,7 @@ export class PerformerPageComponent implements OnInit, AfterViewInit, OnDestroy 
           studioIds: this.selectedStudiosIds(),
           tagIds: this.selectedTags().map((tag) => tag.id),
           onlyFavoriteStudios: this.onlyFavoriteStudios(),
-          ...(this.selectedSource() !== 'ALL'
-            ? { source: this.selectedSource() as CatalogProviderType }
-            : {}),
+          source: this.selectedSource(),
         },
       )
       .pipe(
@@ -822,7 +807,7 @@ export class PerformerPageComponent implements OnInit, AfterViewInit, OnDestroy 
           this.studioSearchLoading.set(true);
           this.studioSearchError.set(null);
 
-          return this.discoverService.searchPerformerStudios(query).pipe(
+          return this.discoverService.searchPerformerStudios(query, this.selectedSource()).pipe(
             catchError(() => {
               this.studioSearchError.set('Failed to load studio options.');
               return of<PerformerStudioOption[]>([]);
@@ -845,14 +830,9 @@ export class PerformerPageComponent implements OnInit, AfterViewInit, OnDestroy 
     onlyFavoriteStudios: boolean;
     studioIds: string[];
     tagIds: string[];
-    source: CatalogSourceFilter;
+    source: DiscoverySourceFilter;
   } {
-    const sourceParam = queryParamMap.get('source')?.trim().toUpperCase();
-    const source: CatalogSourceFilter = ALL_CATALOG_PROVIDER_TYPES.includes(
-      sourceParam as CatalogProviderType,
-    )
-      ? (sourceParam as CatalogProviderType)
-      : 'ALL';
+    const source = readSourceFilter(queryParamMap.get('source'));
     const sortParam = queryParamMap.get('sort');
     const sort: SceneFeedSort =
       sortParam === 'DATE' ||
@@ -902,7 +882,7 @@ export class PerformerPageComponent implements OnInit, AfterViewInit, OnDestroy 
     onlyFavoriteStudios: boolean;
     studioIds: string[];
     tagIds: string[];
-    source: CatalogSourceFilter;
+    source: DiscoverySourceFilter;
   }): boolean {
     const currentStudioIds = this.selectedStudiosIds();
     const currentTagIds = this.selectedTags().map((tag) => tag.id);
@@ -1017,7 +997,7 @@ export class PerformerPageComponent implements OnInit, AfterViewInit, OnDestroy 
           this.tagSearchLoading.set(true);
           this.tagSearchError.set(null);
 
-          return this.discoverService.searchSceneTags(query).pipe(
+          return this.discoverService.searchSceneTags(query, this.selectedSource()).pipe(
             catchError(() => {
               this.tagSearchError.set('Failed to load tag options.');
               return of<SceneTagOption[]>([]);

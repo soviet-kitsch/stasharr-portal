@@ -106,6 +106,51 @@ describe('StudiosService', () => {
     });
   });
 
+  it('keeps a merged studio selectable in each catalog', async () => {
+    const fansdb = {
+      ...stashdbIntegration,
+      providerKey: 'FANSDB',
+      baseUrl: 'http://fansdb.local',
+    };
+    catalogProviderService.getConfiguredCatalogProviders = jest
+      .fn()
+      .mockResolvedValue([stashdbIntegration, fansdb]);
+    catalogProviderService.getCatalogProviderByKey = jest
+      .fn()
+      .mockResolvedValue(fansdb);
+    const primaryStudio = (
+      await stashdbAdapter.getStudiosFeed({
+        baseUrl: stashdbIntegration.baseUrl,
+        page: 1,
+        perPage: 24,
+      })
+    ).studios[0];
+    jest
+      .mocked(stashdbAdapter.getStudiosFeed)
+      .mockImplementation(async ({ baseUrl }) => ({
+        total: 1,
+        studios: [
+          {
+            ...primaryStudio,
+            id: baseUrl === fansdb.baseUrl ? 'fans-studio' : 'studio-1',
+          },
+        ],
+      }));
+
+    const all = await service.getStudiosFeed(1, 24, { source: 'ALL' });
+    expect(all.items).toMatchObject([
+      { id: 'studio-1', sources: ['STASHDB', 'FANSDB'] },
+    ]);
+    const fans = await service.getStudiosFeed(1, 24, { source: 'FANSDB' });
+    expect(fans.items).toMatchObject([
+      {
+        id: 'fansdb:fans-studio',
+        childStudios: [{ id: 'fansdb:child-1' }],
+        source: 'FANSDB',
+      },
+    ]);
+  });
+
   it('uses default query behavior for studios feed', async () => {
     studioNetworkFavorite.findMany.mockResolvedValue([{ studioId: 'studio-1' }]);
     await expect(service.getStudiosFeed()).resolves.toEqual({

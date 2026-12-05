@@ -174,7 +174,7 @@
 
         @if (showSourceFilter()) {
           <label class="control-field app-control-field">
-            <span class="app-control-label">Catalog Source</span>
+            <span class="app-control-label">Source</span>
             <p-select
               inputId="performer-scenes-source"
               [ngModel]="selectedSource()"
@@ -276,7 +276,9 @@
             [topBadges]="sceneCardBadges(item)"
             tone="surface"
             [sceneQueryParams]="{ returnTo: currentRouteUrl() }"
-            studioBadgeRoute="scenes"
+            [primaryLinkMode]="item.source === 'STASH' ? 'external' : 'scene'"
+            [externalHref]="item.viewUrl ?? null"
+            [studioBadgeRoute]="item.source === 'STASH' ? 'none' : 'scenes'"
             (request)="openRequestModal($event)"
           />
         }

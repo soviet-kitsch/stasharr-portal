@@ -270,6 +270,7 @@ describe('LibraryPageComponent', () => {
         favoritePerformersOnly: null,
         favoriteStudiosOnly: null,
         favoriteTagsOnly: null,
+        source: null,
         mode: null,
         tags: null,
         tagNames: null,
@@ -382,7 +383,7 @@ describe('LibraryPageComponent', () => {
     );
     expect(fixture.nativeElement.querySelector('.controls-row input[type="search"]')).toBeTruthy();
     expect(fixture.nativeElement.querySelectorAll('p-multiselect')).toHaveLength(2);
-    expect(fixture.nativeElement.querySelectorAll('p-select')).toHaveLength(2);
+    expect(fixture.nativeElement.querySelectorAll('p-select')).toHaveLength(3);
     expect(fixture.nativeElement.querySelector('.grid')).toBeTruthy();
   });
 

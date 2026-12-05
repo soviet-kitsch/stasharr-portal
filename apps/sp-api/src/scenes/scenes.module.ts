@@ -1,5 +1,6 @@
 import { Module } from '@nestjs/common';
 import { IntegrationsModule } from '../integrations/integrations.module';
+import { LibraryModule } from '../library/library.module';
 import { StashModule } from '../providers/stash/stash.module';
 import { StashdbModule } from '../providers/stashdb/stashdb.module';
 import { TpdbModule } from '../providers/tpdb/tpdb.module';
@@ -11,6 +12,7 @@ import { ScenesService } from './scenes.service';
 @Module({
   imports: [
     IntegrationsModule,
+    LibraryModule,
     StashdbModule,
     TpdbModule,
     SceneStatusModule,
@@ -19,5 +21,6 @@ import { ScenesService } from './scenes.service';
   ],
   controllers: [ScenesController],
   providers: [ScenesService],
+  exports: [ScenesService],
 })
 export class ScenesModule {}

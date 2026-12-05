@@ -1,7 +1,7 @@
 import { HttpClient, HttpParams } from '@angular/common/http';
 import { Injectable, inject } from '@angular/core';
 import { Observable } from 'rxjs';
-import { type CatalogProviderType } from './integrations.types';
+import { type DiscoverySourceFilter } from './discovery-source';
 import {
   DiscoverResponse,
   PerformerDetails,
@@ -43,7 +43,8 @@ export class DiscoverService {
     studioIds?: string[],
     performerIds?: string[],
     performerMode?: SceneTagMatchMode,
-    source?: CatalogProviderType,
+    source?: DiscoverySourceFilter,
+    studioIdentity?: { name: string; parentName?: string },
   ): Observable<ScenesFeedResponse> {
     let params = new HttpParams().set('page', page.toString()).set('perPage', perPage.toString());
 
@@ -73,11 +74,17 @@ export class DiscoverService {
     if (source) {
       params = params.set('source', source);
     }
+    if (studioIdentity) {
+      params = params.set('studioName', studioIdentity.name);
+      if (studioIdentity.parentName)
+        params = params.set('studioParentName', studioIdentity.parentName);
+    }
     return this.http.get<ScenesFeedResponse>('/api/scenes', { params });
   }
 
-  searchSceneTags(query: string): Observable<SceneTagOption[]> {
-    const params = new HttpParams().set('query', query);
+  searchSceneTags(query: string, source?: DiscoverySourceFilter): Observable<SceneTagOption[]> {
+    let params = new HttpParams().set('query', query);
+    if (source) params = params.set('source', source);
     return this.http.get<SceneTagOption[]>('/api/scenes/tags', { params });
   }
 
@@ -116,7 +123,7 @@ export class DiscoverService {
       direction?: SortDirection;
       favoritesOnly?: boolean;
       studioId?: string;
-      source?: CatalogProviderType;
+      source?: DiscoverySourceFilter;
     },
   ): Observable<PerformerFeedResponse> {
     let params = new HttpParams().set('page', page.toString()).set('perPage', perPage.toString());
@@ -167,7 +174,7 @@ export class DiscoverService {
       studioIds?: string[];
       tagIds?: string[];
       onlyFavoriteStudios?: boolean;
-      source?: CatalogProviderType;
+      source?: DiscoverySourceFilter;
     },
   ): Observable<DiscoverResponse> {
     let params = new HttpParams().set('page', page.toString()).set('perPage', perPage.toString());
@@ -197,8 +204,12 @@ export class DiscoverService {
     );
   }
 
-  searchPerformerStudios(query: string): Observable<PerformerStudioOption[]> {
-    const params = new HttpParams().set('query', query);
+  searchPerformerStudios(
+    query: string,
+    source?: DiscoverySourceFilter,
+  ): Observable<PerformerStudioOption[]> {
+    let params = new HttpParams().set('query', query);
+    if (source) params = params.set('source', source);
     return this.http.get<PerformerStudioOption[]>('/api/performers/studios', {
       params,
     });
@@ -233,6 +244,7 @@ export class DiscoverService {
       sort?: StudioFeedSort;
       direction?: SortDirection;
       favoritesOnly?: boolean;
+      source?: DiscoverySourceFilter;
     },
   ): Observable<StudioFeedResponse> {
     let params = new HttpParams().set('page', page.toString()).set('perPage', perPage.toString());
@@ -250,6 +262,7 @@ export class DiscoverService {
       params = params.set('favoritesOnly', 'true');
     }
 
+    if (filters?.source) params = params.set('source', filters.source);
     return this.http.get<StudioFeedResponse>('/api/studios', { params });
   }
 

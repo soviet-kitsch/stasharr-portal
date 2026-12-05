@@ -8,6 +8,7 @@ const UPGRADE = "20261027170000_integration_browser_defaults";
 const DIAGNOSTICS_UPGRADE = "20261029090000_request_diagnostics";
 const NETWORK_FAVORITES_UPGRADE = "20261113100000_studio_network_favorites";
 const MULTI_CATALOG_UPGRADE = "20261125100000_multi_catalog_providers";
+const LIBRARY_SOURCE_UPGRADE = "20261205090000_library_catalog_sources";
 const NEW_FIELDS = [
   "browserUrl",
   "defaultRootFolderPath",
@@ -69,7 +70,7 @@ try {
   );
   assert.equal(
     migrations.at(-1),
-    MULTI_CATALOG_UPGRADE,
+    LIBRARY_SOURCE_UPGRADE,
     "Review this proof before adding a later migration",
   );
   for (const migration of migrations.filter(
@@ -305,6 +306,27 @@ try {
   assert.deepEqual(remainingCatalogFavorites.rows, [
     { provider: "FANSDB", entityType: "PERFORMER", entityId: "ci-perf" },
   ]);
+  stage = "backfilling source memberships for existing Stash scenes";
+  await database.query(`INSERT INTO "LibrarySceneIndex"
+    ("stashSceneId", title, "viewUrl", "lastSyncedAt", "updatedAt", "linkedCatalogRefs")
+    VALUES ('ci-local', 'Synthetic local scene', 'http://stash-ci/scenes/1', NOW(), NOW(),
+      ARRAY['STASHDB|ci-scene', 'TPDB|100', 'TPDB|101', 'TPDB| ', 'UNKNOWN|value']),
+      ('ci-unlinked', 'Local only scene', 'http://stash-ci/scenes/2', NOW(), NOW(), ARRAY[]::TEXT[])`);
+  await database.query(
+    await readFile(path.join(migrationRoot, LIBRARY_SOURCE_UPGRADE, "migration.sql"), "utf8"),
+  );
+  assert.deepEqual((await database.query(`
+    SELECT "stashSceneId", "catalogSources" FROM "LibrarySceneIndex" ORDER BY "stashSceneId"`
+  )).rows, [
+    { stashSceneId: "ci-local", catalogSources: ["STASHDB", "TPDB"] },
+    { stashSceneId: "ci-unlinked", catalogSources: [] },
+  ]);
+  for (const provider of ["STASHDB", "TPDB"]) {
+    const membership = await database.query(`
+      SELECT "stashSceneId" FROM "LibrarySceneIndex" WHERE "catalogSources" @> ARRAY[$1]::TEXT[]`, [provider]);
+    assert.deepEqual(membership.rows, [{ stashSceneId: "ci-local" }]);
+  }
+  assert.deepEqual(await capture(), beforeDiagnostics);
   const evidence = {
     sourceCommit: process.env.GITHUB_SHA ?? "local-isolated-check",
     migration: UPGRADE,
@@ -313,6 +335,8 @@ try {
     networkFavoritesProviderIsolationPassed: true,
     multiCatalogProvidersMigration: MULTI_CATALOG_UPGRADE,
     multiCatalogProvidersPassed: true,
+    librarySourceMembershipMigration: LIBRARY_SOURCE_UPGRADE,
+    librarySourceMembershipBackfillPassed: true,
     diagnosticsRecordsPreserved: true,
     diagnosticConcurrencyAndUncertaintyGuardsPassed: true,
     baselineMigrations: migrations.filter((migration) => migration < UPGRADE)

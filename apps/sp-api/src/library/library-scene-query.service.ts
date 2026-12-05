@@ -1,4 +1,9 @@
 import { StashAdapter } from '../providers/stash/stash.adapter';
+import {
+  catalogSourceFilter,
+  type DiscoverySourceFilter,
+} from '../providers/catalog/catalog-provider.util';
+import { linkedSceneSources } from '../providers/catalog/catalog-dedup.util';
 import { hasStudioNetworks } from '../providers/studio-selection';
 import { Injectable, ServiceUnavailableException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
@@ -22,6 +27,7 @@ const librarySceneListSelect =
   Prisma.validator<Prisma.LibrarySceneIndexSelect>()({
     stashSceneId: true,
     linkedStashId: true,
+    linkedCatalogRefs: true,
     title: true,
     description: true,
     imageUrl: true,
@@ -40,6 +46,10 @@ type LibrarySceneListRow = Prisma.LibrarySceneIndexGetPayload<{
 }>;
 
 interface LibrarySceneQueryFilters {
+  source?: DiscoverySourceFilter;
+  performerIds?: string[];
+  performerMode?: LibraryTagMatchMode;
+  favoriteMatch?: 'ALL' | 'STUDIO' | 'PERFORMER';
   sort?: LibrarySceneSort;
   direction?: LibrarySortDirection;
   query?: string;
@@ -127,7 +137,10 @@ export class LibrarySceneQueryService {
 
   private async normalizeFilters(
     filters: LibrarySceneQueryFilters,
-  ): Promise<Required<LibrarySceneQueryFilters>> {
+  ): Promise<
+    Required<Omit<LibrarySceneQueryFilters, 'favoriteMatch'>> &
+      Pick<LibrarySceneQueryFilters, 'favoriteMatch'>
+  > {
     return {
       sort: filters.sort ?? LibrarySceneQueryService.DEFAULT_SORT,
       direction:
@@ -139,6 +152,10 @@ export class LibrarySceneQueryService {
       favoritePerformersOnly: filters.favoritePerformersOnly ?? false,
       favoriteStudiosOnly: filters.favoriteStudiosOnly ?? false,
       favoriteTagsOnly: filters.favoriteTagsOnly ?? false,
+      source: filters.source ?? 'ALL',
+      performerIds: this.normalizeIds(filters.performerIds ?? []),
+      performerMode: filters.performerMode ?? 'OR',
+      favoriteMatch: filters.favoriteMatch,
     };
   }
 
@@ -165,9 +182,30 @@ export class LibrarySceneQueryService {
   }
 
   private buildWhere(
-    filters: Required<LibrarySceneQueryFilters> & { query: string },
+    filters: Awaited<ReturnType<LibrarySceneQueryService['normalizeFilters']>>,
   ): Prisma.LibrarySceneIndexWhereInput {
     const andClauses: Prisma.LibrarySceneIndexWhereInput[] = [];
+    const source = catalogSourceFilter(filters.source);
+    if (source) andClauses.push({ catalogSources: { has: source } });
+
+    if (filters.performerIds.length) {
+      andClauses.push({
+        performerIds:
+          filters.performerMode === 'AND'
+            ? { hasEvery: filters.performerIds }
+            : { hasSome: filters.performerIds },
+      });
+    }
+
+    if (filters.favoriteMatch === 'ALL') {
+      andClauses.push({
+        OR: [{ hasFavoritePerformer: true }, { favoriteStudio: true }],
+      });
+    } else if (filters.favoriteMatch === 'PERFORMER') {
+      andClauses.push({ hasFavoritePerformer: true });
+    } else if (filters.favoriteMatch === 'STUDIO') {
+      andClauses.push({ favoriteStudio: true });
+    }
 
     if (filters.query) {
       andClauses.push({
@@ -289,6 +327,7 @@ export class LibrarySceneQueryService {
       localCreatedAt: row.localCreatedAt,
       type: 'SCENE',
       source: 'STASH',
+      sources: ['STASH', ...linkedSceneSources(row.linkedCatalogRefs ?? [])],
       viewUrl: browserBase
         ? (appendBrowserPath(
             browserBase,

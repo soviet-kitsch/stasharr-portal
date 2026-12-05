@@ -8,14 +8,15 @@ import {
   MaxLength,
 } from 'class-validator';
 import {
-  CATALOG_PROVIDER_KEYS,
-  type CatalogProviderKey,
+  DISCOVERY_SOURCE_FILTERS,
+  type DiscoverySourceFilter,
 } from '../../providers/catalog/catalog-provider.util';
 import { DiscoverQueryDto } from '../../discover/dto/discover-query.dto';
 
 export const SCENE_FEED_SORT_VALUES = [
   'DATE',
   'TRENDING',
+  'POPULARITY',
   'TITLE',
   'CREATED_AT',
   'UPDATED_AT',
@@ -36,6 +37,16 @@ export type SceneFavoritesFilter =
   (typeof SCENE_FAVORITES_FILTER_VALUES)[number];
 
 export class ScenesQueryDto extends DiscoverQueryDto {
+  @IsOptional()
+  @IsString()
+  @MaxLength(200)
+  studioName?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(200)
+  studioParentName?: string;
+
   @IsOptional()
   @IsIn(SCENE_FEED_SORT_VALUES)
   sort?: SceneFeedSort;
@@ -108,6 +119,6 @@ export class ScenesQueryDto extends DiscoverQueryDto {
   favorites?: SceneFavoritesFilter;
 
   @IsOptional()
-  @IsIn(CATALOG_PROVIDER_KEYS)
-  source?: CatalogProviderKey;
+  @IsIn(DISCOVERY_SOURCE_FILTERS)
+  source?: DiscoverySourceFilter;
 }

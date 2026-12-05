@@ -1,16 +1,29 @@
 import { BadRequestException, Injectable, Optional } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
+import { appendBrowserPath } from '../integrations/browser-url.util';
+import { StashAdapter } from '../providers/stash/stash.adapter';
+import {
+  normalizeComparableText,
+  sceneSourcePriority,
+} from '../providers/catalog/catalog-dedup.util';
 import { CatalogProviderService } from '../providers/catalog/catalog-provider.service';
 import {
   decodeCatalogEntityId,
   encodeCatalogEntityId,
+  catalogSourceFilter,
+  type DiscoverySource,
+  type DiscoverySourceFilter,
 } from '../providers/catalog/catalog-provider.util';
 import { StashdbSortDirection } from '../providers/stashdb/stashdb.adapter';
-import { StashdbAdapter } from '../providers/stashdb/stashdb.adapter';
+import {
+  StashdbAdapter,
+  StashdbStudiosFeedResult,
+} from '../providers/stashdb/stashdb.adapter';
 import { TpdbAdapter } from '../providers/tpdb/tpdb.adapter';
 import { StudioDetailsDto } from './dto/studio-details.dto';
 import { StudioFeedResponseDto } from './dto/studio-feed-response.dto';
 import { StudioSort } from './dto/studios-query.dto';
+import { StudioFeedItemDto } from './dto/studio-feed-item.dto';
 
 @Injectable()
 export class StudiosService {
@@ -24,6 +37,7 @@ export class StudiosService {
     private readonly stashdbAdapter: StashdbAdapter,
     private readonly prisma: PrismaService,
     @Optional() private readonly tpdbAdapter?: TpdbAdapter,
+    @Optional() private readonly stashAdapter?: StashAdapter,
   ) {}
 
   async getStudiosFeed(
@@ -34,8 +48,11 @@ export class StudiosService {
       sort?: StudioSort;
       direction?: StashdbSortDirection;
       favoritesOnly?: boolean;
+      source?: DiscoverySourceFilter;
     },
   ): Promise<StudioFeedResponseDto> {
+    if (filters?.source) return this.browseStudios(page, perPage, filters);
+
     const { providerKey, baseUrl, apiKey } =
       await this.catalogProviderService.getConfiguredCatalogProvider();
 
@@ -75,6 +92,213 @@ export class StudiosService {
         parentStudio: studio.parentStudio,
         childStudios: studio.childStudios,
       })),
+    };
+  }
+
+  private async browseStudios(
+    page: number,
+    perPage: number,
+    filters: {
+      name?: string;
+      sort?: StudioSort;
+      direction?: StashdbSortDirection;
+      favoritesOnly?: boolean;
+      source?: DiscoverySourceFilter;
+    },
+  ): Promise<StudioFeedResponseDto> {
+    const source = filters.source;
+    const primary =
+      source === 'STASH'
+        ? null
+        : await this.catalogProviderService.getConfiguredCatalogProvider();
+    const catalogKey = catalogSourceFilter(source);
+    const catalogs = !primary
+      ? []
+      : catalogKey
+        ? [
+            catalogKey === primary.providerKey
+              ? primary
+              : await this.catalogProviderService.getCatalogProviderByKey(
+                  catalogKey,
+                ),
+          ]
+        : await this.catalogProviderService.getConfiguredCatalogProviders();
+    const stash =
+      this.stashAdapter && (source === 'ALL' || source === 'STASH')
+        ? await this.catalogProviderService.getStashSource()
+        : null;
+    const combined = catalogs.length + Number(!!stash) > 1;
+    const usePrefix = combined && page * perPage <= 100;
+    const query = {
+      ...filters,
+      page: usePrefix ? 1 : page,
+      perPage: usePrefix ? Math.min((page + 1) * perPage, 100) : perPage,
+    };
+
+    const sources = await Promise.allSettled([
+      ...catalogs.map(async (provider) => {
+        const key = provider.providerKey;
+        if (key === 'TPDB') {
+          if (!this.tpdbAdapter)
+            return {
+              source: key,
+              result: { total: 0, studios: [] },
+              networkIds: new Set<string>(),
+            };
+          const favorites = await this.prisma.catalogFavorite.findMany({
+            where: { provider: key, entityType: 'STUDIO' },
+            select: { entityId: true },
+          });
+          const favoriteIds = new Set(
+            favorites.map(({ entityId }) => entityId),
+          );
+          const result = filters.favoritesOnly
+            ? await this.getTpdbFavoriteStudios(provider, query, [
+                ...favoriteIds,
+              ])
+            : await this.tpdbAdapter.getStudiosFeed({ ...provider, ...query });
+          result.studios = result.studios.map((studio) => ({
+            ...studio,
+            isFavorite: favoriteIds.has(studio.id),
+          }));
+          return { source: key, result, networkIds: new Set<string>() };
+        }
+
+        const result = await this.stashdbAdapter.getStudiosFeed({
+          ...provider,
+          ...query,
+        });
+        const favorites = await this.prisma.studioNetworkFavorite.findMany({
+          where: {
+            provider: key,
+            studioId: { in: result.studios.map(({ id }) => id) },
+          },
+          select: { studioId: true },
+        });
+        return {
+          source: key,
+          result,
+          networkIds: new Set(favorites.map(({ studioId }) => studioId)),
+        };
+      }),
+      ...(stash && this.stashAdapter
+        ? [
+            this.stashAdapter
+              .browseStudios(stash, query)
+              .then((result) => ({
+                source: stash.providerKey,
+                result,
+                networkIds: new Set<string>(),
+              })),
+          ]
+        : []),
+    ]);
+    const groups = sources.flatMap((entry) =>
+      entry.status === 'fulfilled' ? [entry.value] : [],
+    );
+    const failure = sources.find((entry) => entry.status === 'rejected');
+    if (!groups.length && failure?.status === 'rejected') throw failure.reason;
+
+    const items: StudioFeedItemDto[] = [];
+    const byName = new Map<string, StudioFeedItemDto>();
+    let duplicates = 0;
+    let total = 0;
+    for (const group of groups.sort(
+      (a, b) => sceneSourcePriority(a.source) - sceneSourcePriority(b.source),
+    )) {
+      total += group.result.total;
+      for (const studio of group.result.studios) {
+        const key = group.source;
+        const identity = `${normalizeComparableText(studio.name)}|${normalizeComparableText(studio.parentStudio?.name)}`;
+        const existing =
+          combined && identity !== '|' ? byName.get(identity) : undefined;
+        if (existing && !existing.sources?.includes(key)) {
+          existing.sources?.push(key);
+          duplicates++;
+          continue;
+        }
+        const encode = (id: string) =>
+          key === 'STASH'
+            ? `stash:${id}`
+            : encodeCatalogEntityId(key, id, primary!.providerKey);
+        const viewUrl =
+          key === 'STASH' && stash?.browserBase
+            ? (appendBrowserPath(
+                stash.browserBase,
+                `studios/${encodeURIComponent(studio.id)}`,
+              ) ?? undefined)
+            : undefined;
+        const item = {
+          ...studio,
+          id: encode(studio.id),
+          isNetworkFavorite: group.networkIds.has(studio.id),
+          parentStudio: studio.parentStudio
+            ? { ...studio.parentStudio, id: encode(studio.parentStudio.id) }
+            : null,
+          childStudios: studio.childStudios.map((child) => ({
+            ...child,
+            id: encode(child.id),
+          })),
+          source: key as DiscoverySource,
+          sources: [key] as DiscoverySource[],
+          ...(viewUrl ? { viewUrl } : {}),
+        };
+        items.push(item);
+        if (!existing) byName.set(identity, item);
+      }
+    }
+
+    if (combined && (!filters.sort || filters.sort === 'NAME')) {
+      const direction = filters.direction === 'DESC' ? -1 : 1;
+      items.sort(
+        (a, b) =>
+          direction * a.name.localeCompare(b.name) || a.id.localeCompare(b.id),
+      );
+    }
+    const offset = usePrefix ? (page - 1) * perPage : 0;
+    total -= duplicates;
+    return {
+      total,
+      page,
+      perPage,
+      hasMore: page * perPage < total,
+      items: items.slice(offset, offset + perPage),
+    };
+  }
+
+  private async getTpdbFavoriteStudios(
+    provider: { baseUrl: string; apiKey: string | null },
+    query: {
+      page: number;
+      perPage: number;
+      name?: string;
+      direction?: StashdbSortDirection;
+    },
+    ids: string[],
+  ): Promise<StashdbStudiosFeedResult> {
+    const details = await Promise.allSettled(
+      ids.map((id) => this.tpdbAdapter!.getStudioById(id, provider)),
+    );
+    const studios = details
+      .flatMap((entry) => (entry.status === 'fulfilled' ? [entry.value] : []))
+      .filter(({ name }) =>
+        name.toLowerCase().includes(query.name?.trim().toLowerCase() ?? ''),
+      )
+      .sort(
+        (a, b) =>
+          a.name.localeCompare(b.name) * (query.direction === 'DESC' ? -1 : 1),
+      )
+      .map((studio) => ({
+        ...studio,
+        isFavorite: true,
+        canFavoriteNetwork: false,
+      }));
+    return {
+      total: studios.length,
+      studios: studios.slice(
+        (query.page - 1) * query.perPage,
+        query.page * query.perPage,
+      ),
     };
   }
 

@@ -1,3 +1,10 @@
+import { integrationLabel } from '../../core/api/integrations.types';
+import { SetupStatusStore } from '../../core/api/setup-status.store';
+import {
+  discoverySourceOptions,
+  readSourceFilter,
+  type DiscoverySourceFilter,
+} from '../../core/api/discovery-source';
 import { studioNetworkValue } from '../../shared/studio-options';
 import {
   PerformerPickerComponent,
@@ -6,6 +13,7 @@ import {
 import {
   AfterViewInit,
   Component,
+  computed,
   ElementRef,
   OnDestroy,
   OnInit,
@@ -120,6 +128,7 @@ export class StudioPageComponent implements OnInit, AfterViewInit, OnDestroy {
 
   private readonly route = inject(ActivatedRoute);
   private readonly router = inject(Router);
+  private readonly setupStatusStore = inject(SetupStatusStore);
   private readonly discoverService = inject(DiscoverService);
   private readonly scenesFeedMemory = injectFeedStateMemory<FeedState<DiscoverItem>>(() => ({
     items: this.scenes(),
@@ -156,6 +165,19 @@ export class StudioPageComponent implements OnInit, AfterViewInit, OnDestroy {
   }
 
   protected readonly studioId = signal<string | null>(null);
+  protected readonly selectedSource = signal<DiscoverySourceFilter>('ALL');
+  protected readonly sourceOptions = computed(() =>
+    discoverySourceOptions(this.setupStatusStore.status(), this.selectedSource()),
+  );
+
+  protected onSceneSourceChanged(value: string): void {
+    const source = readSourceFilter(value);
+    if (source === this.selectedSource()) return;
+    this.selectedSource.set(source);
+    this.syncUrlWithCurrentFilters(false);
+    this.resetScenesAndReload();
+  }
+
   protected readonly studio = signal<StudioDetails | null>(null);
   protected readonly loadingStudio = signal(false);
   protected readonly studioError = signal<string | null>(null);
@@ -229,6 +251,7 @@ export class StudioPageComponent implements OnInit, AfterViewInit, OnDestroy {
       const studioChanged = this.studioId() !== nextStudioId;
       this.studioId.set(nextStudioId);
       if (studioChanged) {
+        this.studio.set(null);
         this.loadStudio();
       }
 
@@ -520,8 +543,12 @@ export class StudioPageComponent implements OnInit, AfterViewInit, OnDestroy {
     return this.selectedTags().some((tag) => tag.id === tagId);
   }
 
+  protected sceneSourceBadges(item: DiscoverItem) {
+    return [{ label: (item.sources ?? [item.source]).map(integrationLabel).join(' ? ') }];
+  }
+
   protected isRequestable(item: DiscoverItem): boolean {
-    return isSceneStatusRequestable(item.status);
+    return item.source === 'STASHDB' && isSceneStatusRequestable(item.status);
   }
 
   protected openRequestModal(item: SceneRequestContext): void {
@@ -564,8 +591,10 @@ export class StudioPageComponent implements OnInit, AfterViewInit, OnDestroy {
       )
       .subscribe({
         next: (details) => {
+          if (currentStudioId !== this.studioId()) return;
           this.studio.set(details);
           this.activeImageIndex.set(0);
+          if (this.hasHydratedFilterState && this.scenesPage() === 0) this.loadNextScenesPage();
         },
         error: () => {
           this.studioError.set('Failed to load studio details.');
@@ -575,7 +604,8 @@ export class StudioPageComponent implements OnInit, AfterViewInit, OnDestroy {
 
   private loadNextScenesPage(): void {
     const currentStudioId = this.studioSelection();
-    if (!currentStudioId || this.scenesInFlight() || !this.scenesHasMore()) {
+    const studio = this.studio();
+    if (!currentStudioId || !studio || this.scenesInFlight() || !this.scenesHasMore()) {
       return;
     }
 
@@ -604,6 +634,8 @@ export class StudioPageComponent implements OnInit, AfterViewInit, OnDestroy {
         [currentStudioId],
         this.selectedPerformers().map((p) => p.id),
         this.selectedPerformerMode(),
+        this.selectedSource(),
+        { name: studio.name, parentName: studio.parentStudio?.name },
       )
       .pipe(
         finalize(() => {
@@ -706,7 +738,7 @@ export class StudioPageComponent implements OnInit, AfterViewInit, OnDestroy {
           this.tagSearchLoading.set(true);
           this.tagSearchError.set(null);
 
-          return this.discoverService.searchSceneTags(query).pipe(
+          return this.discoverService.searchSceneTags(query, this.selectedSource()).pipe(
             catchError(() => {
               this.tagSearchError.set('Failed to load tag options.');
               return of<SceneTagOption[]>([]);
@@ -734,6 +766,7 @@ export class StudioPageComponent implements OnInit, AfterViewInit, OnDestroy {
 
   private readUrlFilterState(queryParamMap: import('@angular/router').ParamMap): {
     sort: SceneFeedSort;
+    source: DiscoverySourceFilter;
     direction: SortDirection;
     favorites: FavoritesFilterOption;
     mode: SceneTagMatchMode;
@@ -809,6 +842,7 @@ export class StudioPageComponent implements OnInit, AfterViewInit, OnDestroy {
 
     return {
       sort,
+      source: readSourceFilter(queryParamMap.get('source')),
       direction,
       favorites,
       mode,
@@ -822,6 +856,7 @@ export class StudioPageComponent implements OnInit, AfterViewInit, OnDestroy {
 
   private applyUrlFilterState(state: {
     sort: SceneFeedSort;
+    source: DiscoverySourceFilter;
     direction: SortDirection;
     favorites: FavoritesFilterOption;
     mode: SceneTagMatchMode;
@@ -834,6 +869,7 @@ export class StudioPageComponent implements OnInit, AfterViewInit, OnDestroy {
     const currentTagIds = this.selectedTagIds();
     const tagsChanged = !this.areStringArraysEqual(currentTagIds, state.tagIds);
     const changed =
+      this.selectedSource() !== state.source ||
       this.sceneSort() !== state.sort ||
       this.sceneSortDirection() !== state.direction ||
       this.selectedFavorites() !== state.favorites ||
@@ -851,6 +887,7 @@ export class StudioPageComponent implements OnInit, AfterViewInit, OnDestroy {
     this.selectedPerformerMode.set(state.performerMode);
     this.includeChildStudios.set(state.includeChildStudios);
     this.sceneSort.set(state.sort);
+    this.selectedSource.set(state.source);
     this.sceneSortDirection.set(state.direction);
     this.selectedFavorites.set(state.favorites);
     this.selectedTagMode.set(state.mode);
@@ -880,6 +917,7 @@ export class StudioPageComponent implements OnInit, AfterViewInit, OnDestroy {
 
   private syncUrlWithCurrentFilters(replaceUrl: boolean): void {
     const next = {
+      source: this.selectedSource() === 'ALL' ? null : this.selectedSource(),
       includeChildStudios: this.includeChildStudios() ? 'true' : null,
       performers: this.selectedPerformers().length
         ? this.selectedPerformers()
@@ -914,6 +952,7 @@ export class StudioPageComponent implements OnInit, AfterViewInit, OnDestroy {
 
     const current = this.route.snapshot.queryParamMap;
     if (
+      (current.get('source') ?? null) === next.source &&
       (current.get('includeChildStudios') ?? null) === next.includeChildStudios &&
       (current.get('performers') ?? null) === next.performers &&
       (current.get('performerNames') ?? null) === next.performerNames &&

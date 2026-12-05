@@ -1,3 +1,4 @@
+import { type DiscoverySource } from './discovery-source';
 import { CatalogProviderType } from './integrations.types';
 
 export type SceneStatusState =
@@ -28,8 +29,9 @@ export interface DiscoverItem {
   releaseDate: string | null;
   duration: number | null;
   type: 'SCENE';
-  source: CatalogProviderType;
-  sources?: CatalogProviderType[];
+  source: DiscoverySource;
+  sources?: DiscoverySource[];
+  viewUrl?: string;
   status: SceneStatus;
 }
 
@@ -53,7 +55,13 @@ export interface ScenesFeedResponse {
   items: SceneExplorerItem[];
 }
 
-export type SceneFeedSort = 'DATE' | 'TRENDING' | 'TITLE' | 'CREATED_AT' | 'UPDATED_AT';
+export type SceneFeedSort =
+  | 'DATE'
+  | 'TRENDING'
+  | 'POPULARITY'
+  | 'TITLE'
+  | 'CREATED_AT'
+  | 'UPDATED_AT';
 export type SortDirection = 'ASC' | 'DESC';
 
 export type SceneTagMatchMode = 'OR' | 'AND';
@@ -237,8 +245,6 @@ export type PerformerGender =
   | 'INTERSEX'
   | 'NON_BINARY';
 
-export type CatalogSourceFilter = 'ALL' | CatalogProviderType;
-
 export interface PerformerFeedItem {
   id: string;
   name: string;
@@ -247,8 +253,9 @@ export interface PerformerFeedItem {
   isFavorite: boolean;
   imageUrl: string | null;
   cardImageUrl: string | null;
-  source?: CatalogProviderType;
-  sources?: CatalogProviderType[];
+  source?: DiscoverySource;
+  sources?: DiscoverySource[];
+  viewUrl?: string;
 }
 
 export interface PerformerFeedResponse {
@@ -324,6 +331,9 @@ export interface StudioFeedItem {
   imageUrl: string | null;
   parentStudio: StudioFeedChild | null;
   childStudios: StudioFeedChild[];
+  source?: DiscoverySource;
+  sources?: DiscoverySource[];
+  viewUrl?: string;
 }
 
 export interface StudioFeedResponse {

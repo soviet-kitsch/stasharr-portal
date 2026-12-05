@@ -25,6 +25,8 @@ import type {
   StashdbSortDirection,
   StashdbStudioDetails,
   StashdbStudioOption,
+  StashdbStudiosFeedConfig,
+  StashdbStudiosFeedResult,
   StashdbTagOption,
   StashdbTagSearchConfig,
   StashdbTrendingScenesResult,
@@ -543,6 +545,45 @@ export class TpdbAdapter {
         return { id, name, childStudios: [] };
       })
       .filter((site): site is StashdbStudioOption => site !== null);
+  }
+
+  async getStudiosFeed(
+    config: StashdbStudiosFeedConfig,
+  ): Promise<StashdbStudiosFeedResult> {
+    const payload = await this.getJson<TpdbListResponse<TpdbSiteRecord>>(
+      config,
+      '/sites',
+      {
+        page: String(config.page),
+        per_page: String(config.perPage),
+        ...(config.name?.trim() ? { q: config.name.trim() } : {}),
+      },
+    );
+    const studios = (payload.data ?? []).flatMap((site) => {
+      const id = this.normalizeId(site.id);
+      const name = this.normalizeOptionalString(site.name);
+      if (!id || !name) return [];
+      const parentId = this.normalizeId(site.network?.id);
+      const parentName = this.normalizeOptionalString(site.network?.name);
+      return [
+        {
+          id,
+          name,
+          isFavorite: false,
+          canFavoriteNetwork: false,
+          imageUrl:
+            this.normalizeOptionalString(site.logo) ??
+            this.normalizeOptionalString(site.poster),
+          parentStudio:
+            parentId && parentName ? { id: parentId, name: parentName } : null,
+          childStudios: [],
+        },
+      ];
+    });
+    return {
+      total: this.normalizeOptionalInt(payload.meta?.total) ?? studios.length,
+      studios,
+    };
   }
 
   async getStudioById(

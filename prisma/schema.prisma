@@ -203,6 +203,7 @@ model LibrarySceneIndex {
   linkedStashId        String?
   /// Provider-qualified external refs preserved from local Stash stash_ids.
   linkedCatalogRefs    String[]  @default([])
+  catalogSources       String[]  @default([])
   title                String
   description          String?
   imageUrl             String?
@@ -226,6 +227,7 @@ model LibrarySceneIndex {
   updatedAt            DateTime  @updatedAt
 
   @@index([linkedStashId])
+  @@index([catalogSources], type: Gin)
   @@index([studioId])
   @@index([studioName])
   @@index([title])

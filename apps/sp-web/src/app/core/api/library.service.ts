@@ -1,6 +1,7 @@
 import { HttpClient, HttpParams } from '@angular/common/http';
 import { Injectable, inject } from '@angular/core';
 import { Observable } from 'rxjs';
+import { type DiscoverySourceFilter } from './discovery-source';
 import {
   LibrarySceneSort,
   LibraryScenesFeedResponse,
@@ -29,6 +30,7 @@ export class LibraryService {
       favoritePerformersOnly?: boolean;
       favoriteStudiosOnly?: boolean;
       favoriteTagsOnly?: boolean;
+      source?: DiscoverySourceFilter;
     },
   ): Observable<LibraryScenesFeedResponse> {
     let params = new HttpParams().set('page', page.toString()).set('perPage', perPage.toString());
@@ -61,6 +63,7 @@ export class LibraryService {
       params = params.set('favoriteTagsOnly', 'true');
     }
 
+    if (filters?.source) params = params.set('source', filters.source);
     return this.http.get<LibraryScenesFeedResponse>('/api/library/scenes', { params });
   }
 
