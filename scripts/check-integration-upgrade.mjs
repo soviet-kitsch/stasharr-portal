@@ -9,6 +9,7 @@ const DIAGNOSTICS_UPGRADE = "20261029090000_request_diagnostics";
 const NETWORK_FAVORITES_UPGRADE = "20261113100000_studio_network_favorites";
 const MULTI_CATALOG_UPGRADE = "20261125100000_multi_catalog_providers";
 const LIBRARY_SOURCE_UPGRADE = "20261205090000_library_catalog_sources";
+const TPDB_TRENDING_UPGRADE = "20261206100000_tpdb_trending_snapshots";
 const NEW_FIELDS = [
   "browserUrl",
   "defaultRootFolderPath",
@@ -70,7 +71,7 @@ try {
   );
   assert.equal(
     migrations.at(-1),
-    LIBRARY_SOURCE_UPGRADE,
+    TPDB_TRENDING_UPGRADE,
     "Review this proof before adding a later migration",
   );
   for (const migration of migrations.filter(
@@ -327,6 +328,38 @@ try {
     assert.deepEqual(membership.rows, [{ stashSceneId: "ci-local" }]);
   }
   assert.deepEqual(await capture(), beforeDiagnostics);
+  stage = "applying TPDB trending snapshot tracking without changing existing records";
+  await database.query(
+    await readFile(path.join(migrationRoot, TPDB_TRENDING_UPGRADE, "migration.sql"), "utf8"),
+  );
+  assert.deepEqual(await capture(), beforeDiagnostics);
+  await database.query(`INSERT INTO "TpdbTrendingScene"
+    ("tpdbSceneId", title, "releaseDate", "latestPhashCount", "sevenDayGrowth", "snapshotCount", "updatedAt")
+    VALUES ('ci-tpdb-scene', 'CI TPDB Scene', '2026-12-01', 5, 3, 2, NOW())`);
+  await database.query(`INSERT INTO "TpdbTrendingSnapshot"
+    (id, "tpdbSceneId", "snapshotDate", "phashSubmissions")
+    VALUES ('ci-snap-1', 'ci-tpdb-scene', '2026-11-29', 2),
+           ('ci-snap-2', 'ci-tpdb-scene', '2026-12-06', 5)`);
+  let duplicateSnapshotBlocked = false;
+  try {
+    await database.query(`INSERT INTO "TpdbTrendingSnapshot"
+      (id, "tpdbSceneId", "snapshotDate", "phashSubmissions")
+      VALUES ('ci-snap-dup', 'ci-tpdb-scene', '2026-12-06', 6)`);
+  } catch (error) {
+    assert.equal(error.code, "23505");
+    duplicateSnapshotBlocked = true;
+  }
+  assert.ok(
+    duplicateSnapshotBlocked,
+    "TpdbTrendingSnapshot must enforce one snapshot per scene per UTC day",
+  );
+  await database.query(`DELETE FROM "TpdbTrendingScene" WHERE "tpdbSceneId"='ci-tpdb-scene'`);
+  assert.equal(
+    (await database.query(`SELECT COUNT(*)::integer AS count FROM "TpdbTrendingSnapshot" WHERE "tpdbSceneId"='ci-tpdb-scene'`)).rows[0].count,
+    0,
+    "Deleting a tracked TPDB trending scene must cascade to its snapshots",
+  );
+  assert.deepEqual(await capture(), beforeDiagnostics);
   const evidence = {
     sourceCommit: process.env.GITHUB_SHA ?? "local-isolated-check",
     migration: UPGRADE,
@@ -337,6 +370,8 @@ try {
     multiCatalogProvidersPassed: true,
     librarySourceMembershipMigration: LIBRARY_SOURCE_UPGRADE,
     librarySourceMembershipBackfillPassed: true,
+    tpdbTrendingMigration: TPDB_TRENDING_UPGRADE,
+    tpdbTrendingSnapshotsPassed: true,
     diagnosticsRecordsPreserved: true,
     diagnosticConcurrencyAndUncertaintyGuardsPassed: true,
     baselineMigrations: migrations.filter((migration) => migration < UPGRADE)

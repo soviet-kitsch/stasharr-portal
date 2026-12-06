@@ -541,4 +541,103 @@ describe('ScenesPageComponent', () => {
       component.sortOptions().some(({ value }: { value: string }) => value === 'POPULARITY'),
     ).toBe(false);
   });
+
+  it('shows Building the trending feed for TPDB Trending and switches to Release Date', async () => {
+    const { fixture, discoverService } = await renderPage(
+      { source: 'TPDB', sort: 'TRENDING' },
+      {
+        setupStatus: buildSetupStatus({ catalogProviders: ['STASHDB', 'TPDB'] }),
+        feedResponse: buildFeedResponse([], {
+          trendingStatus: {
+            provider: 'TPDB',
+            state: 'BUILDING',
+            trackedCount: 120,
+            rankedCount: 0,
+            lastUpdatedAt: '2026-12-06T03:00:00.000Z',
+            lastError: null,
+          },
+        }),
+      },
+    );
+
+    const emptyShell = fixture.nativeElement.querySelector('[data-testid="scenes-empty-state"]');
+    expect(emptyShell?.textContent).toContain('Building the trending feed');
+    expect(emptyShell?.textContent).toContain('120 recent scenes');
+
+    const switchButton = Array.from(
+      emptyShell.querySelectorAll('button') as NodeListOf<HTMLButtonElement>,
+    ).find((button) => button.textContent?.includes('Switch to Release Date'));
+    expect(switchButton).toBeTruthy();
+
+    discoverService.getScenesFeed.mockReturnValue(
+      of(buildFeedResponse([buildScene({ id: 'tpdb:1', source: 'TPDB' })])),
+    );
+    switchButton!.click();
+    fixture.detectChanges();
+    await fixture.whenStable();
+    fixture.detectChanges();
+
+    expect(discoverService.getScenesFeed.mock.lastCall?.slice(0, 3)).toEqual([1, 24, 'DATE']);
+    expect(fixture.nativeElement.querySelectorAll('app-scene-card')).toHaveLength(1);
+  });
+
+  it('shows 7-day PHASH growth note when READY and a warning banner when STALE', async () => {
+    const readyRender = await renderPage(
+      { source: 'TPDB', sort: 'TRENDING' },
+      {
+        setupStatus: buildSetupStatus({ catalogProviders: ['STASHDB', 'TPDB'] }),
+        feedResponse: buildFeedResponse(
+          [buildScene({ id: 'tpdb:1', source: 'TPDB', sources: ['TPDB'], requestable: false })],
+          {
+            trendingStatus: {
+              provider: 'TPDB',
+              state: 'READY',
+              trackedCount: 250,
+              rankedCount: 64,
+              lastUpdatedAt: '2026-12-06T03:00:00.000Z',
+              lastError: null,
+            },
+          },
+        ),
+      },
+    );
+
+    const readyNote = readyRender.fixture.nativeElement.querySelector('.controls-note')?.textContent;
+    expect(readyNote).toContain('7-day PHASH fingerprint growth');
+    expect(readyNote).toContain('64 ranked from 250 tracked');
+    expect(readyNote).toContain('Last updated');
+    expect(
+      readyRender.fixture.nativeElement.querySelector('[data-testid="tpdb-trending-stale-notice"]'),
+    ).toBeNull();
+
+    TestBed.resetTestingModule();
+
+    const staleRender = await renderPage(
+      { source: 'TPDB', sort: 'TRENDING' },
+      {
+        setupStatus: buildSetupStatus({ catalogProviders: ['STASHDB', 'TPDB'] }),
+        feedResponse: buildFeedResponse(
+          [buildScene({ id: 'tpdb:2', source: 'TPDB', sources: ['TPDB'], requestable: false })],
+          {
+            trendingStatus: {
+              provider: 'TPDB',
+              state: 'STALE',
+              trackedCount: 250,
+              rankedCount: 64,
+              lastUpdatedAt: '2026-12-05T03:00:00.000Z',
+              lastError: 'ThePornDB HTTP 503',
+            },
+          },
+        ),
+      },
+    );
+
+    const staleBanner = staleRender.fixture.nativeElement.querySelector(
+      '[data-testid="tpdb-trending-stale-notice"]',
+    );
+    expect(staleBanner?.textContent).toContain('last successful ThePornDB Trending ranking');
+    expect(staleBanner?.textContent).toContain('Last updated');
+    expect(staleBanner?.textContent).toContain('ThePornDB HTTP 503');
+    expect(staleRender.fixture.nativeElement.querySelectorAll('app-scene-card')).toHaveLength(1);
+  });
 });

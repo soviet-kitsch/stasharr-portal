@@ -44,6 +44,8 @@ import {
 } from '../providers/stashdb/stashdb.adapter';
 import { withStashImageSize } from '../providers/stashdb/stashdb-image-url.util';
 import { TpdbAdapter } from '../providers/tpdb/tpdb.adapter';
+import { TpdbTrendingService } from '../tpdb-trending/tpdb-trending.service';
+import type { TpdbTrendingStatus } from '../tpdb-trending/tpdb-trending.types';
 import { WhisparrAdapter } from '../providers/whisparr/whisparr.adapter';
 import {
   SceneStatusDto,
@@ -87,6 +89,7 @@ export class ScenesService {
     private readonly prisma: PrismaService,
     @Optional() private readonly tpdbAdapter?: TpdbAdapter,
     @Optional() private readonly libraryScenes?: LibrarySceneQueryService,
+    @Optional() private readonly tpdbTrendingService?: TpdbTrendingService,
   ) {}
 
   async getScenesFeed(
@@ -739,6 +742,9 @@ export class ScenesService {
       page: options.page,
       perPage: options.perPage,
       hasMore: options.page * options.perPage < scenes.total,
+      ...('trendingStatus' in scenes && scenes.trendingStatus
+        ? { trendingStatus: scenes.trendingStatus }
+        : {}),
       items: scenes.scenes.map((scene) => {
         const ref = buildCatalogSceneRef(provider.providerKey, scene.id);
         const linkedSources = membership.get(ref ?? '') ?? [];
@@ -792,7 +798,9 @@ export class ScenesService {
       performerIds: string[];
       performerMode: SceneTagMatchMode;
     },
-  ): Promise<StashdbTrendingScenesResult> {
+  ): Promise<
+    StashdbTrendingScenesResult & { trendingStatus?: TpdbTrendingStatus }
+  > {
     const partitionedTags = this.partitionIdsForProvider(
       options.tagIds,
       provider.providerKey,
@@ -818,6 +826,32 @@ export class ScenesService {
     }
 
     if (provider.providerKey === 'TPDB') {
+      if (options.sort === 'TRENDING' && this.tpdbTrendingService) {
+        const result = await this.tpdbTrendingService.getTrendingScenesFeed({
+          page: options.page,
+          perPage: options.perPage,
+          direction: options.direction,
+          studioIds: partitionedStudios.matchingIds,
+          performerIds: partitionedPerformers.matchingIds,
+          performerMode: options.performerMode,
+          tagFilter:
+            partitionedTags.matchingIds.length > 0
+              ? {
+                  tagIds: partitionedTags.matchingIds,
+                  mode: options.tagMode,
+                }
+              : undefined,
+          favorites: options.favorites,
+        });
+        if (
+          result.trendingStatus.state === 'BUILDING' &&
+          result.trendingStatus.trackedCount === 0
+        ) {
+          this.tpdbTrendingService.triggerRefreshIfDue('feed-request');
+        }
+        return result;
+      }
+
       if (!this.tpdbAdapter) {
         return { total: 0, scenes: [] };
       }

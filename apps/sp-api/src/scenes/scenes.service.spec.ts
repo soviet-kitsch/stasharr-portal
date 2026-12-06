@@ -10,6 +10,7 @@ import {
 } from '../providers/stashdb/stashdb.adapter';
 import { WhisparrAdapter } from '../providers/whisparr/whisparr.adapter';
 import { SceneStatusService } from '../scene-status/scene-status.service';
+import type { TpdbTrendingService } from '../tpdb-trending/tpdb-trending.service';
 import { ScenesService } from './scenes.service';
 
 describe('ScenesService', () => {
@@ -1037,5 +1038,303 @@ describe('ScenesService', () => {
       skipDuplicates: true,
     });
     expect(stashdbAdapter.favoriteStudio).not.toHaveBeenCalled();
+  });
+
+  it('routes TPDB TRENDING through TpdbTrendingService (BUILDING, READY, STALE), keeps DATE separate, and handles ALL sources', async () => {
+    const tpdbAdapter = {
+      getScenesBySort: jest.fn().mockResolvedValue({
+        total: 1,
+        scenes: [
+          {
+            id: 'tpdb-date-1',
+            title: 'TPDB Release Date Scene',
+            details: null,
+            imageUrl: null,
+            studioId: '71',
+            studioName: 'TPDB Studio',
+            studioImageUrl: null,
+            date: '2026-12-06',
+            releaseDate: '2026-12-06',
+            productionDate: null,
+            duration: 600,
+            sourceUrls: [],
+            performerNames: [],
+          },
+        ],
+      }),
+    };
+    const tpdbTrendingService = {
+      getTrendingScenesFeed: jest.fn(),
+      triggerRefreshIfDue: jest.fn(),
+    } as unknown as TpdbTrendingService;
+
+    const providers = [
+      {
+        integrationType: 'STASHDB',
+        providerKey: 'STASHDB',
+        label: 'StashDB',
+        baseUrl: stashdbIntegration.baseUrl,
+        apiKey: stashdbIntegration.apiKey,
+      },
+      {
+        integrationType: 'TPDB',
+        providerKey: 'TPDB',
+        label: 'ThePornDB',
+        baseUrl: 'https://api.theporndb.net',
+        apiKey: 'tpdb-key',
+      },
+    ];
+    const svc = new ScenesService(
+      integrationsService,
+      {
+        getConfiguredCatalogProvider: jest.fn().mockResolvedValue(providers[0]),
+        getConfiguredCatalogProviders: jest.fn().mockResolvedValue(providers),
+        getCatalogProviderByKey: jest.fn(async (key: string) =>
+          providers.find((p) => p.providerKey === key),
+        ),
+      } as unknown as CatalogProviderService,
+      stashdbAdapter,
+      {
+        resolveForScene: jest.fn().mockResolvedValue({ state: 'NOT_REQUESTED' }),
+        resolveForScenes: jest.fn().mockResolvedValue(new Map()),
+      } as unknown as SceneStatusService,
+      stashAdapter,
+      whisparrAdapter,
+      {
+        studioNetworkFavorite,
+        librarySceneIndex: { findMany: jest.fn().mockResolvedValue([]) },
+      } as unknown as PrismaService,
+      tpdbAdapter as any,
+      undefined,
+      tpdbTrendingService,
+    );
+
+    // 1. BUILDING with zero tracked scenes triggers refresh and returns empty items + trendingStatus.
+    (tpdbTrendingService.getTrendingScenesFeed as jest.Mock).mockResolvedValueOnce({
+      total: 0,
+      scenes: [],
+      trendingStatus: {
+        provider: 'TPDB',
+        state: 'BUILDING',
+        trackedCount: 0,
+        rankedCount: 0,
+        lastUpdatedAt: null,
+        lastError: null,
+      },
+    });
+    const building = await svc.getScenesFeed(
+      1,
+      24,
+      'TRENDING',
+      'DESC',
+      [],
+      'OR',
+      undefined,
+      [],
+      [],
+      'OR',
+      'TPDB',
+    );
+    expect(building.items).toEqual([]);
+    expect(building.trendingStatus).toMatchObject({
+      provider: 'TPDB',
+      state: 'BUILDING',
+      trackedCount: 0,
+      rankedCount: 0,
+    });
+    expect(tpdbTrendingService.triggerRefreshIfDue).toHaveBeenCalledWith('feed-request');
+    expect(tpdbAdapter.getScenesBySort).not.toHaveBeenCalled();
+
+    // 2. READY with filters forwarded and encoded TPDB IDs.
+    (tpdbTrendingService.getTrendingScenesFeed as jest.Mock).mockResolvedValueOnce({
+      total: 1,
+      scenes: [
+        {
+          id: '9001',
+          title: 'Ranked TPDB Scene',
+          details: null,
+          imageUrl: null,
+          studioId: '71',
+          studioName: 'TPDB Studio',
+          studioImageUrl: null,
+          date: '2026-12-01',
+          releaseDate: '2026-12-01',
+          productionDate: null,
+          duration: 900,
+          sourceUrls: [],
+          performerNames: ['Jane'],
+        },
+      ],
+      trendingStatus: {
+        provider: 'TPDB',
+        state: 'READY',
+        trackedCount: 150,
+        rankedCount: 40,
+        lastUpdatedAt: '2026-12-06T03:00:00.000Z',
+        lastError: null,
+      },
+    });
+    const ready = await svc.getScenesFeed(
+      1,
+      24,
+      'TRENDING',
+      'DESC',
+      ['tpdb:tag-1'],
+      'AND',
+      'STUDIO',
+      ['tpdb:71'],
+      ['tpdb:perf-1'],
+      'AND',
+      'TPDB',
+    );
+    expect(tpdbTrendingService.getTrendingScenesFeed).toHaveBeenLastCalledWith({
+      page: 1,
+      perPage: 24,
+      direction: 'DESC',
+      studioIds: ['71'],
+      performerIds: ['perf-1'],
+      performerMode: 'AND',
+      tagFilter: { tagIds: ['tag-1'], mode: 'AND' },
+      favorites: 'STUDIO',
+    });
+    expect(ready.items[0]).toMatchObject({ id: 'tpdb:9001', source: 'TPDB' });
+    expect(ready.trendingStatus?.state).toBe('READY');
+
+    // 3. STALE keeps last ranked scenes and error metadata.
+    (tpdbTrendingService.getTrendingScenesFeed as jest.Mock).mockResolvedValueOnce({
+      total: 1,
+      scenes: [
+        {
+          id: '9001',
+          title: 'Ranked TPDB Scene',
+          details: null,
+          imageUrl: null,
+          studioId: '71',
+          studioName: 'TPDB Studio',
+          studioImageUrl: null,
+          date: '2026-12-01',
+          releaseDate: '2026-12-01',
+          productionDate: null,
+          duration: 900,
+          sourceUrls: [],
+          performerNames: ['Jane'],
+        },
+      ],
+      trendingStatus: {
+        provider: 'TPDB',
+        state: 'STALE',
+        trackedCount: 150,
+        rankedCount: 40,
+        lastUpdatedAt: '2026-12-05T03:00:00.000Z',
+        lastError: 'Upstream 503',
+      },
+    });
+    const stale = await svc.getScenesFeed(
+      1,
+      24,
+      'TRENDING',
+      'DESC',
+      [],
+      'OR',
+      undefined,
+      [],
+      [],
+      'OR',
+      'TPDB',
+    );
+    expect(stale.items).toHaveLength(1);
+    expect(stale.trendingStatus).toMatchObject({
+      state: 'STALE',
+      lastError: 'Upstream 503',
+    });
+
+    // 4. DATE sort stays on tpdbAdapter.getScenesBySort directly.
+    const dateFeed = await svc.getScenesFeed(
+      1,
+      24,
+      'DATE',
+      'DESC',
+      [],
+      'OR',
+      undefined,
+      [],
+      [],
+      'OR',
+      'TPDB',
+    );
+    expect(tpdbAdapter.getScenesBySort).toHaveBeenCalledTimes(1);
+    expect(dateFeed.items[0].id).toBe('tpdb:tpdb-date-1');
+    expect(dateFeed.trendingStatus).toBeUndefined();
+
+    // 5. ALL sources with TRENDING omits unranked TPDB scenes while BUILDING and merges when READY.
+    (stashdbAdapter.getScenesBySort as jest.Mock).mockResolvedValue({
+      total: 1,
+      scenes: [
+        {
+          id: 'stashdb-1',
+          title: 'StashDB Trending',
+          details: null,
+          imageUrl: null,
+          studioId: 's1',
+          studioName: 'StashDB Studio',
+          studioImageUrl: null,
+          date: '2026-12-05',
+          releaseDate: '2026-12-05',
+          productionDate: null,
+          duration: 900,
+          sourceUrls: [],
+          performerNames: [],
+        },
+      ],
+    });
+    (tpdbTrendingService.getTrendingScenesFeed as jest.Mock).mockResolvedValueOnce({
+      total: 0,
+      scenes: [],
+      trendingStatus: {
+        provider: 'TPDB',
+        state: 'BUILDING',
+        trackedCount: 10,
+        rankedCount: 0,
+        lastUpdatedAt: null,
+        lastError: null,
+      },
+    });
+    const allBuilding = await svc.getScenesFeed(1, 24, 'TRENDING', 'DESC');
+    expect(allBuilding.items.map((item) => item.id)).toEqual(['stashdb-1']);
+    expect(allBuilding.trendingStatus).toBeUndefined();
+
+    (tpdbTrendingService.getTrendingScenesFeed as jest.Mock).mockResolvedValueOnce({
+      total: 1,
+      scenes: [
+        {
+          id: '9001',
+          title: 'Ranked TPDB Scene',
+          details: null,
+          imageUrl: null,
+          studioId: '71',
+          studioName: 'TPDB Studio',
+          studioImageUrl: null,
+          date: '2026-12-01',
+          releaseDate: '2026-12-01',
+          productionDate: null,
+          duration: 900,
+          sourceUrls: [],
+          performerNames: [],
+        },
+      ],
+      trendingStatus: {
+        provider: 'TPDB',
+        state: 'READY',
+        trackedCount: 150,
+        rankedCount: 40,
+        lastUpdatedAt: '2026-12-06T03:00:00.000Z',
+        lastError: null,
+      },
+    });
+    const allReady = await svc.getScenesFeed(1, 24, 'TRENDING', 'DESC');
+    expect(allReady.items.map((item) => item.id)).toEqual([
+      'stashdb-1',
+      'tpdb:9001',
+    ]);
   });
 });

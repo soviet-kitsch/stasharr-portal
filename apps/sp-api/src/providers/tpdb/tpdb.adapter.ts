@@ -92,6 +92,34 @@ interface TpdbPerformerRecord {
   scene_count?: unknown;
 }
 
+export interface TpdbHashRecord {
+  type?: unknown;
+  submissions?: unknown;
+  users?: unknown;
+  hash?: unknown;
+  duration?: unknown;
+  created_at?: unknown;
+  updated_at?: unknown;
+}
+
+export interface TpdbTrendingSceneCandidate {
+  id: string;
+  title: string;
+  description: string | null;
+  imageUrl: string | null;
+  studioId: string | null;
+  studioName: string | null;
+  studioImageUrl: string | null;
+  studioNetworkId: string | null;
+  releaseDate: string | null;
+  duration: number | null;
+  sourceUrls: string[];
+  performerIds: string[];
+  performerNames: string[];
+  tagIds: string[];
+  phashSubmissions: number;
+}
+
 interface TpdbSceneRecord {
   id?: unknown;
   _id?: unknown;
@@ -108,6 +136,7 @@ interface TpdbSceneRecord {
   site?: TpdbSiteRecord | null;
   performers?: TpdbPerformerRecord[];
   tags?: Array<{ id?: unknown; uuid?: unknown; name?: unknown }>;
+  hashes?: TpdbHashRecord[];
   created_at?: unknown;
   updated_at?: unknown;
 }
@@ -278,6 +307,90 @@ export class TpdbAdapter {
         config.page * config.perPage,
       ),
     };
+  }
+
+  /** Sum community submissions for PHASH fingerprints only, ignoring OSHASH and other hash types. */
+  countPhashSubmissions(hashes?: TpdbHashRecord[]): number {
+    if (!Array.isArray(hashes)) {
+      return 0;
+    }
+
+    let total = 0;
+    for (const entry of hashes) {
+      const type = this.normalizeOptionalString(entry?.type)?.toUpperCase();
+      if (type !== 'PHASH') {
+        continue;
+      }
+
+      const submissions = this.normalizeOptionalInt(entry.submissions);
+      if (submissions !== null) {
+        if (submissions > 0) {
+          total += submissions;
+        }
+      } else if (Array.isArray(entry.users)) {
+        total += entry.users.length;
+      }
+    }
+
+    return total;
+  }
+
+  /** Fetch bounded scene list pages for TPDB trending refresh (ThePornDB rejects per_page > 25). */
+  async fetchScenesForTrending(
+    config: StashdbAdapterBaseConfig,
+    options: {
+      page?: number;
+      perPage?: number;
+      orderBy?: string;
+      date?: string;
+      dateOperation?: '=' | '>' | '>=' | '<' | '<=';
+    } = {},
+  ): Promise<TpdbTrendingSceneCandidate[]> {
+    const page = Math.max(1, Math.trunc(options.page ?? 1));
+    const perPage = Math.min(25, Math.max(1, Math.trunc(options.perPage ?? 25)));
+    const params: Record<string, string> = {
+      page: String(page),
+      per_page: String(perPage),
+    };
+    if (options.orderBy?.trim()) {
+      params.orderBy = options.orderBy.trim();
+    }
+    if (options.date?.trim()) {
+      params.date = options.date.trim();
+    }
+    if (options.dateOperation?.trim()) {
+      params.date_operation = options.dateOperation.trim();
+    }
+
+    const payload = await this.getJson<TpdbListResponse<TpdbSceneRecord>>(
+      config,
+      '/scenes',
+      params,
+    );
+    return (payload.data ?? [])
+      .map((scene) => this.extractTpdbTrendingCandidate(scene))
+      .filter((entry): entry is TpdbTrendingSceneCandidate => entry !== null);
+  }
+
+  /** Re-sample a single tracked scene for trending snapshots; returns null if removed upstream. */
+  async getSceneForTrending(
+    sceneId: string,
+    config: StashdbAdapterBaseConfig,
+  ): Promise<TpdbTrendingSceneCandidate | null> {
+    try {
+      const payload = await this.getJson<{ data?: TpdbSceneRecord }>(
+        config,
+        `/scenes/${encodeURIComponent(sceneId.trim())}`,
+      );
+      return payload.data
+        ? this.extractTpdbTrendingCandidate(payload.data)
+        : null;
+    } catch (error) {
+      if (error instanceof NotFoundException) {
+        return null;
+      }
+      throw error;
+    }
   }
 
   async getSceneById(
@@ -838,6 +951,50 @@ export class TpdbAdapter {
       duration: typeof scene.duration === 'number' ? scene.duration : null,
       ...(sourceUrls.length > 0 ? { sourceUrls } : {}),
       ...(performerNames.length > 0 ? { performerNames } : {}),
+    };
+  }
+
+  private extractTpdbTrendingCandidate(
+    scene: TpdbSceneRecord,
+  ): TpdbTrendingSceneCandidate | null {
+    const base = this.mapSceneRecord(scene);
+    if (!base) {
+      return null;
+    }
+
+    const performerIds = new Set<string>();
+    for (const entry of scene.performers ?? []) {
+      const target = entry.parent ?? entry;
+      const performerId = this.normalizeId(target.id ?? entry.id);
+      if (performerId) {
+        performerIds.add(performerId);
+      }
+    }
+
+    const tagIds = new Set<string>();
+    for (const tag of scene.tags ?? []) {
+      const tagId = this.normalizeId(tag.id ?? tag.uuid);
+      if (tagId) {
+        tagIds.add(tagId);
+      }
+    }
+
+    return {
+      id: base.id,
+      title: base.title,
+      description: base.details,
+      imageUrl: base.imageUrl,
+      studioId: base.studioId,
+      studioName: base.studioName,
+      studioImageUrl: base.studioImageUrl,
+      studioNetworkId: this.normalizeId(scene.site?.network?.id),
+      releaseDate: base.releaseDate,
+      duration: base.duration,
+      sourceUrls: base.sourceUrls ?? [],
+      performerIds: [...performerIds],
+      performerNames: base.performerNames ?? [],
+      tagIds: [...tagIds],
+      phashSubmissions: this.countPhashSubmissions(scene.hashes),
     };
   }
 

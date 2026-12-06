@@ -47,12 +47,22 @@ export interface SceneExplorerItem extends DiscoverItem {
   requestable: boolean;
 }
 
+export interface ScenesFeedTrendingStatus {
+  provider: 'TPDB';
+  state: 'BUILDING' | 'READY' | 'STALE';
+  trackedCount: number;
+  rankedCount: number;
+  lastUpdatedAt: string | null;
+  lastError: string | null;
+}
+
 export interface ScenesFeedResponse {
   total: number;
   page: number;
   perPage: number;
   hasMore: boolean;
   items: SceneExplorerItem[];
+  trendingStatus?: ScenesFeedTrendingStatus | null;
 }
 
 export type SceneFeedSort =

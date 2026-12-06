@@ -255,4 +255,117 @@ describe('TpdbAdapter', () => {
       childStudios: [],
     });
   });
+
+  it('counts only PHASH submissions (with users fallback) and ignores OSHASH', () => {
+    expect(
+      adapter.countPhashSubmissions([
+        { type: 'PHASH', submissions: 7, users: [1, 2] },
+        { type: 'OSHASH', submissions: 45, users: [1, 2, 3] },
+        { type: 'phash', users: [10, 11, 12] },
+        { type: 'PHASH', submissions: -2, users: [99] },
+      ]),
+    ).toBe(10);
+    expect(adapter.countPhashSubmissions(undefined)).toBe(0);
+  });
+
+  it('clamps fetchScenesForTrending per_page to 25 and extracts filter metadata', async () => {
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: () =>
+        Promise.resolve({
+          data: [
+            {
+              id: 'scene-trend-1',
+              title: 'Trending Candidate',
+              description: 'Desc',
+              date: '2026-12-01',
+              duration: 1200,
+              url: 'https://studio.example/t1',
+              image: 'https://cdn.tpdb.net/thumb.jpg',
+              site: {
+                id: 515,
+                name: 'Example Studio',
+                logo: 'https://cdn.tpdb.net/logo.png',
+                network: { id: 42, name: 'Parent Net' },
+              },
+              performers: [
+                {
+                  id: 'alias-1',
+                  name: 'Alias',
+                  parent: { id: 'canon-1', _id: 101, name: 'Canon Performer' },
+                },
+              ],
+              tags: [{ id: 88, uuid: 'tag-uuid-88', name: 'Tag' }],
+              hashes: [
+                { type: 'PHASH', submissions: 11 },
+                { type: 'OSHASH', submissions: 30 },
+              ],
+            },
+          ],
+        }),
+    } as Response);
+
+    const candidates = await adapter.fetchScenesForTrending(
+      { baseUrl: 'http://tpdb.local', apiKey: 'tok' },
+      {
+        page: 2,
+        perPage: 100,
+        orderBy: 'recently_updated',
+        date: '2026-09-07',
+        dateOperation: '>=',
+      },
+    );
+
+    expect(String(fetchMock.mock.calls[0]![0])).toBe(
+      'http://tpdb.local/scenes?page=2&per_page=25&orderBy=recently_updated&date=2026-09-07&date_operation=%3E%3D',
+    );
+    expect(candidates).toEqual([
+      {
+        id: 'scene-trend-1',
+        title: 'Trending Candidate',
+        description: 'Desc',
+        imageUrl: 'https://cdn.tpdb.net/thumb.jpg',
+        studioId: '515',
+        studioName: 'Example Studio',
+        studioImageUrl: 'https://cdn.tpdb.net/logo.png',
+        studioNetworkId: '42',
+        releaseDate: '2026-12-01',
+        duration: 1200,
+        sourceUrls: ['https://studio.example/t1'],
+        performerIds: ['canon-1'],
+        performerNames: ['Canon Performer'],
+        tagIds: ['88'],
+        phashSubmissions: 11,
+      },
+    ]);
+  });
+
+  it('returns null from getSceneForTrending on 404 and rethrows server errors', async () => {
+    fetchMock
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 404,
+        json: () => Promise.resolve({}),
+      } as Response)
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 502,
+        json: () => Promise.resolve({}),
+      } as Response);
+
+    await expect(
+      adapter.getSceneForTrending('missing-scene', {
+        baseUrl: 'http://tpdb.local',
+        apiKey: 'tok',
+      }),
+    ).resolves.toBeNull();
+
+    await expect(
+      adapter.getSceneForTrending('broken-scene', {
+        baseUrl: 'http://tpdb.local',
+        apiKey: 'tok',
+      }),
+    ).rejects.toThrow();
+  });
 });

@@ -6,6 +6,7 @@ import { StashdbModule } from '../providers/stashdb/stashdb.module';
 import { TpdbModule } from '../providers/tpdb/tpdb.module';
 import { WhisparrModule } from '../providers/whisparr/whisparr.module';
 import { SceneStatusModule } from '../scene-status/scene-status.module';
+import { TpdbTrendingModule } from '../tpdb-trending/tpdb-trending.module';
 import { ScenesController } from './scenes.controller';
 import { ScenesService } from './scenes.service';
 
@@ -18,6 +19,7 @@ import { ScenesService } from './scenes.service';
     SceneStatusModule,
     StashModule,
     WhisparrModule,
+    TpdbTrendingModule,
   ],
   controllers: [ScenesController],
   providers: [ScenesService],

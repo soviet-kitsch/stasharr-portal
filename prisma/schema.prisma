@@ -275,6 +275,50 @@ model CatalogFavorite {
   @@index([provider, entityType])
 }
 
+model TpdbTrendingScene {
+  tpdbSceneId      String                 @id
+  title            String
+  description      String?
+  imageUrl         String?
+  studioId         String?
+  studioName       String?
+  studioImageUrl   String?
+  studioNetworkId  String?
+  releaseDate      String?
+  duration         Int?
+  sourceUrls       String[]               @default([])
+  performerIds     String[]               @default([])
+  performerNames   String[]               @default([])
+  tagIds           String[]               @default([])
+  latestPhashCount Int                    @default(0)
+  sevenDayGrowth   Int                    @default(0)
+  snapshotCount    Int                    @default(0)
+  firstSnapshotAt  DateTime?
+  lastSnapshotAt   DateTime?
+  createdAt        DateTime               @default(now())
+  updatedAt        DateTime               @updatedAt
+  snapshots        TpdbTrendingSnapshot[]
+
+  @@index([releaseDate])
+  @@index([sevenDayGrowth, releaseDate])
+  @@index([studioId])
+  @@index([performerIds], type: Gin)
+  @@index([tagIds], type: Gin)
+}
+
+model TpdbTrendingSnapshot {
+  id               String            @id @default(cuid())
+  tpdbSceneId      String
+  snapshotDate     String
+  phashSubmissions Int
+  sampledAt        DateTime          @default(now())
+  scene            TpdbTrendingScene @relation(fields: [tpdbSceneId], references: [tpdbSceneId], onDelete: Cascade)
+
+  @@unique([tpdbSceneId, snapshotDate])
+  @@index([snapshotDate])
+  @@index([tpdbSceneId, snapshotDate])
+}
+
 enum RequestStatus {
   REQUESTED
   PROCESSING

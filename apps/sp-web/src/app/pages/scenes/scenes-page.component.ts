@@ -46,6 +46,7 @@ import {
   PerformerStudioOption,
   SceneFavoritesFilter,
   SceneFeedSort,
+  ScenesFeedTrendingStatus,
   SceneExplorerItem,
   SceneRequestContext,
   SortDirection,
@@ -85,6 +86,10 @@ interface MultiSelectGroup {
 interface SelectedStudioChip {
   id: string;
   label: string;
+}
+
+interface ScenesPageFeedState extends FeedState<SceneExplorerItem> {
+  readonly trendingStatus: ScenesFeedTrendingStatus | null;
 }
 
 @Component({
@@ -144,11 +149,12 @@ export class ScenesPageComponent implements OnInit, AfterViewInit, OnDestroy {
   private readonly router = inject(Router);
   private readonly route = inject(ActivatedRoute);
   private readonly feedStateCache = inject(FeedStateCache);
-  private readonly feedMemory = injectFeedStateMemory<FeedState<SceneExplorerItem>>(() => ({
+  private readonly feedMemory = injectFeedStateMemory<ScenesPageFeedState>(() => ({
     items: this.items(),
     page: this.page(),
     total: this.total(),
     hasMore: this.hasMore(),
+    trendingStatus: this.trendingStatus(),
   }));
   private readonly studioSearchTerms = new Subject<string>();
   private readonly tagSearchTerms = new Subject<string>();
@@ -189,6 +195,7 @@ export class ScenesPageComponent implements OnInit, AfterViewInit, OnDestroy {
   protected readonly hasMore = signal(true);
   protected readonly inFlight = signal(false);
   protected readonly items = signal<SceneExplorerItem[]>([]);
+  protected readonly trendingStatus = signal<ScenesFeedTrendingStatus | null>(null);
   protected readonly requestModalOpen = signal(false);
   protected readonly requestContext = signal<SceneRequestContext | null>(null);
   protected readonly selectedSort = signal<SceneFeedSort>(ScenesPageComponent.DEFAULT_SORT);
@@ -461,10 +468,50 @@ export class ScenesPageComponent implements OnInit, AfterViewInit, OnDestroy {
   }
 
   protected scenesResultsNote(): string {
+    const trending = this.tpdbTrendingContext();
+    if (trending && (trending.state === 'READY' || trending.state === 'STALE')) {
+      const updated = this.formatTrendingTimestamp(trending.lastUpdatedAt);
+      const updatedSuffix = updated ? ` Last updated ${updated}.` : '';
+      return `ThePornDB Trending ranks releases from the past 90 days by 7-day PHASH fingerprint growth (${trending.rankedCount} ranked from ${trending.trackedCount} tracked).${updatedSuffix}`;
+    }
+
     return 'Discovery filters come from the catalog provider configured for this instance. Lifecycle badges show where each scene sits in the Whisparr to Stash pipeline.';
   }
 
+  protected isBuildingTpdbTrending(): boolean {
+    return this.tpdbTrendingContext()?.state === 'BUILDING';
+  }
+
+  protected staleTpdbTrendingNotice(): string | null {
+    const trending = this.tpdbTrendingContext();
+    if (!trending || trending.state !== 'STALE') {
+      return null;
+    }
+
+    const updated = this.formatTrendingTimestamp(trending.lastUpdatedAt);
+    const updatedPart = updated ? ` Last updated ${updated}.` : '';
+    const detailPart = trending.lastError ? ` (${trending.lastError})` : '';
+    return `Showing the last successful ThePornDB Trending ranking because the latest refresh failed.${updatedPart}${detailPart}`;
+  }
+
+  protected switchToReleaseDate(): void {
+    this.onSortChanged('DATE');
+  }
+
   protected emptyStateMessage(): string {
+    const trending = this.tpdbTrendingContext();
+    if (trending?.state === 'BUILDING') {
+      const trackedSummary =
+        trending.trackedCount > 0
+          ? ` Tracking ${trending.trackedCount} recent scenes${
+              trending.lastUpdatedAt
+                ? ` (baseline captured ${this.formatTrendingTimestamp(trending.lastUpdatedAt) ?? trending.lastUpdatedAt})`
+                : ''
+            }.`
+          : '';
+      return `ThePornDB Trending ranks recent releases by 7-day PHASH fingerprint growth and needs at least two daily snapshots before showing results.${trackedSummary} Release Date stays available right away.`;
+    }
+
     if (this.hasActiveFilters()) {
       return 'No scenes match the current filters.';
     }
@@ -477,9 +524,34 @@ export class ScenesPageComponent implements OnInit, AfterViewInit, OnDestroy {
   }
 
   protected emptyStateTitle(): string {
+    if (this.isBuildingTpdbTrending()) {
+      return 'Building the trending feed';
+    }
+
     return this.hasActiveFilters()
       ? 'No scenes match the current filters'
       : firstUseEmptyStateCopy('scenes').title;
+  }
+
+  private tpdbTrendingContext(): ScenesFeedTrendingStatus | null {
+    if (this.selectedSource() !== 'TPDB' || this.selectedSort() !== 'TRENDING') {
+      return null;
+    }
+
+    return this.trendingStatus();
+  }
+
+  private formatTrendingTimestamp(value: string | null): string | null {
+    if (!value) {
+      return null;
+    }
+
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) {
+      return value;
+    }
+
+    return date.toLocaleString();
   }
 
   protected indexingGuidance(): string {
@@ -687,6 +759,9 @@ export class ScenesPageComponent implements OnInit, AfterViewInit, OnDestroy {
           this.total.set(response.total);
           this.page.set(response.page);
           this.hasMore.set(response.hasMore);
+          if (isInitialPage) {
+            this.trendingStatus.set(response.trendingStatus ?? null);
+          }
           this.items.update((current) =>
             isInitialPage ? response.items : [...current, ...response.items],
           );
@@ -715,6 +790,7 @@ export class ScenesPageComponent implements OnInit, AfterViewInit, OnDestroy {
     this.page.set(saved.page);
     this.total.set(saved.total);
     this.hasMore.set(saved.hasMore);
+    this.trendingStatus.set(saved.trendingStatus ?? null);
     return true;
   }
 
@@ -725,6 +801,7 @@ export class ScenesPageComponent implements OnInit, AfterViewInit, OnDestroy {
     this.total.set(0);
     this.hasMore.set(true);
     this.items.set([]);
+    this.trendingStatus.set(null);
     this.loading.set(false);
     this.loadingMore.set(false);
     this.error.set(null);

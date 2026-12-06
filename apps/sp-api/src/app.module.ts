@@ -17,6 +17,7 @@ import { RuntimeHealthModule } from './runtime-health/runtime-health.module';
 import { ScenesModule } from './scenes/scenes.module';
 import { SetupModule } from './setup/setup.module';
 import { StudiosModule } from './studios/studios.module';
+import { TpdbTrendingModule } from './tpdb-trending/tpdb-trending.module';
 
 @Module({
   imports: [
@@ -41,6 +42,7 @@ import { StudiosModule } from './studios/studios.module';
     RequestsModule,
     PerformersModule,
     StudiosModule,
+    TpdbTrendingModule,
   ],
 })
 export class AppModule {}

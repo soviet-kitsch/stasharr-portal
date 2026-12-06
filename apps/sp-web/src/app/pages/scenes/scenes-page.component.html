@@ -220,12 +220,21 @@
     <section class="empty-shell app-state-block" data-testid="scenes-empty-state">
       <h2>{{ emptyStateTitle() }}</h2>
       <p class="app-state-copy">{{ emptyStateMessage() }}</p>
-      @if (!hasActiveFilters()) {
+      @if (!hasActiveFilters() && !isBuildingTpdbTrending()) {
         <p class="app-state-copy">{{ indexingGuidance() }}</p>
       }
 
       <div class="state-actions app-action-row">
-        @if (hasActiveFilters()) {
+        @if (isBuildingTpdbTrending()) {
+          <button type="button" class="state-link primary" (click)="switchToReleaseDate()">
+            Switch to Release Date
+          </button>
+          @if (hasActiveFilters()) {
+            <button type="button" class="state-link" (click)="resetFilters()">
+              Clear filters
+            </button>
+          }
+        } @else if (hasActiveFilters()) {
           <button type="button" class="state-link primary" (click)="resetFilters()">
             Clear filters
           </button>
@@ -239,6 +248,16 @@
       </div>
     </section>
   } @else {
+    @if (staleTpdbTrendingNotice(); as staleNotice) {
+      <p-message
+        severity="warn"
+        styleClass="app-page-message"
+        data-testid="tpdb-trending-stale-notice"
+      >
+        {{ staleNotice }}
+      </p-message>
+    }
+
     <section class="grid">
       @for (item of items(); track item.id) {
         <app-scene-card

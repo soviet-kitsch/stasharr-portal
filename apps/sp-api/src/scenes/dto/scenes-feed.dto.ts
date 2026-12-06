@@ -1,5 +1,15 @@
 import { SceneStatusDto } from '../../scene-status/dto/scene-status.dto';
 import { type DiscoverySource } from '../../providers/catalog/catalog-provider.util';
+import type { TpdbTrendingState } from '../../tpdb-trending/tpdb-trending.types';
+
+export class ScenesFeedTrendingStatusDto {
+  provider!: 'TPDB';
+  state!: TpdbTrendingState;
+  trackedCount!: number;
+  rankedCount!: number;
+  lastUpdatedAt!: string | null;
+  lastError!: string | null;
+}
 
 export class ScenesFeedItemDto {
   id!: string;
@@ -26,4 +36,5 @@ export class ScenesFeedResponseDto {
   perPage!: number;
   hasMore!: boolean;
   items!: ScenesFeedItemDto[];
+  trendingStatus?: ScenesFeedTrendingStatusDto;
 }
