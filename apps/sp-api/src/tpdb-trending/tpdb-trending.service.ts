@@ -9,6 +9,7 @@ import {
 import type { StashdbScene } from '../providers/stashdb/stashdb.adapter';
 import {
   TpdbAdapter,
+  TpdbRateLimitError,
   type TpdbTrendingSceneCandidate,
 } from '../providers/tpdb/tpdb.adapter';
 import {
@@ -38,7 +39,16 @@ import {
 
 const DISCOVERY_RECENTLY_UPDATED_PAGES = 8;
 const DISCOVERY_DATE_OFFSETS_DAYS = [0, 1, 3, 7, 14, 21, 30, 60] as const;
-const CONCURRENCY_LIMIT = 4;
+const BASE_REQUEST_INTERVAL_MS = 1_100;
+const MAX_REQUEST_INTERVAL_MS = 3_500;
+const MAX_RATE_LIMIT_RETRIES = 4;
+const RATE_LIMIT_BACKOFF_MS = [5_000, 15_000, 35_000, 65_000] as const;
+const MAX_RETRY_WAIT_MS = 120_000;
+
+interface PacedRunState {
+  currentIntervalMs: number;
+  lastRequestStartedAt: number;
+}
 
 @Injectable()
 export class TpdbTrendingService {
@@ -90,6 +100,7 @@ export class TpdbTrendingService {
     }
 
     if (
+      reason !== 'startup' &&
       syncState?.status === SyncJobStatus.FAILED &&
       syncState.finishedAt &&
       now.getTime() - syncState.finishedAt.getTime() <
@@ -278,27 +289,28 @@ export class TpdbTrendingService {
       );
     }
 
+    const runState: PacedRunState = {
+      currentIntervalMs: BASE_REQUEST_INTERVAL_MS,
+      lastRequestStartedAt: 0,
+    };
+
     const candidateMap = new Map<string, TpdbTrendingSceneCandidate>();
     let discoverySucceededPages = 0;
     let lastDiscoveryError: unknown = null;
 
-    const discoveryResults = await mapWithConcurrency(
-      discoveryTasks,
-      CONCURRENCY_LIMIT,
-      (task) => task(),
-    );
-    for (const outcome of discoveryResults) {
-      if (outcome.status === 'fulfilled') {
+    for (const task of discoveryTasks) {
+      try {
+        const candidates = await this.executePaced(runState, task);
         discoverySucceededPages += 1;
-        for (const candidate of outcome.value) {
+        for (const candidate of candidates) {
           if (
             isWithinReleaseWindow(candidate.releaseDate, cutoffDate, todayUtc)
           ) {
             this.mergeCandidate(candidateMap, candidate);
           }
         }
-      } else {
-        lastDiscoveryError = outcome.reason;
+      } catch (error) {
+        lastDiscoveryError = error;
       }
     }
 
@@ -310,38 +322,27 @@ export class TpdbTrendingService {
     let resampleFailures = 0;
     let lastResampleError: unknown = null;
 
-    if (missingActive.length > 0) {
-      const resampleResults = await mapWithConcurrency(
-        missingActive,
-        CONCURRENCY_LIMIT,
-        (row) =>
+    for (const row of missingActive) {
+      try {
+        const candidate = await this.executePaced(runState, () =>
           this.tpdbAdapter.getSceneForTrending(row.tpdbSceneId, {
             baseUrl: provider.baseUrl,
             apiKey: provider.apiKey,
           }),
-      );
-      for (let i = 0; i < missingActive.length; i += 1) {
-        const outcome = resampleResults[i];
-        const row = missingActive[i];
-        if (outcome.status === 'fulfilled') {
-          const candidate = outcome.value;
-          if (!candidate) {
-            deletedIds.add(row.tpdbSceneId);
-          } else if (
-            isWithinReleaseWindow(candidate.releaseDate, cutoffDate, todayUtc)
-          ) {
-            this.mergeCandidate(candidateMap, candidate);
-          }
-        } else {
-          resampleFailures += 1;
-          lastResampleError = outcome.reason;
-          transientlyFailedIds.add(row.tpdbSceneId);
-          if (!candidateMap.has(row.tpdbSceneId)) {
-            candidateMap.set(
-              row.tpdbSceneId,
-              this.toCarryForwardCandidate(row),
-            );
-          }
+        );
+        if (!candidate) {
+          deletedIds.add(row.tpdbSceneId);
+        } else if (
+          isWithinReleaseWindow(candidate.releaseDate, cutoffDate, todayUtc)
+        ) {
+          this.mergeCandidate(candidateMap, candidate);
+        }
+      } catch (error) {
+        resampleFailures += 1;
+        lastResampleError = error;
+        transientlyFailedIds.add(row.tpdbSceneId);
+        if (!candidateMap.has(row.tpdbSceneId)) {
+          candidateMap.set(row.tpdbSceneId, this.toCarryForwardCandidate(row));
         }
       }
     }
@@ -612,30 +613,52 @@ export class TpdbTrendingService {
         : {}),
     };
   }
-}
+  protected sleep(ms: number): Promise<void> {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
 
-async function mapWithConcurrency<TInput, TOutput>(
-  items: readonly TInput[],
-  concurrency: number,
-  worker: (item: TInput) => Promise<TOutput>,
-): Promise<Array<PromiseSettledResult<TOutput>>> {
-  const results = new Array<PromiseSettledResult<TOutput>>(items.length);
-  let nextIndex = 0;
+  private async executePaced<T>(
+    runState: PacedRunState,
+    operation: () => Promise<T>,
+  ): Promise<T> {
+    for (let attempt = 0; attempt <= MAX_RATE_LIMIT_RETRIES; attempt += 1) {
+      if (runState.lastRequestStartedAt > 0) {
+        const elapsedMs = Date.now() - runState.lastRequestStartedAt;
+        const waitMs = runState.currentIntervalMs - elapsedMs;
+        if (waitMs > 0) {
+          await this.sleep(waitMs);
+        }
+      }
 
-  const runWorker = async () => {
-    while (nextIndex < items.length) {
-      const currentIndex = nextIndex;
-      nextIndex += 1;
+      runState.lastRequestStartedAt = Date.now();
       try {
-        const value = await worker(items[currentIndex]);
-        results[currentIndex] = { status: 'fulfilled', value };
-      } catch (reason) {
-        results[currentIndex] = { status: 'rejected', reason };
+        return await operation();
+      } catch (error) {
+        if (
+          error instanceof TpdbRateLimitError &&
+          attempt < MAX_RATE_LIMIT_RETRIES
+        ) {
+          const backoffMs =
+            error.retryAfterMs !== null
+              ? Math.min(MAX_RETRY_WAIT_MS, Math.max(1_000, error.retryAfterMs + 500))
+              : RATE_LIMIT_BACKOFF_MS[
+                  Math.min(attempt, RATE_LIMIT_BACKOFF_MS.length - 1)
+                ];
+          runState.currentIntervalMs = Math.min(
+            MAX_REQUEST_INTERVAL_MS,
+            Math.max(runState.currentIntervalMs * 2, 2_200),
+          );
+          this.logger.warn(
+            `ThePornDB rate limited trending refresh (attempt ${attempt + 1}/${MAX_RATE_LIMIT_RETRIES + 1}); waiting ${backoffMs}ms (interval ${runState.currentIntervalMs}ms).`,
+          );
+          await this.sleep(backoffMs);
+          runState.lastRequestStartedAt = 0;
+          continue;
+        }
+        throw error;
       }
     }
-  };
 
-  const workerCount = Math.min(Math.max(1, concurrency), items.length);
-  await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
-  return results;
+    throw new Error('TPDB rate-limit retry loop exhausted.');
+  }
 }

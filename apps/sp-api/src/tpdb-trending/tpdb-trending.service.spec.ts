@@ -4,6 +4,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import { CatalogProviderService } from '../providers/catalog/catalog-provider.service';
 import {
   TpdbAdapter,
+  TpdbRateLimitError,
   type TpdbTrendingSceneCandidate,
 } from '../providers/tpdb/tpdb.adapter';
 import { TpdbTrendingService } from './tpdb-trending.service';
@@ -58,6 +59,7 @@ describe('TpdbTrendingService', () => {
   let tpdbAdapter: TpdbAdapter;
   let syncStateService: SyncStateService;
   let service: TpdbTrendingService;
+  let sleepSpy: jest.SpyInstance;
 
   beforeEach(() => {
     sceneStore = new Map();
@@ -191,6 +193,12 @@ describe('TpdbTrendingService', () => {
       tpdbAdapter,
       syncStateService,
     );
+    sleepSpy = jest
+      .spyOn(
+        service as unknown as { sleep: (ms: number) => Promise<void> },
+        'sleep',
+      )
+      .mockResolvedValue(undefined);
   });
 
   it('skips refreshIfDue when TPDB is unavailable, already sampled today, or in failure backoff', async () => {
@@ -477,5 +485,83 @@ describe('TpdbTrendingService', () => {
     expect(
       snapshotStore.filter((s) => s.tpdbSceneId === 'scene-3').map((s) => s.snapshotDate),
     ).toEqual(['2026-12-06']);
+  });
+
+  it('bypasses recent failure backoff on startup while keeping backoff for interval triggers', async () => {
+    syncStateRow = {
+      jobName: TPDB_TRENDING_JOB_NAME,
+      status: SyncJobStatus.FAILED,
+      cursor: '2026-12-05',
+      finishedAt: new Date('2026-12-06T11:30:00Z'),
+      lastSuccessAt: new Date('2026-12-05T02:00:00Z'),
+      lastError: 'Upstream 429',
+    };
+
+    const now = new Date('2026-12-06T12:00:00Z');
+    await expect(service.refreshIfDue('interval', now)).resolves.toBeNull();
+    expect(syncStateService.runWithLease).not.toHaveBeenCalled();
+
+    const result = await service.refreshIfDue('startup', now);
+    expect(syncStateService.runWithLease).toHaveBeenCalledTimes(1);
+    expect(result?.snapshotDate).toBe('2026-12-06');
+  });
+
+  it('retries TpdbRateLimitError honoring retryAfterMs and slows pacing for subsequent requests', async () => {
+    const fetchMock = tpdbAdapter.fetchScenesForTrending as jest.Mock;
+    const resampleMock = tpdbAdapter.getSceneForTrending as jest.Mock;
+
+    fetchMock.mockResolvedValueOnce([
+      makeCandidate({ id: 'scene-a', releaseDate: '2026-12-01', phashSubmissions: 10 }),
+      makeCandidate({ id: 'scene-b', releaseDate: '2026-12-01', phashSubmissions: 3 }),
+    ]);
+    await service.refresh('day1', new Date('2026-12-06T10:00:00Z'));
+
+    sleepSpy.mockClear();
+    fetchMock.mockReset().mockResolvedValue([]);
+
+    let attemptsA = 0;
+    resampleMock.mockImplementation(async (id: string) => {
+      if (id === 'scene-a' && attemptsA === 0) {
+        attemptsA += 1;
+        throw new TpdbRateLimitError(8_000);
+      }
+      return makeCandidate({ id, releaseDate: '2026-12-01', phashSubmissions: 9 });
+    });
+
+    const summary = await service.refresh('startup', new Date('2026-12-07T10:00:00Z'));
+    expect(summary).toMatchObject({
+      trackedCount: 2,
+      rankedCount: 2,
+      snapshotsWritten: 2,
+      snapshotDate: '2026-12-07',
+    });
+
+    const sleepDurations = sleepSpy.mock.calls.map(([ms]) => ms as number);
+    expect(sleepDurations).toContain(8_500);
+    expect(sleepDurations.some((ms) => ms >= 2_000 && ms <= 2_200)).toBe(true);
+  });
+
+  it('uses exponential backoff when 429 has no Retry-After and fails after exhausting retries', async () => {
+    const fetchMock = tpdbAdapter.fetchScenesForTrending as jest.Mock;
+    const resampleMock = tpdbAdapter.getSceneForTrending as jest.Mock;
+
+    fetchMock.mockResolvedValueOnce([
+      makeCandidate({ id: 'scene-a', releaseDate: '2026-12-01', phashSubmissions: 2 }),
+    ]);
+    await service.refresh('day1', new Date('2026-12-06T10:00:00Z'));
+
+    sleepSpy.mockClear();
+    fetchMock.mockReset().mockResolvedValue([]);
+    resampleMock.mockRejectedValue(new TpdbRateLimitError(null));
+
+    await expect(
+      service.refresh('startup', new Date('2026-12-07T10:00:00Z')),
+    ).rejects.toThrow(TpdbRateLimitError);
+
+    expect(resampleMock).toHaveBeenCalledTimes(5);
+    const sleepDurations = sleepSpy.mock.calls.map(([ms]) => ms as number);
+    expect(sleepDurations).toEqual(
+      expect.arrayContaining([5_000, 15_000, 35_000, 65_000]),
+    );
   });
 });

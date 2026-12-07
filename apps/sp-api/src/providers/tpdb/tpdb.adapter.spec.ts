@@ -1,5 +1,9 @@
-import { BadRequestException, NotFoundException } from '@nestjs/common';
-import { TpdbAdapter } from './tpdb.adapter';
+import {
+  BadGatewayException,
+  BadRequestException,
+  NotFoundException,
+} from '@nestjs/common';
+import { TpdbAdapter, TpdbRateLimitError } from './tpdb.adapter';
 
 describe('TpdbAdapter', () => {
   let adapter: TpdbAdapter;
@@ -367,5 +371,138 @@ describe('TpdbAdapter', () => {
         apiKey: 'tok',
       }),
     ).rejects.toThrow();
+  });
+
+  it('clamps per_page to 25 on scenes endpoints while leaving performers and sites unclamped', async () => {
+    fetchMock.mockImplementation(async () => ({
+      ok: true,
+      status: 200,
+      json: () => Promise.resolve({ meta: { total: 0 }, data: [] }),
+    }) as Response);
+
+    await adapter.getScenesBySort({
+      baseUrl: 'http://tpdb.local',
+      apiKey: 'tok',
+      page: 1,
+      perPage: 48,
+      sort: 'DATE',
+      direction: 'DESC',
+    });
+    expect(String(fetchMock.mock.calls[0]![0])).toBe(
+      'http://tpdb.local/scenes?page=1&per_page=25&sort=-date',
+    );
+
+    await adapter.getScenesBySort({
+      baseUrl: 'http://tpdb.local',
+      apiKey: 'tok',
+      page: 1,
+      perPage: 48,
+      sort: 'DATE',
+      direction: 'DESC',
+      performerIds: ['101', '102'],
+      performerMode: 'AND',
+    });
+    expect(String(fetchMock.mock.calls[1]![0])).toBe(
+      'http://tpdb.local/scenes?page=1&per_page=25&sort=-date&performer_id=101',
+    );
+    expect(String(fetchMock.mock.calls[2]![0])).toBe(
+      'http://tpdb.local/scenes?page=1&per_page=25&sort=-date&performer_id=102',
+    );
+
+    await adapter.getScenesForPerformer({
+      baseUrl: 'http://tpdb.local',
+      apiKey: 'tok',
+      performerId: '101',
+      page: 1,
+      perPage: 48,
+      sort: 'DATE',
+      direction: 'DESC',
+    });
+    expect(String(fetchMock.mock.calls[3]![0])).toBe(
+      'http://tpdb.local/scenes?performer_id=101&page=1&per_page=25&sort=-date',
+    );
+
+    await adapter.getPerformersFeed({
+      baseUrl: 'http://tpdb.local',
+      apiKey: 'tok',
+      page: 1,
+      perPage: 48,
+    });
+    expect(String(fetchMock.mock.calls[4]![0])).toBe(
+      'http://tpdb.local/performers?page=1&per_page=48',
+    );
+
+    await adapter.getStudiosFeed({
+      baseUrl: 'http://tpdb.local',
+      apiKey: 'tok',
+      page: 1,
+      perPage: 48,
+    });
+    expect(String(fetchMock.mock.calls[5]![0])).toBe(
+      'http://tpdb.local/sites?page=1&per_page=48',
+    );
+  });
+
+  it('throws TpdbRateLimitError on 429 and parses Retry-After, HTTP-date, X-RateLimit-Reset, or null', async () => {
+    const httpDate = new Date(Date.now() + 9_000).toUTCString();
+    const epochReset = String(Math.floor(Date.now() / 1000) + 12);
+
+    fetchMock
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 429,
+        headers: new Headers({ 'Retry-After': '17' }),
+        json: () => Promise.resolve({}),
+      } as Response)
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 429,
+        headers: new Headers({ 'Retry-After': httpDate }),
+        json: () => Promise.resolve({}),
+      } as Response)
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 429,
+        headers: new Headers({ 'X-RateLimit-Reset': epochReset }),
+        json: () => Promise.resolve({}),
+      } as Response)
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 429,
+        json: () => Promise.resolve({}),
+      } as Response);
+
+    const call = () =>
+      adapter.getSceneForTrending('scene-1', {
+        baseUrl: 'http://tpdb.local',
+        apiKey: 'tok',
+      });
+
+    const err1 = await call().catch((e: unknown) => e);
+    expect(err1).toBeInstanceOf(TpdbRateLimitError);
+    expect(err1).toBeInstanceOf(BadGatewayException);
+    expect((err1 as TpdbRateLimitError).retryAfterMs).toBe(17_000);
+
+    const err2 = await call().catch((e: unknown) => e);
+    expect(err2).toBeInstanceOf(TpdbRateLimitError);
+    expect((err2 as TpdbRateLimitError).retryAfterMs).toBeGreaterThanOrEqual(
+      6_000,
+    );
+    expect((err2 as TpdbRateLimitError).retryAfterMs).toBeLessThanOrEqual(
+      11_000,
+    );
+
+    const err3 = await call().catch((e: unknown) => e);
+    expect(err3).toBeInstanceOf(TpdbRateLimitError);
+    expect((err3 as TpdbRateLimitError).retryAfterMs).toBeGreaterThanOrEqual(
+      9_000,
+    );
+    expect((err3 as TpdbRateLimitError).retryAfterMs).toBeLessThanOrEqual(
+      14_000,
+    );
+
+    const err4 = await call().catch((e: unknown) => e);
+    expect(err4).toBeInstanceOf(TpdbRateLimitError);
+    expect((err4 as TpdbRateLimitError).retryAfterMs).toBeNull();
   });
 });

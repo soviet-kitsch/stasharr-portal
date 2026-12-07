@@ -160,6 +160,17 @@ const TPDB_GENDER_TO_PARAM: Partial<Record<StashdbPerformerGender, string>> = {
 };
 
 const TPDB_NUMERIC_ID_CACHE_MAX = 2000;
+const TPDB_SCENES_MAX_PER_PAGE = 25;
+
+export class TpdbRateLimitError extends BadGatewayException {
+  constructor(
+    public readonly retryAfterMs: number | null,
+    message = 'ThePornDB API responded with status 429.',
+  ) {
+    super(message);
+    this.name = 'TpdbRateLimitError';
+  }
+}
 
 @Injectable()
 export class TpdbAdapter {
@@ -211,7 +222,7 @@ export class TpdbAdapter {
     const sortParam = this.mapSceneSortParam(config.sort, config.direction);
     const baseParams: Record<string, string> = {
       page: String(config.page),
-      per_page: String(config.perPage),
+      per_page: this.clampScenesPerPage(config.perPage),
     };
     if (sortParam) {
       baseParams.sort = sortParam;
@@ -261,7 +272,9 @@ export class TpdbAdapter {
       performerIds.map((id) => this.resolvePerformerNumericId(id, config)),
     );
     const mode = config.performerMode ?? 'OR';
-    const perQuerySize = mode === 'AND' ? '50' : String(config.perPage);
+    const perQuerySize = this.clampScenesPerPage(
+      mode === 'AND' ? TPDB_SCENES_MAX_PER_PAGE : config.perPage,
+    );
     const responses = await Promise.all(
       numericIds.map((numericId) =>
         this.getJson<TpdbListResponse<TpdbSceneRecord>>(config, '/scenes', {
@@ -347,7 +360,10 @@ export class TpdbAdapter {
     } = {},
   ): Promise<TpdbTrendingSceneCandidate[]> {
     const page = Math.max(1, Math.trunc(options.page ?? 1));
-    const perPage = Math.min(25, Math.max(1, Math.trunc(options.perPage ?? 25)));
+    const perPage = Math.min(
+      TPDB_SCENES_MAX_PER_PAGE,
+      Math.max(1, Math.trunc(options.perPage ?? TPDB_SCENES_MAX_PER_PAGE)),
+    );
     const params: Record<string, string> = {
       page: String(page),
       per_page: String(perPage),
@@ -605,7 +621,7 @@ export class TpdbAdapter {
     const params: Record<string, string> = {
       performer_id: numericPerformerId,
       page: String(config.page),
-      per_page: String(config.perPage),
+      per_page: this.clampScenesPerPage(config.perPage),
     };
     if (sortParam) {
       params.sort = sortParam;
@@ -840,6 +856,7 @@ export class TpdbAdapter {
 
     const headers: Record<string, string> = {
       Accept: 'application/json',
+      'User-Agent': 'StasharrPortal/1.0',
     };
     const token = config.apiKey?.trim();
     if (token) {
@@ -868,6 +885,10 @@ export class TpdbAdapter {
       throw new NotFoundException('Requested record was not found in ThePornDB.');
     }
 
+    if (response.status === 429) {
+      throw new TpdbRateLimitError(this.parseRetryAfterMs(response.headers));
+    }
+
     if (!response.ok) {
       throw new BadGatewayException(
         `ThePornDB API responded with status ${response.status}.`,
@@ -875,6 +896,44 @@ export class TpdbAdapter {
     }
 
     return (await response.json()) as T;
+  }
+
+  private clampScenesPerPage(perPage: number): string {
+    const normalized = Number.isFinite(perPage)
+      ? Math.trunc(perPage)
+      : TPDB_SCENES_MAX_PER_PAGE;
+    return String(Math.min(TPDB_SCENES_MAX_PER_PAGE, Math.max(1, normalized)));
+  }
+
+  private parseRetryAfterMs(headers?: Headers | null): number | null {
+    const clampDelay = (ms: number): number | null => {
+      if (!Number.isFinite(ms) || ms <= 0) {
+        return null;
+      }
+      return Math.min(120_000, Math.max(1_000, Math.round(ms)));
+    };
+
+    const retryAfter = headers?.get?.('retry-after')?.trim();
+    if (retryAfter) {
+      if (/^\d+(\.\d+)?$/.test(retryAfter)) {
+        return clampDelay(Number(retryAfter) * 1000);
+      }
+      const parsedDate = Date.parse(retryAfter);
+      if (Number.isFinite(parsedDate)) {
+        return clampDelay(parsedDate - Date.now());
+      }
+    }
+
+    const rateLimitReset = headers?.get?.('x-ratelimit-reset')?.trim();
+    if (rateLimitReset && /^\d+(\.\d+)?$/.test(rateLimitReset)) {
+      const numeric = Number(rateLimitReset);
+      if (numeric > 1_000_000_000) {
+        return clampDelay(numeric * 1000 - Date.now());
+      }
+      return clampDelay(numeric * 1000);
+    }
+
+    return null;
   }
 
   private mapScenesListResponse(
