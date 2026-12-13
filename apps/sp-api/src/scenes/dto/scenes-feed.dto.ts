@@ -1,5 +1,6 @@
 import { SceneStatusDto } from '../../scene-status/dto/scene-status.dto';
 import { type DiscoverySource } from '../../providers/catalog/catalog-provider.util';
+import { type CatalogMatchReason } from '../../providers/catalog/catalog-dedup.util';
 import type {
   TpdbTrendingEvidence,
   TpdbTrendingState,
@@ -36,6 +37,8 @@ export class ScenesFeedItemDto {
   status!: SceneStatusDto;
   requestable!: boolean;
   trendingEvidence?: TpdbTrendingEvidence;
+  /** Evidence for a merged cross-source identity; absent on single-source rows. */
+  matchReasons?: CatalogMatchReason[];
 }
 
 export const SCENES_FEED_TOTAL_KINDS = [

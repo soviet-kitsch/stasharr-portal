@@ -460,6 +460,7 @@ describe('PerformersService', () => {
       id: 'p-1',
       source: 'STASHDB',
       sources: ['STASHDB', 'TPDB'],
+      matchReasons: ['PERFORMER_METADATA'],
     });
     expect(feedResult.items[1]).toMatchObject({
       id: 'tpdb:tpdb-2',
@@ -467,6 +468,7 @@ describe('PerformersService', () => {
       source: 'TPDB',
       sources: ['TPDB'],
     });
+    expect(feedResult.items[1].matchReasons).toBeUndefined();
 
     const filteredFeed = await multiCatalogService.getPerformersFeed(1, 24, {
       source: 'TPDB',
@@ -497,6 +499,428 @@ describe('PerformersService', () => {
         status: { state: 'NOT_REQUESTED' },
       }),
     ]);
+  });
+
+  it('keeps same-name performers distinct when no demographic field corroborates them', async () => {
+    (stashdbAdapter.getPerformersFeed as jest.Mock).mockResolvedValue({
+      total: 1,
+      performers: [
+        {
+          id: 'p-name-only',
+          name: 'Performer One',
+          gender: null,
+          sceneCount: 12,
+          isFavorite: false,
+          imageUrl: null,
+        },
+      ],
+    });
+    const tpdbAdapter = {
+      getPerformersFeed: jest.fn().mockResolvedValue({
+        total: 1,
+        performers: [
+          {
+            id: 'tpdb-name-only',
+            name: 'Performer One',
+            aliases: [],
+            gender: null,
+            birthDate: null,
+            sceneCount: 3,
+            isFavorite: false,
+            imageUrl: null,
+          },
+        ],
+      }),
+    };
+    const tpdbIntegration = {
+      integrationType: 'TPDB',
+      providerKey: 'TPDB',
+      label: 'ThePornDB',
+      baseUrl: 'https://api.theporndb.net',
+      apiKey: 'tpdb-key',
+    };
+    const nameOnlyService = new PerformersService(
+      {
+        getConfiguredCatalogProvider: jest
+          .fn()
+          .mockResolvedValue(stashdbIntegration),
+        getConfiguredCatalogProviders: jest
+          .fn()
+          .mockResolvedValue([stashdbIntegration, tpdbIntegration]),
+        getCatalogProviderByKey: jest.fn((key: string) =>
+          key === 'TPDB' ? tpdbIntegration : stashdbIntegration,
+        ),
+      } as unknown as CatalogProviderService,
+      stashdbAdapter,
+      sceneStatusService,
+      tpdbAdapter as never,
+    );
+
+    const result = await nameOnlyService.getPerformersFeed(1, 24);
+
+    expect(result.items.map((item) => item.id)).toEqual([
+      'p-name-only',
+      'tpdb:tpdb-name-only',
+    ]);
+    expect(result.items.map((item) => item.sources)).toEqual([
+      ['STASHDB'],
+      ['TPDB'],
+    ]);
+    expect(result.items.every((item) => item.matchReasons === undefined)).toBe(
+      true,
+    );
+  });
+
+  it('reports metadata provenance for a merged cross-provider performer scene page', async () => {
+    const tpdbAdapter = {
+      getPerformersFeed: jest.fn().mockResolvedValue({
+        total: 1,
+        performers: [
+          {
+            id: 'tpdb-shared-performer',
+            name: 'Performer One',
+            aliases: [],
+            gender: 'FEMALE',
+            birthDate: '1990-01-01',
+            sceneCount: 4,
+            isFavorite: false,
+            imageUrl: null,
+          },
+        ],
+      }),
+      getPerformerById: jest.fn().mockResolvedValue({
+        id: 'tpdb-shared-performer',
+        name: 'Performer One',
+        disambiguation: null,
+        aliases: [],
+        gender: 'FEMALE',
+        birthDate: '1990-01-01',
+        deathDate: null,
+        age: null,
+        ethnicity: null,
+        country: null,
+        eyeColor: null,
+        hairColor: null,
+        height: null,
+        cupSize: null,
+        bandSize: null,
+        waistSize: null,
+        hipSize: null,
+        breastType: null,
+        careerStartYear: null,
+        careerEndYear: null,
+        deleted: false,
+        mergedIds: [],
+        mergedIntoId: null,
+        isFavorite: false,
+        createdAt: null,
+        updatedAt: null,
+        imageUrl: null,
+        images: [],
+      }),
+      getScenesForPerformer: jest.fn().mockResolvedValue({
+        total: 1,
+        scenes: [
+          {
+            id: 'tpdb-shared-scene',
+            title: 'Shared Performer Scene',
+            details: null,
+            imageUrl: 'http://tpdb/shared.jpg',
+            studioId: '77',
+            studioName: 'Shared Studio',
+            studioImageUrl: null,
+            date: '2026-02-01',
+            releaseDate: '2026-02-01',
+            productionDate: null,
+            duration: 600,
+          },
+        ],
+      }),
+    };
+    const tpdbIntegration = {
+      integrationType: 'TPDB',
+      providerKey: 'TPDB',
+      label: 'ThePornDB',
+      baseUrl: 'https://api.theporndb.net',
+      apiKey: 'tpdb-key',
+    };
+    (stashdbAdapter.getPerformersFeed as jest.Mock).mockResolvedValue({
+      total: 1,
+      performers: [
+        {
+          id: 'stash-shared-performer',
+          name: 'Performer One',
+          gender: 'FEMALE',
+          birthDate: '1990-01-01',
+          sceneCount: 9,
+          isFavorite: false,
+          imageUrl: null,
+        },
+      ],
+    });
+    stashdbAdapter.getScenesForPerformer = jest.fn().mockResolvedValue({
+      total: 1,
+      scenes: [
+        {
+          id: 'stash-shared-scene',
+          title: 'Shared Performer Scene',
+          details: null,
+          imageUrl: 'http://stashdb/shared.jpg',
+          studioId: 'stash-studio',
+          studioName: 'Shared Studio',
+          studioImageUrl: null,
+          date: '2026-02-01',
+          releaseDate: '2026-02-01',
+          productionDate: null,
+          duration: 600,
+          sourceUrls: [],
+        },
+      ],
+    });
+    const sharedScenesService = new PerformersService(
+      {
+        getConfiguredCatalogProvider: jest
+          .fn()
+          .mockResolvedValue(stashdbIntegration),
+        getConfiguredCatalogProviders: jest
+          .fn()
+          .mockResolvedValue([stashdbIntegration, tpdbIntegration]),
+        getCatalogProviderByKey: jest.fn((key: string) =>
+          key === 'TPDB' ? tpdbIntegration : stashdbIntegration,
+        ),
+      } as unknown as CatalogProviderService,
+      stashdbAdapter,
+      {
+        resolveForScenes: jest.fn().mockResolvedValue(new Map()),
+      } as unknown as SceneStatusService,
+      tpdbAdapter as never,
+      {
+        librarySceneIndex: { findMany: jest.fn().mockResolvedValue([]) },
+      } as never,
+    );
+
+    const result = await sharedScenesService.getPerformerScenes(
+      'tpdb:tpdb-shared-performer',
+    );
+
+    expect(result.items).toHaveLength(1);
+    expect(result.items[0]).toMatchObject({
+      id: 'stash-shared-scene',
+      source: 'STASHDB',
+      sources: ['STASHDB', 'TPDB'],
+      matchReasons: ['SCENE_METADATA'],
+    });
+    expect(result.totalKind).toBe('ESTIMATED');
+  });
+
+  it('keeps every distinct same-provider performer id when a third-source anchor corroborates', async () => {
+    const tpdbIntegration = {
+      integrationType: 'TPDB',
+      providerKey: 'TPDB',
+      label: 'ThePornDB',
+      baseUrl: 'https://api.theporndb.net',
+      apiKey: 'tpdb-key',
+    };
+    (stashdbAdapter.getPerformersFeed as jest.Mock).mockResolvedValue({
+      total: 1,
+      performers: [
+        {
+          id: 'stash-swallow-a',
+          name: 'Performer One',
+          gender: 'FEMALE',
+          sceneCount: 9,
+          isFavorite: false,
+          imageUrl: null,
+        },
+      ],
+    });
+    const tpdbPerformer = (id: string) => ({
+      id,
+      name: 'Performer One',
+      aliases: [],
+      gender: 'FEMALE',
+      birthDate: null,
+      sceneCount: 3,
+      isFavorite: false,
+      imageUrl: null,
+    });
+    const buildSwallowService = (siblings: string[]) =>
+      new PerformersService(
+        {
+          getConfiguredCatalogProvider: jest
+            .fn()
+            .mockResolvedValue(stashdbIntegration),
+          getConfiguredCatalogProviders: jest
+            .fn()
+            .mockResolvedValue([stashdbIntegration, tpdbIntegration]),
+          getCatalogProviderByKey: jest.fn((key: string) =>
+            key === 'TPDB' ? tpdbIntegration : stashdbIntegration,
+          ),
+        } as unknown as CatalogProviderService,
+        stashdbAdapter,
+        sceneStatusService,
+        {
+          getPerformersFeed: jest.fn().mockResolvedValue({
+            total: siblings.length,
+            performers: siblings.map(tpdbPerformer),
+          }),
+        } as never,
+      );
+
+    for (const siblings of [
+      ['tpdb-swallow-b1', 'tpdb-swallow-b2'],
+      ['tpdb-swallow-b2', 'tpdb-swallow-b1'],
+    ]) {
+      const result = await buildSwallowService(siblings).getPerformersFeed(
+        1,
+        24,
+      );
+      expect(result.items.map((item) => item.id).sort()).toEqual([
+        'stash-swallow-a',
+        'tpdb:tpdb-swallow-b1',
+        'tpdb:tpdb-swallow-b2',
+      ]);
+      expect(
+        result.items.every((item) => (item.sources ?? []).length === 1),
+      ).toBe(true);
+      expect(
+        result.items.every((item) => item.matchReasons === undefined),
+      ).toBe(true);
+    }
+  });
+
+  it('keeps every distinct same-provider performer-scene id when a third-source anchor corroborates', async () => {
+    const tpdbIntegration = {
+      integrationType: 'TPDB',
+      providerKey: 'TPDB',
+      label: 'ThePornDB',
+      baseUrl: 'https://api.theporndb.net',
+      apiKey: 'tpdb-key',
+    };
+    const sharedScene = (id: string) => ({
+      id,
+      title: 'Performer Swallow Scene',
+      details: null,
+      imageUrl: null,
+      studioId: 'shared-studio',
+      studioName: 'Shared Studio',
+      studioImageUrl: null,
+      date: '2026-02-01',
+      releaseDate: '2026-02-01',
+      productionDate: null,
+      duration: 600,
+      sourceUrls: [],
+      performerNames: ['Performer One'],
+    });
+    const performerDetail = {
+      id: 'tpdb-swallow-performer',
+      name: 'Performer One',
+      disambiguation: null,
+      aliases: [],
+      gender: 'FEMALE',
+      birthDate: '1990-01-01',
+      deathDate: null,
+      age: null,
+      ethnicity: null,
+      country: null,
+      eyeColor: null,
+      hairColor: null,
+      height: null,
+      cupSize: null,
+      bandSize: null,
+      waistSize: null,
+      hipSize: null,
+      breastType: null,
+      careerStartYear: null,
+      careerEndYear: null,
+      deleted: false,
+      mergedIds: [],
+      mergedIntoId: null,
+      isFavorite: false,
+      createdAt: null,
+      updatedAt: null,
+      imageUrl: null,
+      images: [],
+    };
+    (stashdbAdapter.getPerformersFeed as jest.Mock).mockResolvedValue({
+      total: 1,
+      performers: [
+        {
+          id: 'stash-swallow-performer',
+          name: 'Performer One',
+          gender: 'FEMALE',
+          birthDate: '1990-01-01',
+          sceneCount: 9,
+          isFavorite: false,
+          imageUrl: null,
+        },
+      ],
+    });
+    stashdbAdapter.getScenesForPerformer = jest.fn().mockResolvedValue({
+      total: 1,
+      scenes: [sharedScene('shallow-scenes-a')],
+    });
+    const swallowScenesService = new PerformersService(
+      {
+        getConfiguredCatalogProvider: jest
+          .fn()
+          .mockResolvedValue(stashdbIntegration),
+        getConfiguredCatalogProviders: jest
+          .fn()
+          .mockResolvedValue([stashdbIntegration, tpdbIntegration]),
+        getCatalogProviderByKey: jest.fn((key: string) =>
+          key === 'TPDB' ? tpdbIntegration : stashdbIntegration,
+        ),
+      } as unknown as CatalogProviderService,
+      stashdbAdapter,
+      {
+        resolveForScenes: jest.fn().mockResolvedValue(new Map()),
+      } as unknown as SceneStatusService,
+      {
+        getPerformersFeed: jest.fn().mockResolvedValue({
+          total: 1,
+          performers: [
+            {
+              id: 'tpdb-swallow-performer',
+              name: 'Performer One',
+              aliases: [],
+              gender: 'FEMALE',
+              birthDate: '1990-01-01',
+              sceneCount: 4,
+              isFavorite: false,
+              imageUrl: null,
+            },
+          ],
+        }),
+        getPerformerById: jest.fn().mockResolvedValue(performerDetail),
+        getScenesForPerformer: jest.fn().mockResolvedValue({
+          total: 2,
+          scenes: [
+            sharedScene('shallow-scenes-b1'),
+            sharedScene('shallow-scenes-b2'),
+          ],
+        }),
+      } as never,
+      {
+        librarySceneIndex: { findMany: jest.fn().mockResolvedValue([]) },
+      } as never,
+    );
+
+    const result = await swallowScenesService.getPerformerScenes(
+      'tpdb:tpdb-swallow-performer',
+    );
+
+    expect(result.items.map((item) => item.id).sort()).toEqual([
+      'shallow-scenes-a',
+      'tpdb:shallow-scenes-b1',
+      'tpdb:shallow-scenes-b2',
+    ]);
+    expect(
+      result.items.every((item) => (item.sources ?? []).length === 1),
+    ).toBe(true);
+    expect(result.items.every((item) => item.matchReasons === undefined)).toBe(
+      true,
+    );
   });
 
   it('rejects unsupported explicit performer source/sort combinations before provider traffic', async () => {

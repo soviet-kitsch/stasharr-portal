@@ -671,7 +671,7 @@ describe('ScenesService combined feed', () => {
     ).toEqual([1, 2]);
   });
 
-  it('drops a repeated provider row and a repeated source URL across windows', async () => {
+  it('drops a repeated provider row and keeps a same-provider URL repeat across windows', async () => {
     tpdbAdapter.getScenesBySort.mockImplementation((config: { page: number }) =>
       Promise.resolve({
         total: 26,
@@ -729,9 +729,354 @@ describe('ScenesService combined feed', () => {
       [],
       'OR',
     );
-    expect(urlPage.items.map((item) => item.id)).toEqual(['url-a']);
-    expect(urlPage.totalKind).toBe('ESTIMATED');
+    // A URL is only cross-source evidence: the same provider repeating it still
+    // emits a distinct row.
+    expect(urlPage.items.map((item) => item.id)).toEqual(['url-a', 'url-b']);
+    expect(urlPage.total).toBe(2);
+    expect(urlPage.totalKind).toBe('EXACT');
     expect(urlPage.hasMore).toBe(false);
+  });
+
+  it('still suppresses a cross-source URL repeat fetched on a later page', async () => {
+    // Provider name mapping for these fixtures: the StashDB adapter mock serves
+    // both the STASHDB and FANSDB endpoints, selected by `baseUrl` ('fansdb' ->
+    // FANSDB); TPDB is a separate adapter. Both pages below are real requests,
+    // so the suppression assertion cannot pass without fetching the row.
+    const sharedUrl = 'https://source.fixture/scenes/shared-cross-source';
+    const distinctUrl = 'https://source.fixture/scenes/distinct-cross-source';
+    const run = async (secondUrl: string) => {
+      stashdbAdapter.getScenesBySort.mockImplementation(
+        (config: { baseUrl: string; page: number }) =>
+          config.baseUrl.includes('fansdb')
+            ? Promise.resolve({
+                total: 2,
+                scenes:
+                  config.page === 1
+                    ? [
+                        scene('cross-url-filler', '2026-12-01', {
+                          title: 'Different title',
+                        }),
+                      ]
+                    : [
+                        scene('cross-url-b', '2026-12-02', {
+                          title: 'Different title',
+                          sourceUrls: [secondUrl],
+                        }),
+                      ],
+              })
+            : Promise.resolve({
+                total: 1,
+                scenes:
+                  config.page === 1
+                    ? [
+                        scene('cross-url-a', '2026-12-03', {
+                          sourceUrls: [sharedUrl],
+                        }),
+                      ]
+                    : [],
+              }),
+      );
+
+      const first = await getFeed({ perPage: 1 });
+      const second = await getFeed({
+        page: 2,
+        perPage: 1,
+        cursor: first.nextCursor!,
+      });
+      const third = await getFeed({
+        page: 3,
+        perPage: 1,
+        cursor: second.nextCursor!,
+      });
+      const calls = stashdbAdapter.getScenesBySort.mock.calls.map(
+        ([config]) =>
+          `${config.baseUrl.includes('fansdb') ? 'FANSDB' : 'STASHDB'}:${config.page}`,
+      );
+      return { first, second, third, calls };
+    };
+
+    const suppressed = await run(sharedUrl);
+    expect(suppressed.first.items.map((item) => item.id)).toEqual([
+      'cross-url-a',
+    ]);
+    // The row is really fetched on the reachable later page; without this the
+    // empty page 3 below could pass for the wrong reason.
+    expect(suppressed.calls).toContain('FANSDB:2');
+    expect(suppressed.second.items.map((item) => item.id)).toEqual([
+      'fansdb:cross-url-filler',
+    ]);
+    expect(suppressed.third.items).toEqual([]);
+    expect(suppressed.third.hasMore).toBe(false);
+    expect(suppressed.third.totalKind).toBe('ESTIMATED');
+
+    // Only the URL varies: this control fails if the suppression assertion is
+    // satisfied by an empty later page instead of a deduplicated row.
+    const distinct = await run(distinctUrl);
+    expect(distinct.calls).toContain('FANSDB:2');
+    expect(distinct.third.items.map((item) => item.id)).toEqual([
+      'fansdb:cross-url-b',
+    ]);
+  });
+
+  it('serves a distinct anchor that sorts after its URL siblings across a page cut', async () => {
+    const sharedUrl = 'https://source.fixture/scenes/late-anchor-url';
+    const mockLateUrlSiblings = () => {
+      const pageOf = (
+        rows: ProviderSceneFixture[],
+        config: { page: number; perPage: number },
+      ) => {
+        const start = (config.page - 1) * config.perPage;
+        return {
+          total: rows.length,
+          scenes: rows.slice(start, start + config.perPage),
+        };
+      };
+      stashdbAdapter.getScenesBySort.mockImplementation(
+        (config: { baseUrl: string; page: number; perPage: number }) =>
+          config.baseUrl.includes('fansdb')
+            ? Promise.resolve({ total: 0, scenes: [] })
+            : Promise.resolve(
+                pageOf(
+                  [
+                    scene('late-anchor', '2026-12-01', {
+                      title: 'Late Anchor Scene',
+                      sourceUrls: [sharedUrl],
+                    }),
+                  ],
+                  config,
+                ),
+              ),
+      );
+      tpdbAdapter.getScenesBySort.mockImplementation(
+        (config: { page: number; perPage: number }) =>
+          Promise.resolve(
+            pageOf(
+              [
+                scene('late-sib1', '2026-12-13', {
+                  title: 'Late Anchor Scene',
+                  sourceUrls: [sharedUrl],
+                }),
+                scene('late-sib2', '2026-12-12', {
+                  title: 'Late Anchor Scene',
+                  sourceUrls: [sharedUrl],
+                }),
+              ],
+              config,
+            ),
+          ),
+      );
+    };
+
+    mockLateUrlSiblings();
+    const first = await getFeed({ perPage: 2 });
+    expect(first.items.map((item) => item.id)).toEqual([
+      'tpdb:late-sib1',
+      'tpdb:late-sib2',
+    ]);
+    const second = await getFeed({
+      page: 2,
+      perPage: 2,
+      cursor: first.nextCursor!,
+    });
+    // The buffered anchor was a distinct identity in the first window: it is
+    // still served even though its siblings recorded the shared URL first.
+    expect(second.items.map((item) => item.id)).toEqual(['late-anchor']);
+    expect(second.items[0]?.sources).toEqual(['STASHDB']);
+    expect(second.total).toBe(3);
+    expect(second.totalKind).toBe('EXACT');
+    expect(second.hasMore).toBe(false);
+
+    jest.clearAllMocks();
+    service = buildService();
+    mockLateUrlSiblings();
+    const one = await getFeed({ perPage: 1 });
+    expect(one.items.map((item) => item.id)).toEqual(['late-anchor']);
+    expect(one.items[0]?.sources).toEqual(['STASHDB', 'TPDB']);
+    expect(one.items[0]?.matchReasons).toEqual(['SOURCE_URL']);
+    const next = await getFeed({
+      page: 2,
+      perPage: 1,
+      cursor: one.nextCursor!,
+    });
+    expect(next.items.map((item) => item.id)).toEqual(['tpdb:late-sib2']);
+    expect(next.hasMore).toBe(false);
+  });
+
+  it('serves a distinct FANSDB anchor that shares its signature with earlier siblings', async () => {
+    const shared = {
+      title: 'Late Signature Scene',
+      studioName: 'Late Signature Studio',
+    };
+    stashdbAdapter.getScenesBySort.mockImplementation(
+      (config: { baseUrl: string; page: number; perPage: number }) => {
+        const rows = config.baseUrl.includes('fansdb')
+          ? [scene('late-sig-anchor', '2026-12-10', shared)]
+          : [
+              scene('late-sig-s1', '2026-12-10', shared),
+              scene('late-sig-s2', '2026-12-10', shared),
+            ];
+        const start = (config.page - 1) * config.perPage;
+        return Promise.resolve({
+          total: rows.length,
+          scenes: rows.slice(start, start + config.perPage),
+        });
+      },
+    );
+
+    const first = await getFeed({ perPage: 2 });
+    expect(first.items.map((item) => item.id)).toEqual([
+      'late-sig-s1',
+      'late-sig-s2',
+    ]);
+    const second = await getFeed({
+      page: 2,
+      perPage: 2,
+      cursor: first.nextCursor!,
+    });
+    // The title/date/studio signature was co-owned by two distinct identities,
+    // so it is ambiguous evidence and cannot suppress the FANSDB anchor.
+    expect(second.items.map((item) => item.id)).toEqual([
+      'fansdb:late-sig-anchor',
+    ]);
+    expect(second.total).toBe(3);
+    expect(second.totalKind).toBe('EXACT');
+    expect(second.hasMore).toBe(false);
+  });
+
+  it('does not hide a distinct same-provider row after a prior cross-source merge', async () => {
+    const sharedUrl = 'https://source.fixture/scenes/shared-after-merge';
+    const merged = { title: 'Probe Merge Page', sourceUrls: [sharedUrl] };
+    stashdbAdapter.getScenesBySort.mockImplementation(
+      (config: { baseUrl: string; page: number }) =>
+        config.baseUrl.includes('fansdb')
+          ? Promise.resolve({ total: 0, scenes: [] })
+          : Promise.resolve({
+              total: 1,
+              scenes:
+                config.page === 1
+                  ? [scene('merge-url-a', '2026-12-05', merged)]
+                  : [],
+            }),
+    );
+    tpdbAdapter.getScenesBySort.mockImplementation((config: { page: number }) =>
+      Promise.resolve({
+        total: 2,
+        scenes:
+          config.page === 1
+            ? [scene('merge-url-b1', '2026-12-05', merged)]
+            : [scene('merge-url-b2', '2026-12-05', merged)],
+      }),
+    );
+
+    const first = await getFeed({ perPage: 1 });
+    expect(first.items.map((item) => item.id)).toEqual(['merge-url-a']);
+    expect(first.items[0]?.sources).toEqual(['STASHDB', 'TPDB']);
+    expect(first.items[0]?.matchReasons).toEqual(['SOURCE_URL']);
+
+    const second = await getFeed({
+      page: 2,
+      perPage: 1,
+      cursor: first.nextCursor!,
+    });
+    expect(second.items.map((item) => item.id)).toEqual(['tpdb:merge-url-b2']);
+    expect(second.items[0]?.sources).toEqual(['TPDB']);
+    expect('matchReasons' in (second.items[0] as object)).toBe(false);
+  });
+
+  it('serves every distinct same-provider id when a third-source anchor corroborates', async () => {
+    const shared = { title: 'Probe Feed Swallow' };
+    stashdbAdapter.getScenesBySort.mockImplementation(
+      (config: { baseUrl: string }) =>
+        config.baseUrl.includes('fansdb')
+          ? Promise.resolve({ total: 0, scenes: [] })
+          : Promise.resolve({
+              total: 1,
+              scenes: [scene('swallow-anchor', '2026-12-12', shared)],
+            }),
+    );
+    tpdbAdapter.getScenesBySort.mockResolvedValue({
+      total: 2,
+      scenes: [
+        scene('swallow-b1', '2026-12-12', shared),
+        scene('swallow-b2', '2026-12-12', shared),
+      ],
+    });
+
+    const response = await getFeed({ page: 1 });
+
+    expect(response.items.map((item) => item.id).sort()).toEqual([
+      'swallow-anchor',
+      'tpdb:swallow-b1',
+      'tpdb:swallow-b2',
+    ]);
+    expect(
+      response.items.every((item) => (item.sources ?? []).length === 1),
+    ).toBe(true);
+    expect(
+      response.items.every((item) => item.matchReasons === undefined),
+    ).toBe(true);
+    expect(response.total).toBe(3);
+    expect(response.totalKind).toBe('EXACT');
+  });
+
+  it('gives no cross-ref evidence when a library group claims two ids from one provider', async () => {
+    prisma.librarySceneIndex.findMany.mockResolvedValue([
+      {
+        linkedCatalogRefs: ['STASHDB|conflict-feed-a', 'TPDB|conflict-feed-b1'],
+      },
+      {
+        linkedCatalogRefs: ['STASHDB|conflict-feed-a', 'TPDB|conflict-feed-b2'],
+      },
+    ]);
+    stashdbAdapter.getScenesBySort.mockImplementation(
+      (config: { baseUrl: string; page: number }) =>
+        config.baseUrl.includes('fansdb')
+          ? Promise.resolve({ total: 0, scenes: [] })
+          : Promise.resolve({
+              total: 1,
+              scenes:
+                config.page === 1
+                  ? [scene('conflict-feed-a', '2026-12-06')]
+                  : [],
+            }),
+    );
+    tpdbAdapter.getScenesBySort.mockImplementation((config: { page: number }) =>
+      Promise.resolve({
+        total: 2,
+        scenes:
+          config.page === 1
+            ? [scene('conflict-feed-b1', '2026-12-04')]
+            : [scene('conflict-feed-b2', '2026-12-03')],
+      }),
+    );
+
+    const first = await getFeed({ perPage: 1 });
+    expect(first.items.map((item) => item.id)).toEqual(['conflict-feed-a']);
+    // Library membership still reports the linked catalog sources on the DTO,
+    // but a contradictory group must not claim a cross-reference merge.
+    expect(first.items[0]?.sources).toContain('STASHDB');
+    expect('matchReasons' in (first.items[0] as object)).toBe(false);
+
+    const second = await getFeed({
+      page: 2,
+      perPage: 1,
+      cursor: first.nextCursor!,
+    });
+    // B1 was never merged into the anchor, so it is still its own row.
+    expect(second.items.map((item) => item.id)).toEqual([
+      'tpdb:conflict-feed-b1',
+    ]);
+    expect('matchReasons' in (second.items[0] as object)).toBe(false);
+
+    const third = await getFeed({
+      page: 3,
+      perPage: 1,
+      cursor: second.nextCursor!,
+    });
+    expect(third.items.map((item) => item.id)).toEqual([
+      'tpdb:conflict-feed-b2',
+    ]);
+    expect('matchReasons' in (third.items[0] as object)).toBe(false);
   });
 
   it('retries only failed retryable sources after cooldown and preserves normal continuation', async () => {
@@ -1587,6 +1932,7 @@ describe('ScenesService combined feed', () => {
     });
     expect(second.items.map((item) => item.id)).toEqual(['a2', 'fansdb:b2']);
     expect(second.items[0].sources).toContain('STASH');
+    expect(second.items[0].matchReasons).toEqual(['CROSS_REFERENCE']);
     expect(libraryScenes.getScenesFeed).toHaveBeenCalledTimes(2);
 
     const third = await getFeed({
@@ -1765,6 +2111,70 @@ describe('ScenesService combined feed', () => {
     expect(totalProviderCalls()).toBe(callsAfterFirst);
   });
 
+  it('marks a corroborated cross-source duplicate with honest metadata provenance', async () => {
+    const pair = uncorroboratedPair({
+      title: 'Corroborated Shared Title',
+      studioName: 'Studio One',
+      stashdbDuration: 600,
+      fansdbDuration: 600,
+    });
+    mockProviderPair(pair);
+
+    const response = await getFeed({ page: 1 });
+
+    expect(response.items).toHaveLength(1);
+    expect(response.items[0]).toMatchObject({
+      id: pair.stashdb.id,
+      source: 'STASHDB',
+      sources: ['STASHDB', 'FANSDB'],
+      matchReasons: ['SCENE_METADATA'],
+    });
+    expect(response.total).toBe(1);
+    // A merged pair can never prove an exact raw total across sources.
+    expect(response.totalKind).toBe('ESTIMATED');
+  });
+
+  it('keeps a same-title/date pair with a conflicting substring studio distinct', async () => {
+    stashdbAdapter.getScenesBySort.mockImplementation(
+      (config: { baseUrl: string }) =>
+        config.baseUrl.includes('fansdb')
+          ? Promise.resolve({
+              total: 1,
+              scenes: [
+                scene('fansdb-substring', '2026-12-06', {
+                  title: 'Shared Studio Conflict',
+                  studioName: 'Studio One Extended',
+                  duration: 600,
+                  performerNames: ['Jane Doe'],
+                }),
+              ],
+            })
+          : Promise.resolve({
+              total: 1,
+              scenes: [
+                scene('stashdb-substring', '2026-12-06', {
+                  title: 'Shared Studio Conflict',
+                  studioName: 'Studio One',
+                  duration: 600,
+                  performerNames: ['Jane Doe'],
+                }),
+              ],
+            }),
+    );
+
+    const response = await getFeed({ page: 1 });
+
+    expect(response.items.map((item) => item.id)).toEqual([
+      'stashdb-substring',
+      'fansdb:fansdb-substring',
+    ]);
+    expect(response.items.map((item) => item.matchReasons)).toEqual([
+      undefined,
+      undefined,
+    ]);
+    expect(response.total).toBe(2);
+  });
+
   it('keeps two providers with the same generic title and date when no studio corroborates a duplicate', async () => {
     const pair = uncorroboratedPair();
     mockProviderPair(pair);
@@ -1780,6 +2190,10 @@ describe('ScenesService combined feed', () => {
       'FANSDB',
     ]);
     expect(response.items.map((item) => item.duration)).toEqual([600, 900]);
+    expect(response.items.map((item) => item.matchReasons)).toEqual([
+      undefined,
+      undefined,
+    ]);
     expect(response.total).toBe(2);
     expect(response.totalKind).toBe('EXACT');
     expect(response.hasMore).toBe(false);

@@ -628,7 +628,11 @@
                 </div>
               </header>
 
-              @if (rail.items.length > 0) {
+              @if (rail.loading) {
+                <div class="rail-state loading" role="status">
+                  <p>Loading scenes...</p>
+                </div>
+              } @else if (rail.items.length > 0) {
                 <div
                   class="rail-viewport"
                   #railViewport

@@ -1594,4 +1594,680 @@ describe('TpdbAdapter', () => {
       global.fetch = originalFetch;
     }
   });
+
+  it('rejects more than four unique performers before any TPDB request', async () => {
+    await expect(
+      adapter.getScenesBySort({
+        baseUrl: 'http://tpdb.local',
+        page: 1,
+        perPage: 25,
+        sort: 'DATE',
+        direction: 'DESC',
+        // Repeats normalize away first: five unique IDs still exceed the cap.
+        performerIds: ['1', '1', '2', '2', '3', '3', '4', '4', '5'],
+      }),
+    ).rejects.toBeInstanceOf(BadRequestException);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('deduplicates repeated performer filters without reordering', async () => {
+    const transport = createFakeTransport(
+      [
+        {
+          method: 'GET',
+          path: '/scenes',
+          handler: (request) => {
+            const performerId = request.url.searchParams.get('performer_id');
+            return jsonResponse({
+              data: [{ id: `scene-${performerId}`, title: performerId }],
+              meta: { total: 1, current_page: 1, per_page: 25 },
+            });
+          },
+        },
+      ],
+      { origin: 'http://tpdb.fixture' },
+    );
+    const originalFetch = global.fetch;
+    global.fetch = transport.fetch;
+    try {
+      const result = await new TpdbAdapter().getScenesBySort({
+        baseUrl: 'http://tpdb.fixture',
+        page: 1,
+        perPage: 25,
+        sort: 'DATE',
+        direction: 'DESC',
+        performerIds: [' 102 ', '101', '102', '  ', '101'],
+      });
+
+      // Two unique numeric identities need no lookup and one page each.
+      expect(transport.requests).toHaveLength(2);
+      expect(
+        transport.requests.map((request) =>
+          request.url.searchParams.get('performer_id'),
+        ),
+      ).toEqual(['102', '101']);
+      expect(result.scenes.map((scene) => scene.id)).toEqual([
+        'scene-102',
+        'scene-101',
+      ]);
+      expect(result.total).toBe(2);
+      expect(result).not.toHaveProperty('incomplete');
+    } finally {
+      global.fetch = originalFetch;
+    }
+  });
+
+  it('bounds cold UUID fan-out to three calls and keeps the numeric order', async () => {
+    const performers: Array<[string, number]> = [
+      ['performer-1', 901],
+      ['performer-2', 902],
+      ['performer-3', 903],
+      ['performer-4', 904],
+    ];
+    let active = 0;
+    let maxActive = 0;
+    const observe = async (): Promise<void> => {
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      await Promise.resolve();
+      active -= 1;
+    };
+    const transport = createFakeTransport(
+      [
+        ...performers.map(([uuid, numeric]) => ({
+          method: 'GET',
+          path: `/performers/${uuid}`,
+          handler: async () => {
+            await observe();
+            return jsonResponse({
+              data: { id: uuid, _id: numeric, name: `Performer ${numeric}` },
+            });
+          },
+        })),
+        {
+          method: 'GET',
+          path: '/scenes',
+          handler: async (request) => {
+            await observe();
+            const performerId = request.url.searchParams.get('performer_id');
+            return jsonResponse({
+              data: [
+                {
+                  id: `scene-${performerId}`,
+                  title: `Scene ${performerId}`,
+                },
+              ],
+              meta: { total: 1, current_page: 1, per_page: 25 },
+            });
+          },
+        },
+      ],
+      { origin: 'http://tpdb.fixture' },
+    );
+    const originalFetch = global.fetch;
+    global.fetch = transport.fetch;
+    try {
+      const result = await new TpdbAdapter().getScenesBySort({
+        baseUrl: 'http://tpdb.fixture',
+        page: 1,
+        perPage: 25,
+        sort: 'DATE',
+        direction: 'DESC',
+        performerIds: performers.map(([uuid]) => uuid),
+      });
+
+      expect(maxActive).toBeLessThanOrEqual(3);
+      expect(maxActive).toBe(3);
+      expect(
+        transport.requests
+          .filter((request) => request.url.pathname.startsWith('/performers/'))
+          .map((request) => request.url.pathname),
+      ).toEqual(performers.map(([uuid]) => `/performers/${uuid}`));
+      expect(
+        transport.requests
+          .filter((request) => request.url.pathname === '/scenes')
+          .map((request) => request.url.searchParams.get('performer_id')),
+      ).toEqual(['901', '902', '903', '904']);
+      // Four resolutions plus four pages: the exact cold-UUID HTTP bound.
+      expect(transport.requests).toHaveLength(8);
+      expect(result.scenes.map((scene) => scene.id)).toEqual([
+        'scene-901',
+        'scene-902',
+        'scene-903',
+        'scene-904',
+      ]);
+      expect(result).not.toHaveProperty('incomplete');
+    } finally {
+      global.fetch = originalFetch;
+    }
+  });
+
+  it('resolves a cold UUID once, then reuses the cache and sends numeric ids directly', async () => {
+    const transport = createFakeTransport(
+      [
+        {
+          method: 'GET',
+          path: '/performers/performer-7',
+          handler: () =>
+            jsonResponse({
+              data: { id: 'performer-7', _id: 907, name: 'Performer 907' },
+            }),
+        },
+        {
+          method: 'GET',
+          path: '/scenes',
+          handler: (request) => {
+            const performerId = request.url.searchParams.get('performer_id');
+            return jsonResponse({
+              data: [{ id: `scene-${performerId}`, title: performerId }],
+              meta: { total: 1, current_page: 1, per_page: 25 },
+            });
+          },
+        },
+      ],
+      { origin: 'http://tpdb.fixture' },
+    );
+    const originalFetch = global.fetch;
+    global.fetch = transport.fetch;
+    try {
+      const realAdapter = new TpdbAdapter();
+      const config = {
+        baseUrl: 'http://tpdb.fixture',
+        page: 1,
+        perPage: 25,
+        sort: 'DATE' as const,
+        direction: 'DESC' as const,
+        performerIds: ['101', 'performer-7'],
+      };
+
+      const first = await realAdapter.getScenesBySort(config);
+      // Numeric 101 is sent directly; the cold UUID needs one lookup.
+      expect(transport.requests).toHaveLength(3);
+      expect(
+        transport.requests.filter((request) =>
+          request.url.pathname.startsWith('/performers/'),
+        ),
+      ).toHaveLength(1);
+      expect(first.scenes.map((scene) => scene.id)).toEqual([
+        'scene-101',
+        'scene-907',
+      ]);
+
+      await realAdapter.getScenesBySort(config);
+      // The cached numeric id removes the lookup: two pages only.
+      expect(transport.requests).toHaveLength(5);
+      expect(
+        transport.requests.filter((request) =>
+          request.url.pathname.startsWith('/performers/'),
+        ),
+      ).toHaveLength(1);
+      expect(
+        transport.requests
+          .slice(3)
+          .map((request) => request.url.searchParams.get('performer_id')),
+      ).toEqual(['101', '907']);
+    } finally {
+      global.fetch = originalFetch;
+    }
+  });
+
+  it('keeps an AND intersection after deduplicating repeated performers', async () => {
+    const transport = createFakeTransport(
+      [
+        {
+          method: 'GET',
+          path: '/scenes',
+          handler: (request) => {
+            const performerId = request.url.searchParams.get('performer_id');
+            const data =
+              performerId === '101'
+                ? [
+                    { id: 'scene-a', title: 'A' },
+                    { id: 'scene-b', title: 'B' },
+                  ]
+                : [{ id: 'scene-b', title: 'B' }];
+            return jsonResponse({
+              data,
+              meta: { total: data.length, current_page: 1, per_page: 25 },
+            });
+          },
+        },
+      ],
+      { origin: 'http://tpdb.fixture' },
+    );
+    const originalFetch = global.fetch;
+    global.fetch = transport.fetch;
+    try {
+      const result = await new TpdbAdapter().getScenesBySort({
+        baseUrl: 'http://tpdb.fixture',
+        page: 1,
+        perPage: 25,
+        sort: 'DATE',
+        direction: 'DESC',
+        performerIds: ['101', '101', '102'],
+        performerMode: 'AND',
+      });
+
+      expect(transport.requests).toHaveLength(2);
+      expect(result.total).toBe(1);
+      expect(result.scenes.map((scene) => scene.id)).toEqual(['scene-b']);
+      expect(result).not.toHaveProperty('incomplete');
+    } finally {
+      global.fetch = originalFetch;
+    }
+  });
+
+  it('stops resolution fan-out after the first failure and leaves no late request', async () => {
+    const requested: string[] = [];
+    let active = 0;
+    let maxActive = 0;
+    const observe = async (): Promise<void> => {
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      await Promise.resolve();
+      active -= 1;
+    };
+    const transport = createFakeTransport(
+      ['performer-1', 'performer-2', 'performer-3', 'performer-4'].map(
+        (uuid) => ({
+          method: 'GET',
+          path: `/performers/${uuid}`,
+          handler: async () => {
+            requested.push(uuid);
+            await observe();
+            if (uuid === 'performer-2') {
+              return jsonResponse({}, { status: 404 });
+            }
+            return jsonResponse({
+              data: {
+                id: uuid,
+                _id: Number(uuid.slice('performer-'.length)) + 900,
+                name: uuid,
+              },
+            });
+          },
+        }),
+      ),
+      { origin: 'http://tpdb.fixture' },
+    );
+    const originalFetch = global.fetch;
+    global.fetch = transport.fetch;
+    try {
+      await expect(
+        new TpdbAdapter().getScenesBySort({
+          baseUrl: 'http://tpdb.fixture',
+          page: 1,
+          perPage: 25,
+          sort: 'DATE',
+          direction: 'DESC',
+          performerIds: [
+            'performer-1',
+            'performer-2',
+            'performer-3',
+            'performer-4',
+          ],
+        }),
+      ).rejects.toBeInstanceOf(NotFoundException);
+
+      // The fourth lookup never starts and no page is fetched.
+      expect(requested).toEqual(['performer-1', 'performer-2', 'performer-3']);
+      expect(maxActive).toBe(3);
+      expect(transport.requests).toHaveLength(3);
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(transport.requests).toHaveLength(3);
+    } finally {
+      global.fetch = originalFetch;
+    }
+  });
+
+  it('propagates a fan-out rate limit without partial results and recovers on retry', async () => {
+    let rateLimited = true;
+    const sceneRequests: string[] = [];
+    const transport = createFakeTransport(
+      [
+        {
+          method: 'GET',
+          path: '/scenes',
+          handler: (request) => {
+            const performerId =
+              request.url.searchParams.get('performer_id') ?? '';
+            sceneRequests.push(performerId);
+            if (rateLimited && performerId === '102') {
+              return jsonResponse(
+                {},
+                { status: 429, headers: { 'Retry-After': '7' } },
+              );
+            }
+            return jsonResponse({
+              data: [{ id: `scene-${performerId}`, title: performerId }],
+              meta: { total: 1, current_page: 1, per_page: 25 },
+            });
+          },
+        },
+      ],
+      { origin: 'http://tpdb.fixture' },
+    );
+    const originalFetch = global.fetch;
+    global.fetch = transport.fetch;
+    try {
+      const realAdapter = new TpdbAdapter();
+      const config = {
+        baseUrl: 'http://tpdb.fixture',
+        page: 1,
+        perPage: 25,
+        sort: 'DATE' as const,
+        direction: 'DESC' as const,
+        performerIds: ['101', '102', '103', '104'],
+      };
+
+      await expect(realAdapter.getScenesBySort(config)).rejects.toMatchObject({
+        name: 'TpdbRateLimitError',
+        retryAfterMs: 7000,
+      });
+      // The failing batch settles; the fourth performer is never requested.
+      expect(sceneRequests).toEqual(['101', '102', '103']);
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(sceneRequests).toHaveLength(3);
+
+      rateLimited = false;
+      const retried = await realAdapter.getScenesBySort(config);
+      expect(sceneRequests).toHaveLength(7);
+      expect(retried.total).toBe(4);
+      expect(retried).not.toHaveProperty('incomplete');
+    } finally {
+      global.fetch = originalFetch;
+    }
+  });
+
+  it('caps a large favorite performer list at the shared budget and counts real HTTP calls', async () => {
+    const favorites = Array.from(
+      { length: 30 },
+      (_, index) => `fav-${index + 1}`,
+    );
+    const numericByFavorite = new Map(
+      favorites.map((uuid, index) => [uuid, 1001 + index]),
+    );
+    let active = 0;
+    let maxActive = 0;
+    const observe = async (): Promise<void> => {
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      await Promise.resolve();
+      active -= 1;
+    };
+    const transport = createFakeTransport(
+      [
+        ...favorites.map((uuid) => ({
+          method: 'GET',
+          path: `/performers/${uuid}`,
+          handler: async () => {
+            await observe();
+            return jsonResponse({
+              data: {
+                id: uuid,
+                _id: numericByFavorite.get(uuid),
+                name: uuid,
+              },
+            });
+          },
+        })),
+        {
+          method: 'GET',
+          path: '/scenes',
+          handler: async (request) => {
+            await observe();
+            const performerId = request.url.searchParams.get('performer_id');
+            return jsonResponse({
+              data: [
+                {
+                  id: `scene-${performerId}`,
+                  title: `Scene ${performerId}`,
+                },
+              ],
+              meta: { total: 1, current_page: 1, per_page: 25 },
+            });
+          },
+        },
+      ],
+      { origin: 'http://tpdb.fixture' },
+    );
+    const originalFetch = global.fetch;
+    global.fetch = transport.fetch;
+    try {
+      const realAdapter = new TpdbAdapter();
+      const config = {
+        baseUrl: 'http://tpdb.fixture',
+        page: 1,
+        perPage: 24,
+        sort: 'DATE' as const,
+        direction: 'DESC' as const,
+        favorites: 'PERFORMER' as const,
+      };
+
+      const result = await getTpdbFilteredScenes(
+        realAdapter,
+        config,
+        { performerIds: favorites, studioIds: [] },
+        { maxFetches: 16 },
+      );
+
+      const performerRequests = transport.requests.filter((request) =>
+        request.url.pathname.startsWith('/performers/'),
+      );
+      const sceneRequests = transport.requests.filter(
+        (request) => request.url.pathname === '/scenes',
+      );
+      // 16 logical page fetches; every started stream is cold, so each adds
+      // exactly one numeric-id lookup: 32 HTTP requests and never more.
+      expect(sceneRequests).toHaveLength(16);
+      expect(performerRequests).toHaveLength(16);
+      expect(transport.requests).toHaveLength(32);
+      expect(maxActive).toBeLessThanOrEqual(3);
+      expect(result.total).toBe(16);
+      expect(result.incomplete).toBe(true);
+      expect(result.totalKnown).toBe(false);
+
+      await getTpdbFilteredScenes(
+        realAdapter,
+        config,
+        { performerIds: favorites, studioIds: [] },
+        { maxFetches: 16 },
+      );
+      // Resolutions are cached: the retry costs one page request per fetch.
+      expect(transport.requests).toHaveLength(48);
+      expect(
+        transport.requests.filter((request) =>
+          request.url.pathname.startsWith('/performers/'),
+        ),
+      ).toHaveLength(16);
+      expect(
+        transport.requests.filter(
+          (request) => request.url.pathname === '/scenes',
+        ),
+      ).toHaveLength(32);
+    } finally {
+      global.fetch = originalFetch;
+    }
+  });
+
+  it('sends numeric favorite performers straight to the page endpoint', async () => {
+    const favorites = Array.from({ length: 30 }, (_, index) =>
+      String(2001 + index),
+    );
+    const transport = createFakeTransport(
+      [
+        {
+          method: 'GET',
+          path: '/scenes',
+          handler: (request) => {
+            const performerId = request.url.searchParams.get('performer_id');
+            return jsonResponse({
+              data: [{ id: `scene-${performerId}`, title: performerId }],
+              meta: { total: 1, current_page: 1, per_page: 25 },
+            });
+          },
+        },
+      ],
+      { origin: 'http://tpdb.fixture' },
+    );
+    const originalFetch = global.fetch;
+    global.fetch = transport.fetch;
+    try {
+      const result = await getTpdbFilteredScenes(
+        new TpdbAdapter(),
+        {
+          baseUrl: 'http://tpdb.fixture',
+          page: 1,
+          perPage: 24,
+          sort: 'DATE',
+          direction: 'DESC',
+          favorites: 'PERFORMER',
+        },
+        { performerIds: favorites, studioIds: [] },
+        { maxFetches: 16 },
+      );
+
+      // Numeric identities never resolve: 16 fetches are exactly 16 HTTP calls.
+      expect(transport.requests).toHaveLength(16);
+      expect(
+        transport.requests.every(
+          (request) => request.url.pathname === '/scenes',
+        ),
+      ).toBe(true);
+      expect(result.total).toBe(16);
+      expect(result.incomplete).toBe(true);
+    } finally {
+      global.fetch = originalFetch;
+    }
+  });
+
+  it('deduplicates favorite identities before any provider traffic', async () => {
+    const transport = createFakeTransport(
+      [
+        {
+          method: 'GET',
+          path: '/performers/fav-a',
+          handler: () =>
+            jsonResponse({ data: { id: 'fav-a', _id: 3001, name: 'Fav A' } }),
+        },
+        {
+          method: 'GET',
+          path: '/performers/fav-b',
+          handler: () =>
+            jsonResponse({ data: { id: 'fav-b', _id: 3002, name: 'Fav B' } }),
+        },
+        {
+          method: 'GET',
+          path: '/scenes',
+          handler: (request) => {
+            const performerId = request.url.searchParams.get('performer_id');
+            return jsonResponse({
+              data: [{ id: `scene-${performerId}`, title: performerId }],
+              meta: { total: 1, current_page: 1, per_page: 25 },
+            });
+          },
+        },
+      ],
+      { origin: 'http://tpdb.fixture' },
+    );
+    const originalFetch = global.fetch;
+    global.fetch = transport.fetch;
+    try {
+      const result = await getTpdbFilteredScenes(
+        new TpdbAdapter(),
+        {
+          baseUrl: 'http://tpdb.fixture',
+          page: 1,
+          perPage: 24,
+          sort: 'DATE',
+          direction: 'DESC',
+          favorites: 'PERFORMER',
+        },
+        { performerIds: ['fav-a', ' fav-a ', 'fav-b'], studioIds: [] },
+      );
+
+      expect(transport.requests).toHaveLength(4);
+      expect(result.total).toBe(2);
+      expect(result.incomplete).toBeUndefined();
+    } finally {
+      global.fetch = originalFetch;
+    }
+  });
+
+  it('propagates a favorite fan-out failure with no late request and recovers', async () => {
+    const favorites = ['fav-1', 'fav-2', 'fav-3'];
+    let rateLimited = true;
+    const transport = createFakeTransport(
+      [
+        ...favorites.map((uuid) => ({
+          method: 'GET',
+          path: `/performers/${uuid}`,
+          handler: () =>
+            jsonResponse({
+              data: {
+                id: uuid,
+                _id: Number(uuid.slice('fav-'.length)) + 4000,
+                name: uuid,
+              },
+            }),
+        })),
+        {
+          method: 'GET',
+          path: '/scenes',
+          handler: (request) => {
+            const performerId = request.url.searchParams.get('performer_id');
+            if (rateLimited && performerId === '4002') {
+              return jsonResponse(
+                {},
+                { status: 429, headers: { 'Retry-After': '5' } },
+              );
+            }
+            return jsonResponse({
+              data: [{ id: `scene-${performerId}`, title: performerId }],
+              meta: { total: 1, current_page: 1, per_page: 25 },
+            });
+          },
+        },
+      ],
+      { origin: 'http://tpdb.fixture' },
+    );
+    const originalFetch = global.fetch;
+    global.fetch = transport.fetch;
+    try {
+      const realAdapter = new TpdbAdapter();
+      const config = {
+        baseUrl: 'http://tpdb.fixture',
+        page: 1,
+        perPage: 24,
+        sort: 'DATE' as const,
+        direction: 'DESC' as const,
+        favorites: 'PERFORMER' as const,
+      };
+      const favoritesInput = { performerIds: favorites, studioIds: [] };
+
+      await expect(
+        getTpdbFilteredScenes(realAdapter, config, favoritesInput),
+      ).rejects.toMatchObject({
+        name: 'TpdbRateLimitError',
+        retryAfterMs: 5000,
+      });
+      // Three lookups plus three page attempts, all settled before rejection.
+      expect(transport.requests).toHaveLength(6);
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(transport.requests).toHaveLength(6);
+
+      rateLimited = false;
+      const retried = await getTpdbFilteredScenes(
+        realAdapter,
+        config,
+        favoritesInput,
+      );
+      // Cached numeric ids mean only the three pages are fetched again.
+      expect(transport.requests).toHaveLength(9);
+      expect(retried.total).toBe(3);
+      expect(retried).not.toHaveProperty('incomplete');
+    } finally {
+      global.fetch = originalFetch;
+    }
+  });
 });

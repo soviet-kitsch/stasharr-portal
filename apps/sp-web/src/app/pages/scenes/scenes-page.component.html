@@ -525,6 +525,11 @@
             [studioBadgeRoute]="item.source === 'STASH' ? 'none' : 'scenes'"
             (request)="openRequestModal($event)"
           />
+          @if (sceneMatchProvenance(item); as provenance) {
+            <p class="match-provenance" [attr.data-testid]="'scene-match-provenance-' + item.id">
+              Grouped by {{ provenance.summary }}
+            </p>
+          }
           @if (sceneTrendingEvidence(item); as evidence) {
             <p
               class="trending-row-evidence"

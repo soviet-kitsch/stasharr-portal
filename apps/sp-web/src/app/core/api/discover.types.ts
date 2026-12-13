@@ -17,6 +17,75 @@ export function isSceneStatusRequestable(status: Pick<SceneStatus, 'state'>): bo
   return status.state === 'NOT_REQUESTED';
 }
 
+/** Server evidence for one merged cross-source identity, in canonical order. */
+export const CATALOG_MATCH_REASONS = [
+  'CROSS_REFERENCE',
+  'SOURCE_URL',
+  'SCENE_METADATA',
+  'PERFORMER_METADATA',
+] as const;
+
+export type CatalogMatchReason = (typeof CATALOG_MATCH_REASONS)[number];
+
+export interface CatalogMatchProvenance {
+  /** Plain-language phrases for explicit catalog links, canonical order. */
+  readonly explicit: readonly string[];
+  /** Plain-language phrases for inferred metadata agreement, canonical order. */
+  readonly inferred: readonly string[];
+  /** Quiet sentence that keeps links and inferred agreement separate. */
+  readonly summary: string;
+}
+
+const CATALOG_MATCH_REASON_COPY: Readonly<
+  Record<CatalogMatchReason, { text: string; explicit: boolean }>
+> = {
+  CROSS_REFERENCE: { text: 'library links', explicit: true },
+  SOURCE_URL: { text: 'matching scene URLs', explicit: false },
+  SCENE_METADATA: { text: 'similar scene details', explicit: false },
+  PERFORMER_METADATA: { text: 'similar performer profiles', explicit: false },
+};
+
+function isCatalogMatchReason(value: unknown): value is CatalogMatchReason {
+  return typeof value === 'string' && (CATALOG_MATCH_REASONS as readonly string[]).includes(value);
+}
+
+/**
+ * Translate server match evidence into one quiet, plain-language line. Only
+ * recognized reasons survive, each once and in canonical order. An absent,
+ * empty or entirely unsupported list yields null so legacy and single-source
+ * rows render exactly as before.
+ */
+export function catalogMatchProvenance(
+  reasons: readonly unknown[] | null | undefined,
+): CatalogMatchProvenance | null {
+  if (!Array.isArray(reasons) || reasons.length === 0) {
+    return null;
+  }
+
+  const present = new Set<CatalogMatchReason>();
+  for (const reason of reasons) {
+    if (isCatalogMatchReason(reason)) {
+      present.add(reason);
+    }
+  }
+
+  if (present.size === 0) {
+    return null;
+  }
+
+  const explicit: string[] = [];
+  const inferred: string[] = [];
+  for (const reason of CATALOG_MATCH_REASONS) {
+    if (!present.has(reason)) {
+      continue;
+    }
+    const copy = CATALOG_MATCH_REASON_COPY[reason];
+    (copy.explicit ? explicit : inferred).push(copy.text);
+  }
+
+  return { explicit, inferred, summary: [...explicit, ...inferred].join(' · ') };
+}
+
 export interface DiscoverItem {
   id: string;
   title: string;
@@ -33,6 +102,8 @@ export interface DiscoverItem {
   sources?: DiscoverySource[];
   viewUrl?: string;
   status: SceneStatus;
+  /** Evidence for a merged cross-source identity; absent on single-source rows. */
+  matchReasons?: CatalogMatchReason[];
 }
 
 /** UTC sample dates behind one ranked ThePornDB Trending row. */
@@ -345,6 +416,8 @@ export interface PerformerFeedItem {
   source?: DiscoverySource;
   sources?: DiscoverySource[];
   viewUrl?: string;
+  /** Evidence for a merged cross-source identity; absent on single-source rows. */
+  matchReasons?: CatalogMatchReason[];
 }
 
 export interface PerformerFeedResponse {

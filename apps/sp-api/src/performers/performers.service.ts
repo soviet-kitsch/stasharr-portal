@@ -15,6 +15,7 @@ import {
   normalizeComparableText,
   sceneSourcePriority,
   type CatalogEntityRef,
+  type CatalogMatchReason,
   type DeduplicatablePerformer,
   type DeduplicatableScene,
 } from '../providers/catalog/catalog-dedup.util';
@@ -455,6 +456,11 @@ export class PerformersService {
             : withStashImageSize(entry.performer.imageUrl, 300),
         source: entry.performer.source,
         sources: entry.sources,
+        ...(entry.sources.length > 1 &&
+        entry.matchReasons &&
+        entry.matchReasons.length > 0
+          ? { matchReasons: [...entry.matchReasons] }
+          : {}),
         ...(entry.performer.viewUrl
           ? { viewUrl: entry.performer.viewUrl }
           : {}),
@@ -686,8 +692,12 @@ export class PerformersService {
     );
 
     const activeTargets = matchedProviderPerformers.filter(
-      (entry): entry is { provider: ConfiguredCatalogProvider; matchedId: string } =>
-        entry !== null,
+      (
+        entry,
+      ): entry is {
+        provider: ConfiguredCatalogProvider;
+        matchedId: string;
+      } => entry !== null,
     );
 
     if (browseLocal && this.scenesService) {
@@ -881,6 +891,11 @@ export class PerformersService {
           type: 'SCENE',
           source: entry.scene.source,
           sources: entry.sources,
+          ...(entry.sources.length > 1 &&
+          entry.matchReasons &&
+          entry.matchReasons.length > 0
+            ? { matchReasons: [...entry.matchReasons] }
+            : {}),
           status,
         };
       }),
@@ -1886,6 +1901,7 @@ export class PerformersService {
       performer: SourcedPerformer;
       sources: DiscoverySource[];
       matchedRefs: CatalogEntityRef<DiscoverySource>[];
+      matchReasons?: CatalogMatchReason[];
     }>,
     sort: PerformerSort,
     direction: PerformerSortDirection,
@@ -1914,6 +1930,7 @@ export class PerformersService {
       scene: SourcedPerformerScene;
       sources: CatalogProviderKey[];
       matchedRefs: CatalogEntityRef[];
+      matchReasons?: CatalogMatchReason[];
     }>,
     sort: PerformerScenesSort,
     direction: PerformerScenesSortDirection,

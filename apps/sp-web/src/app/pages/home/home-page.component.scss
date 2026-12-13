@@ -423,6 +423,36 @@ p {
   padding: 0.85rem 0.9rem;
 }
 
+.rail-state.loading {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  min-block-size: 5.5rem;
+}
+
+.rail-state.loading::before {
+  content: '';
+  flex: 0 0 auto;
+  inline-size: 0.6rem;
+  block-size: 0.6rem;
+  border-radius: 50%;
+  background: var(--focus-ring);
+  animation: rail-loading-pulse 1.4s ease-in-out infinite;
+}
+
+@keyframes rail-loading-pulse {
+  50% {
+    opacity: 0.35;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rail-state.loading::before {
+    animation: none;
+    opacity: 0.65;
+  }
+}
+
 @media (max-width: 920px) {
   .hero-grid {
     grid-template-columns: 1fr;

@@ -288,6 +288,59 @@ main > button {
   grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
 }
 
+.grid-item {
+  min-width: 0;
+  container-type: inline-size;
+  overflow-wrap: anywhere;
+}
+
+// Keep both overlays in flow so long titles leave room for attribution and actions.
+:host ::ng-deep .grid-item .media {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  width: 100%;
+  aspect-ratio: auto;
+  min-height: 70cqi;
+
+  @media (max-width: 560px) {
+    min-height: 62.5cqi;
+  }
+
+  .thumbnail {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+  }
+
+  .media-top,
+  .media-bottom {
+    position: relative;
+  }
+
+  .studio-badge-link {
+    min-width: 0;
+  }
+
+  .text-badge {
+    display: block;
+    max-width: none;
+    line-height: var(--scene-card-text-badge-height);
+  }
+
+  .top-badge {
+    white-space: nowrap;
+  }
+}
+
+.match-provenance {
+  margin-top: 0.3rem;
+  font-size: 0.76rem;
+  line-height: 1.4;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
 .load-sentinel {
   height: 1px;
 }

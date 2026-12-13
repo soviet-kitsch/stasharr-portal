@@ -1080,6 +1080,65 @@ describe('getTpdbFilteredScenes', () => {
       expect(result.incomplete).toBeUndefined();
     });
 
+    it('lets the caller lower concurrency without changing the fetch budget', async () => {
+      const fake = createFakeAdapter(
+        createResolver({
+          'performer:1': makeScenes('a', 100),
+          'performer:2': makeScenes('b', 100),
+        }),
+      );
+
+      const result = await getTpdbFilteredScenes(
+        fake.adapter,
+        baseConfig({ performerIds: ['1', '2'] }),
+        undefined,
+        { maxConcurrentFetches: 1 },
+      );
+
+      expect(fake.maxActive).toBe(1);
+      expect(fake.calls).toHaveLength(8);
+      expect(result.total).toBe(200);
+      expect(result.incomplete).toBeUndefined();
+    });
+
+    it('settles the in-flight batch before rethrowing and starts no new work', async () => {
+      const identities: string[] = [];
+      let active = 0;
+      let maxActive = 0;
+      const getScenesBySort = jest.fn(
+        async (
+          config: StashdbAdapterSceneFeedConfig,
+        ): Promise<StashdbTrendingScenesResult> => {
+          const identity = identityOf(config);
+          identities.push(identity);
+          active += 1;
+          maxActive = Math.max(maxActive, active);
+          try {
+            await Promise.resolve();
+            if (identity === 'performer:2') {
+              throw new Error('upstream failure');
+            }
+            return { total: 0, scenes: [] };
+          } finally {
+            active -= 1;
+          }
+        },
+      );
+
+      await expect(
+        getTpdbFilteredScenes(
+          { getScenesBySort },
+          baseConfig({ performerIds: ['1', '2', '3', '4'] }),
+        ),
+      ).rejects.toThrow('upstream failure');
+
+      expect(identities).toEqual(['performer:1', 'performer:2', 'performer:3']);
+      expect(maxActive).toBe(3);
+      expect(active).toBe(0);
+      await Promise.resolve();
+      expect(identities).toHaveLength(3);
+    });
+
     it('detects repeated pages and never claims an exact total', async () => {
       const fake = createFakeAdapter(
         createResolver(

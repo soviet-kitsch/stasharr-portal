@@ -1,5 +1,6 @@
 import { DOCUMENT } from '@angular/common';
 import { Injectable, Signal, computed, inject, signal } from '@angular/core';
+import { readStoredValue, writeStoredValue } from '../browser-storage';
 
 export type ImageObscurationMode = 'clear' | 'obscured';
 
@@ -46,21 +47,12 @@ export class ImageObscurationService {
   }
 
   private readStoredMode(): ImageObscurationMode {
-    if (typeof window === 'undefined') {
-      return 'clear';
-    }
-
-    return window.localStorage.getItem(ImageObscurationService.STORAGE_KEY) ===
-      'obscured'
+    return readStoredValue(ImageObscurationService.STORAGE_KEY) === 'obscured'
       ? 'obscured'
       : 'clear';
   }
 
   private persistMode(mode: ImageObscurationMode): void {
-    if (typeof window === 'undefined') {
-      return;
-    }
-
-    window.localStorage.setItem(ImageObscurationService.STORAGE_KEY, mode);
+    writeStoredValue(ImageObscurationService.STORAGE_KEY, mode);
   }
 }

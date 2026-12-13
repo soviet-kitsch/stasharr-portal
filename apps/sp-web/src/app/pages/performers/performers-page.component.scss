@@ -255,6 +255,13 @@ header p {
   font-weight: 600;
 }
 
+.performer-match {
+  font-size: 0.74rem;
+  line-height: 1.35;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
 .load-sentinel {
   height: 1px;
 }

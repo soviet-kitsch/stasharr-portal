@@ -1,5 +1,8 @@
 import { BadRequestException } from '@nestjs/common';
-import type { TpdbAdapter } from '../providers/tpdb/tpdb.adapter';
+import {
+  TPDB_SCENES_MAX_PERFORMER_FANOUT,
+  type TpdbAdapter,
+} from '../providers/tpdb/tpdb.adapter';
 import type {
   StashdbAdapterSceneFeedConfig,
   StashdbScene,
@@ -12,6 +15,13 @@ import type {
 /**
  * Hard limits for a single filtered TPDB scene query. They are exported so the
  * caller can reason about truncation without reaching into the implementation.
+ *
+ * Every fetch is one `getScenesBySort` call. A cold, non-numeric performer
+ * identity inside that call needs one extra `/performers/:id` lookup before its
+ * page, so the HTTP request count for one query can reach twice the logical
+ * page-fetch budget (`maxFetches`), while concurrent HTTP stays at the three
+ * adapter calls the helper allows. Numeric or cached identities need one HTTP
+ * request per fetch.
  */
 export const TPDB_FILTERED_SCENES_LIMITS = {
   /** ThePornDB rejects scene per_page values above 25. */
@@ -21,7 +31,7 @@ export const TPDB_FILTERED_SCENES_LIMITS = {
   /** Never run more than three adapter calls at once. */
   maxConcurrentFetches: 3,
   /** Union/intersection is defined for at most four explicit performers. */
-  maxExplicitPerformers: 4,
+  maxExplicitPerformers: TPDB_SCENES_MAX_PERFORMER_FANOUT,
 } as const;
 
 /** Favorite native ids supplied by the caller for `config.favorites`. */
@@ -693,19 +703,34 @@ async function runMergedPath(
       break;
     }
     const batch = queue.splice(0, batchSize);
+    let failed = false;
+    let firstFailure: unknown;
     await Promise.all(
       batch.map(async (state) => {
         budget.remaining -= 1;
-        const result = await adapter.getScenesBySort({
-          ...state.plan.config,
-          page: state.nextPage,
-        });
-        advanceStream(
-          state,
-          readPage(result, TPDB_FILTERED_SCENES_LIMITS.pageSize),
-        );
+        try {
+          const result = await adapter.getScenesBySort({
+            ...state.plan.config,
+            page: state.nextPage,
+          });
+          advanceStream(
+            state,
+            readPage(result, TPDB_FILTERED_SCENES_LIMITS.pageSize),
+          );
+        } catch (error) {
+          // Record the first failure and let this batch settle before
+          // rethrowing, so no provider request outlives the rejection and no
+          // further batch starts.
+          if (!failed) {
+            failed = true;
+            firstFailure = error;
+          }
+        }
       }),
     );
+    if (failed) {
+      throw firstFailure;
+    }
     // Allocate the last few fetches in request order, regardless of latency.
     for (const state of batch) {
       if (!state.complete && !state.anomaly && !state.truncated) {

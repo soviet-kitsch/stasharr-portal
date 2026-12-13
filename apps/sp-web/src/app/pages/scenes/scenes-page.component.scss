@@ -427,6 +427,14 @@ p {
   min-width: 0;
 }
 
+.match-provenance {
+  margin-top: 0.3rem;
+  font-size: 0.76rem;
+  line-height: 1.4;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
 .trending-panel,
 .trending-row-evidence {
   border: 1px solid var(--border-subtle);

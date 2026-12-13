@@ -201,3 +201,58 @@ All fixtures use the `*.fixture` hosts and no real credentials.
   Only the real TPDB single-provider adapter path, the real Stash read query,
   the 25-scene clamp and the existing diagnostics 5,000/5,001 observer boundary
   are exercised.
+
+## Library metadata triage
+
+The library table shows the last indexed Stash data.
+`IndexingService.syncLibraryProjection` (every five minutes, or a manual
+`library` sync job) pages `StashAdapter.getLocalLibraryScenePage` and upserts
+each scene's Stash fields into `LibrarySceneIndex`
+(`apps/sp-api/src/providers/stash/stash.adapter.ts`,
+`apps/sp-api/src/indexing/indexing.service.ts`). The adapter normalizes
+`performerIds`/`performerNames`, `tagIds`/`tagNames`, `studioId`/`studioName`
+and `releaseDate` before indexing. `toNamedEntities` keeps the id
+and name arrays aligned and drops any performer or tag that lacks an id or a
+name. Nothing is inferred from the title and no catalog data is merged into
+these arrays.
+
+- **Missing performers or tags.** Empty `performerIds` or `tagIds` can mean
+  Stash supplied no records or that every record lacked an ID or a name.
+  The adapter checks favorites on the original records separately. A scene
+  can therefore match a favorites filter even when its indexed list is empty.
+- **Missing studio and release date.** `studioId` is null when Stash has no
+  studio. The default `RELEASE_DATE` sort sets no null ordering, so undated
+  scenes can appear ahead of dated ones under PostgreSQL's descending default.
+- **Filter and order effects.** Tag filters use `hasSome` or `hasEvery` on
+  `tagIds`. Studio filters use `in` on `studioId`
+  (`apps/sp-api/src/library/library-scene-query.service.ts`). An empty tag
+  list or null studio cannot match the corresponding filter. The library
+  controller supports tag, studio, source and favorites filters. Filtering by
+  performer ID is internal to the query service. Library scene responses include
+  `performerNames`.
+  `GET /api/library/tags` unnests both tag arrays, so an empty array yields no
+  option. `GET /api/library/studios` lists indexed studios with both an ID and
+  a name and can also include parent networks from Stash. Title and
+  created/updated sorts do not depend on these fields.
+- **Overlapping gaps.** Metadata hydration fills `SceneIndex` from the catalog
+  by `stashId`. It updates title, description, image, studio, release date and
+  duration. It leaves performer and tag arrays and `LibrarySceneIndex`
+  untouched. A hydrated scene row and its library row can therefore
+  disagree about studio or date, and a catalog correction cannot repair a
+  library performer/tag gap.
+- **Unlinked scenes.** `catalogSources` is derived only from Stash `stash_ids`,
+  so the library source filter excludes scenes without a catalog reference even
+  though they remain in the library.
+
+Check read-only before changing anything:
+
+- the Stash scene page for its performers, tags, studio and date;
+- `GET /api/indexing/status` for sync state and the metadata backlog counters;
+- `GET /api/library/scenes` for the same scene with and without
+  `tagIds`, `studioIds` and the `favorite*Only` filters;
+- `GET /api/library/tags?query=` and `GET /api/library/studios?query=` for
+  option coverage.
+
+Do not guess a missing performer or tag from a title, merge or deduplicate
+records by hand, or backfill projection rows directly. Correct the Stash
+metadata or the catalog link and let the next library sync re-project it.

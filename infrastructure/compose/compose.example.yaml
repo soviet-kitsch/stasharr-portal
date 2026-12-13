@@ -20,8 +20,9 @@ services:
     restart: unless-stopped
 
   app:
-    # Change latest to an exact release like v0.1.0 if you want to pin upgrades.
-    image: ghcr.io/enymawse/stasharr-portal:latest
+    # The fork's publish workflow emits :edge and sha-<full commit> tags.
+    # Replace edge with a published sha-<40-character commit> tag to pin upgrades.
+    image: ghcr.io/soviet-kitsch/stasharr-portal:edge
     depends_on:
       postgres:
         condition: service_healthy

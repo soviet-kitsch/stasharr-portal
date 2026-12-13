@@ -2,10 +2,12 @@ import { createHash, randomBytes } from 'node:crypto';
 import type { LibrarySceneFeedItemDto } from '../library/dto/library-scenes-feed.dto';
 import {
   buildSceneSourceRef,
+  isPlausibleSceneReleaseDate,
+  normalizeComparableText,
+  sceneEvidenceUrl,
   sceneSourcePriority,
   type DeduplicatableScene,
 } from '../providers/catalog/catalog-dedup.util';
-import { sceneSourceUrl } from '../providers/catalog/catalog-source-identity.service';
 import type {
   CatalogProviderKey,
   DiscoverySource,
@@ -391,10 +393,12 @@ export function combinedFeedRowDate(row: CombinedFeedRow): string {
 }
 
 export function combinedFeedRowSignature(row: CombinedFeedRow): string {
-  const title = normalizedText(row.title);
+  // Normalize exactly like the cross-source matcher so a persisted cursor
+  // signature cannot disagree with the in-window duplicate decision.
+  const title = normalizeComparableText(row.title);
   const date = combinedFeedRowDate(row);
-  const studio = normalizedText(row.studioName);
-  if (!title || !date) {
+  const studio = normalizeComparableText(row.studioName);
+  if (!title || !date || !isPlausibleSceneReleaseDate(date)) {
     return '';
   }
   return `${title}|${date}|${studio}`;
@@ -429,10 +433,41 @@ export function combinedFeedRowUrls(row: CombinedFeedRow): string[] {
   return [
     ...new Set(
       (row.sourceUrls ?? [])
-        .map((url) => sceneSourceUrl(url))
+        .map((url) => sceneEvidenceUrl(url))
         .filter((url): url is string => !!url),
     ),
   ];
+}
+
+/**
+ * Source-qualified suppression entry. A URL or a library cross-ref group only
+ * proves a duplicate across sources, so the cursor must remember which source
+ * supplied it: the same provider repeating that evidence still emits a
+ * distinct row, exactly like the in-window matcher.
+ */
+export function combinedFeedSourceScopedEntry(
+  source: DiscoverySource,
+  value: string,
+): string {
+  return `${source}\u0000${value}`;
+}
+
+/** Splits a persisted source-qualified URL or cross-ref group entry. */
+export function parseCombinedFeedSourceScopedEntry(
+  value: string,
+): { source: DiscoverySource; value: string } | null {
+  const separator = value.indexOf('\u0000');
+  if (separator <= 0) {
+    return null;
+  }
+  const scoped = value.slice(separator + 1);
+  if (!scoped) {
+    return null;
+  }
+  return {
+    source: value.slice(0, separator) as DiscoverySource,
+    value: scoped,
+  };
 }
 
 /**

@@ -16,9 +16,12 @@ import {
   buildCrossRefGroupMap,
   buildSceneSourceRef,
   deduplicateScenes,
+  isMeaningfulSceneStudio,
+  isMeaningfulSceneTitle,
   linkedSceneSources,
   normalizeComparableText,
   type CatalogEntityRef,
+  type CatalogMatchReason,
   type DeduplicatableScene,
   type DeduplicatedSceneResult,
 } from '../providers/catalog/catalog-dedup.util';
@@ -99,11 +102,11 @@ import {
   combinedFeedFingerprint,
   combinedFeedHasMore,
   combinedFeedRowSignature,
-  combinedFeedRowSourceSignature,
   combinedFeedRowUrls,
   combinedFeedSourceRef,
+  combinedFeedSourceScopedEntry,
   compareCombinedFeedRows,
-  parseCombinedFeedSourceSignature,
+  parseCombinedFeedSourceScopedEntry,
   summarizeCombinedFeed,
   withCombinedFeedTimeout,
   type CombinedFeedCursorState,
@@ -850,37 +853,64 @@ export class ScenesService {
         (!restrictSources || restrictSources.has(source.source)),
     );
     const seenRefs = new Set(state.seenRefs);
-    const seenUrls = new Set(state.seenUrls);
-    const seenQualifiedSignatures = new Set(state.seenSignatures);
-    const seenSignatureSources = new Map<string, Set<DiscoverySource>>();
-    for (const entry of seenQualifiedSignatures) {
-      const parsed = parseCombinedFeedSourceSignature(entry);
-      if (!parsed) {
-        continue;
+    /** Deep-enough copy so this request's additions cannot rewrite a snapshot. */
+    const cloneEvidenceOwners = (
+      ownersByValue: ReadonlyMap<string, ReadonlySet<DiscoverySource>>,
+    ): Map<string, Set<DiscoverySource>> => {
+      const clone = new Map<string, Set<DiscoverySource>>();
+      for (const [value, owners] of ownersByValue) {
+        clone.set(value, new Set(owners));
       }
-      const owners = seenSignatureSources.get(parsed.signature) ?? new Set();
-      owners.add(parsed.source);
-      seenSignatureSources.set(parsed.signature, owners);
-    }
-    const seenGroups = new Set(state.seenGroups);
-    const selected: DeduplicatedSceneResult<CombinedFeedRow>[] = [];
+      return clone;
+    };
     /**
-     * A title/date/studio match only proves duplication across sources. The
-     * same provider repeating every comparable field still shows distinct ids.
+     * URL, cross-ref and signature evidence only proves duplication across
+     * sources. Each value remembers every source of the identity that emitted
+     * it, so a row from a source that identity already covers is a distinct
+     * row, not a repeat.
      */
-    const signatureSeenFromOtherSource = (
-      signatures: ReadonlySet<string>,
-      sources: ReadonlySet<DiscoverySource>,
-    ): boolean => {
-      for (const signature of signatures) {
-        const owners = seenSignatureSources.get(signature);
-        if (!owners) {
+    const seenEvidenceOwners = new Map<string, Set<DiscoverySource>>();
+    const recordSeenEntries = (entries: readonly string[]): void => {
+      for (const entry of entries) {
+        const parsed = parseCombinedFeedSourceScopedEntry(entry);
+        if (!parsed) {
           continue;
         }
+        const owners =
+          seenEvidenceOwners.get(parsed.value) ?? new Set<DiscoverySource>();
+        owners.add(parsed.source);
+        seenEvidenceOwners.set(parsed.value, owners);
+      }
+    };
+    recordSeenEntries(state.seenUrls);
+    recordSeenEntries(state.seenGroups);
+    recordSeenEntries(state.seenSignatures);
+    const selected: DeduplicatedSceneResult<CombinedFeedRow>[] = [];
+    /**
+     * Evidence suppresses a later identity only when the earlier identity shares
+     * no source with it. Two identities that share a source can only be
+     * different rows (the matcher keeps same-source ids distinct), so a prior
+     * merge must never hide a distinct sibling row.
+     */
+    const evidenceSeenFromOtherSource = (
+      evidence: Iterable<string>,
+      ownersByValue: ReadonlyMap<string, ReadonlySet<DiscoverySource>>,
+      sources: ReadonlySet<DiscoverySource>,
+    ): boolean => {
+      for (const value of evidence) {
+        const owners = ownersByValue.get(value);
+        if (!owners || owners.size === 0) {
+          continue;
+        }
+        let sharesSource = false;
         for (const owner of owners) {
-          if (!sources.has(owner)) {
-            return true;
+          if (sources.has(owner)) {
+            sharesSource = true;
+            break;
           }
+        }
+        if (!sharesSource) {
+          return true;
         }
       }
       return false;
@@ -928,6 +958,13 @@ export class ScenesService {
       const { crossRefGroups } = await this.loadLibrarySceneCrossRefs(refs);
       const deduped = deduplicateScenes(pool, crossRefGroups);
 
+      // Evidence recorded earlier in this request may suppress a row from a
+      // later upstream window. Inside one dedup snapshot the matcher has
+      // already decided which rows are the same scene, so a snapshot of the
+      // cursor evidence is what a row in this pool is compared against.
+      const seenRefsAtSnapshot = new Set(seenRefs);
+      const evidenceAtSnapshot = cloneEvidenceOwners(seenEvidenceOwners);
+
       const identities = deduped.map((result) => {
         const resultRefs = result.matchedRefs
           .map((ref) => buildSceneSourceRef(ref.provider, ref.rawId))
@@ -937,7 +974,6 @@ export class ScenesService {
           .filter((row): row is CombinedFeedRow => !!row);
         const urls = new Set<string>();
         const signatures = new Set<string>();
-        const sourceSignatures = new Set<string>();
         const sources = new Set<DiscoverySource>();
         for (const row of [...rows, result.scene]) {
           sources.add(row.source);
@@ -948,8 +984,8 @@ export class ScenesService {
           // A title and date alone cannot identify a scene across providers.
           if (
             row.source === 'STASH' ||
-            normalizeComparableText(row.title).length < 4 ||
-            normalizeComparableText(row.studioName).length < 3
+            !isMeaningfulSceneTitle(row.title) ||
+            !isMeaningfulSceneStudio(row.studioName)
           ) {
             continue;
           }
@@ -957,34 +993,82 @@ export class ScenesService {
           if (signature) {
             signatures.add(signature);
           }
-          const sourceSignature = combinedFeedRowSourceSignature(row);
-          if (sourceSignature) {
-            sourceSignatures.add(sourceSignature);
-          }
         }
         const groups = new Set<string>();
-        for (const ref of resultRefs) {
-          const group = crossRefGroups.get(ref);
+        for (const ref of result.matchedRefs) {
+          const key = buildSceneSourceRef(ref.provider, ref.rawId);
+          if (!key) {
+            continue;
+          }
+          const group = crossRefGroups.get(key);
           if (group) {
             groups.add(group);
           }
         }
+        const isRefSeen = resultRefs.some((ref) => seenRefsAtSnapshot.has(ref));
         const isSeen =
-          resultRefs.some((ref) => seenRefs.has(ref)) ||
-          [...urls].some((url) => seenUrls.has(url)) ||
-          signatureSeenFromOtherSource(signatures, sources) ||
-          [...groups].some((group) => seenGroups.has(group));
+          isRefSeen ||
+          evidenceSeenFromOtherSource(urls, evidenceAtSnapshot, sources) ||
+          evidenceSeenFromOtherSource(
+            signatures,
+            evidenceAtSnapshot,
+            sources,
+          ) ||
+          evidenceSeenFromOtherSource(groups, evidenceAtSnapshot, sources);
         return {
           result,
           refs: resultRefs,
           urls,
           sources,
           signatures,
-          sourceSignatures,
           groups,
+          isRefSeen,
           isSeen,
         };
       });
+
+      /**
+       * A URL, signature or library group that the matcher deliberately kept
+       * apart under two or more distinct refs is ambiguous evidence: it may
+       * prove one pairing but it cannot identify any of them alone. Such a
+       * value is neither trusted for suppression nor persisted, so a sibling
+       * emitted in one window can never hide the distinct anchor that arrives
+       * on the next one. Repeated refs of one row are not distinct identities.
+       */
+      const evidenceOwners = new Map<string, number>();
+      for (const identity of identities) {
+        if (identity.isRefSeen) {
+          continue;
+        }
+        for (const value of [
+          ...identity.urls,
+          ...identity.signatures,
+          ...identity.groups,
+        ]) {
+          evidenceOwners.set(value, (evidenceOwners.get(value) ?? 0) + 1);
+        }
+      }
+      const trustedEvidence = (values: ReadonlySet<string>): string[] =>
+        [...values].filter((value) => (evidenceOwners.get(value) ?? 0) <= 1);
+      for (const identity of identities) {
+        identity.isSeen =
+          identity.isRefSeen ||
+          evidenceSeenFromOtherSource(
+            trustedEvidence(identity.urls),
+            evidenceAtSnapshot,
+            identity.sources,
+          ) ||
+          evidenceSeenFromOtherSource(
+            trustedEvidence(identity.signatures),
+            evidenceAtSnapshot,
+            identity.sources,
+          ) ||
+          evidenceSeenFromOtherSource(
+            trustedEvidence(identity.groups),
+            evidenceAtSnapshot,
+            identity.sources,
+          );
+      }
 
       identities.sort((a, b) =>
         compareCombinedFeedRows(params.sort, params.direction)(
@@ -1024,17 +1108,29 @@ export class ScenesService {
           );
         }
       };
-      const isIdentitySeen = (identity: (typeof identities)[number]) =>
-        identity.isSeen ||
-        identity.refs.some((ref) => seenRefs.has(ref)) ||
-        [...identity.urls].some((url) => seenUrls.has(url)) ||
-        signatureSeenFromOtherSource(identity.signatures, identity.sources) ||
-        [...identity.groups].some((group) => seenGroups.has(group));
+      const recordEvidence = (
+        values: Iterable<string>,
+        sources: ReadonlySet<DiscoverySource>,
+        push: (entry: string) => void,
+      ): void => {
+        for (const value of values) {
+          for (const source of sources) {
+            const known =
+              seenEvidenceOwners.get(value) ?? new Set<DiscoverySource>();
+            if (known.has(source)) {
+              continue;
+            }
+            known.add(source);
+            seenEvidenceOwners.set(value, known);
+            push(combinedFeedSourceScopedEntry(source, value));
+          }
+        }
+      };
 
       let pickedThisRound = 0;
       let refillPending = false;
       for (const identity of identities) {
-        if (isIdentitySeen(identity)) {
+        if (identity.isSeen) {
           consumeIdentity(identity);
           state.dedupRemoved += identity.refs.length;
           // The consumed seen rows may have been a source's last buffered head:
@@ -1053,33 +1149,21 @@ export class ScenesService {
             state.seenRefs.push(ref);
           }
         }
-        for (const url of identity.urls) {
-          if (!seenUrls.has(url)) {
-            seenUrls.add(url);
-            state.seenUrls.push(url);
-          }
-        }
-        for (const entry of identity.sourceSignatures) {
-          if (seenQualifiedSignatures.has(entry)) {
-            continue;
-          }
-          seenQualifiedSignatures.add(entry);
-          state.seenSignatures.push(entry);
-          const parsed = parseCombinedFeedSourceSignature(entry);
-          if (!parsed) {
-            continue;
-          }
-          const owners =
-            seenSignatureSources.get(parsed.signature) ?? new Set();
-          owners.add(parsed.source);
-          seenSignatureSources.set(parsed.signature, owners);
-        }
-        for (const group of identity.groups) {
-          if (!seenGroups.has(group)) {
-            seenGroups.add(group);
-            state.seenGroups.push(group);
-          }
-        }
+        recordEvidence(
+          trustedEvidence(identity.urls),
+          identity.sources,
+          (entry) => state.seenUrls.push(entry),
+        );
+        recordEvidence(
+          trustedEvidence(identity.signatures),
+          identity.sources,
+          (entry) => state.seenSignatures.push(entry),
+        );
+        recordEvidence(
+          trustedEvidence(identity.groups),
+          identity.sources,
+          (entry) => state.seenGroups.push(entry),
+        );
         state.dedupRemoved += Math.max(0, identity.refs.length - 1);
         selected.push(identity.result);
         pickedThisRound += 1;
@@ -1462,6 +1546,7 @@ export class ScenesService {
           state.primaryProviderKey,
           stashdbStatuses,
           stashOwnedRefs,
+          result.matchReasons,
         ),
       ),
       totalKind: totals.totalKind,
@@ -2411,9 +2496,10 @@ export class ScenesService {
     primaryProviderKey: CatalogProviderKey,
     stashdbStatuses: Map<string, SceneStatusDto>,
     stashOwnedRefs: Set<string>,
+    matchReasons?: readonly CatalogMatchReason[],
   ): ScenesFeedItemDto {
     if (scene.source === 'STASH' && scene.localItem) {
-      return this.toLocalScene(scene.localItem, sources);
+      return this.toLocalScene(scene.localItem, sources, matchReasons);
     }
 
     if (scene.source === 'STASH') throw new Error('Missing local scene data');
@@ -2459,12 +2545,14 @@ export class ScenesService {
       sources,
       status,
       requestable,
+      matchReasons,
     );
   }
 
   private toLocalScene(
     item: LibrarySceneFeedItemDto,
     sources = item.sources,
+    matchReasons?: readonly CatalogMatchReason[],
   ): ScenesFeedItemDto {
     return {
       ...item,
@@ -2473,6 +2561,9 @@ export class ScenesService {
       sources: sources ?? ['STASH'],
       status: { state: 'AVAILABLE' },
       requestable: false,
+      ...(matchReasons && matchReasons.length > 0
+        ? { matchReasons: [...matchReasons] }
+        : {}),
     };
   }
 
@@ -2612,6 +2703,7 @@ export class ScenesService {
     sources: DiscoverySource[],
     status: SceneStatusDto,
     requestable: boolean,
+    matchReasons?: readonly CatalogMatchReason[],
   ): ScenesFeedItemDto {
     return {
       id: scene.id,
@@ -2632,6 +2724,9 @@ export class ScenesService {
       sources,
       status,
       requestable,
+      ...(matchReasons && matchReasons.length > 0
+        ? { matchReasons: [...matchReasons] }
+        : {}),
       ...(source === 'TPDB' && scene.trendingEvidence
         ? { trendingEvidence: scene.trendingEvidence }
         : {}),

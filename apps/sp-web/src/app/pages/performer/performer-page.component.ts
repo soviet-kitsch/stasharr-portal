@@ -55,6 +55,8 @@ import { integrationLabel } from '../../core/api/integrations.types';
 import { SetupStatusStore } from '../../core/api/setup-status.store';
 import { AppNotificationsService } from '../../core/notifications/app-notifications.service';
 import {
+  CatalogMatchProvenance,
+  catalogMatchProvenance,
   DiscoverItem,
   PerformerDetails,
   PerformerGender,
@@ -513,6 +515,10 @@ export class PerformerPageComponent implements OnInit, AfterViewInit, OnDestroy 
       return [];
     }
     return [{ label: sources.map(integrationLabel).join(' · ') }];
+  }
+
+  protected sceneMatchProvenance(item: DiscoverItem): CatalogMatchProvenance | null {
+    return catalogMatchProvenance(item.matchReasons);
   }
 
   protected onSceneSourceChanged(nextValue: string): void {

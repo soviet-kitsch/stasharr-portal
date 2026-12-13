@@ -1,12 +1,12 @@
 # Stasharr
 
-This fork is maintained at [soviet-kitsch/stasharr-portal](https://github.com/soviet-kitsch/stasharr-portal), based on [enymawse/stasharr-portal](https://github.com/enymawse/stasharr-portal). It includes acquisition recovery/history, discovery filters, browser URLs for connected services, request defaults and list-position restoration. See [the fork build and release pipeline](docs/fork-pipeline.md) for tested images, immutable tags, upstream integration and deployment.
+This fork is maintained at [soviet-kitsch/stasharr-portal](https://github.com/soviet-kitsch/stasharr-portal), based on [enymawse/stasharr-portal](https://github.com/enymawse/stasharr-portal). It includes acquisition recovery/history, discovery filters, browser URLs for connected services, request defaults and list-position restoration. See [the fork build and release pipeline](docs/fork-pipeline.md) for tested images, commit tags, upstream integration and deployment. The fork's container image is `ghcr.io/soviet-kitsch/stasharr-portal`. Its main-only publish workflow tags tested builds as `sha-<full 40-character commit>` and `edge`.
 
 Stasharr is a self-hosted console that discovers scenes from a supported catalog provider, sends acquisitions to Whisparr, and validates availability against your local Stash library.
 
-[![Latest release](https://img.shields.io/github/v/release/enymawse/stasharr-portal?display_name=tag&sort=semver&style=for-the-badge)](https://github.com/enymawse/stasharr-portal/releases/latest)
+[![Fork build and image pipeline](https://img.shields.io/badge/fork%20image-commit%20tags-6e40c9?style=for-the-badge)](docs/fork-pipeline.md)
 [![CI](https://img.shields.io/github/actions/workflow/status/soviet-kitsch/stasharr-portal/ci.yml?branch=main&label=CI&style=for-the-badge)](https://github.com/soviet-kitsch/stasharr-portal/actions/workflows/ci.yml)
-[![License](https://img.shields.io/github/license/enymawse/stasharr-portal?&style=for-the-badge)](LICENSE)
+[![License](https://img.shields.io/github/license/soviet-kitsch/stasharr-portal?&style=for-the-badge)](LICENSE)
 [![Self-hosted](https://img.shields.io/badge/self--hosted-yes-0f766e?&style=for-the-badge)](#self-hosted-quick-start)
 [![Deploy: Docker Compose](https://img.shields.io/badge/deploy-Docker%20Compose-2496ED?logo=docker&logoColor=white&style=for-the-badge)](#self-hosted-quick-start)
 [![Auth: local admin](https://img.shields.io/badge/auth-local%20admin-475569?&style=for-the-badge)](#self-hosted-quick-start)
@@ -26,7 +26,7 @@ Stasharr is a self-hosted console that discovers scenes from a supported catalog
 
 ## Self-Hosted Quick Start
 
-Normal self-hosted installs do not require a repo checkout or a separate `.env` file. Create an empty folder, save the following as `compose.yaml`, change the database password once before first start, and optionally change the host port or pin the image tag. This snippet matches [`infrastructure/compose/compose.example.yaml`](infrastructure/compose/compose.example.yaml).
+Normal self-hosted installs do not require a repo checkout or a separate `.env` file. Create an empty folder, save the following as `compose.yaml`, change the database password once before first start, and optionally change the host port or pin the image tag. This snippet matches [`infrastructure/compose/compose.example.yaml`](infrastructure/compose/compose.example.yaml). It uses this fork's `edge` image. To select a specific revision, use its published `sha-<40-character commit>` tag.
 
 ```yaml
 x-db-env: &db-env
@@ -51,8 +51,9 @@ services:
     restart: unless-stopped
 
   app:
-    # Change latest to an exact release like v0.1.0 if you want to pin upgrades.
-    image: ghcr.io/enymawse/stasharr-portal:latest
+    # The fork's publish workflow emits :edge and sha-<full commit> tags.
+    # Replace edge with a published sha-<40-character commit> tag to pin upgrades.
+    image: ghcr.io/soviet-kitsch/stasharr-portal:edge
     depends_on:
       postgres:
         condition: service_healthy
@@ -100,26 +101,27 @@ On the first visit, Stasharr opens a bootstrap screen until you create the singl
 If StashDB or FansDB Save & Test repeatedly fails with `ETIMEDOUT` on an IPv4-only Docker network, add
 `NODE_OPTIONS: --no-network-family-autoselection` to the app service environment and restart the container.
 
-Tag guidance:
+Tag guidance for this fork image:
 
-- `latest` is the newest stable release and the recommended default.
-- `vX.Y.Z` pins an exact release.
-- `edge` follows unreleased builds from `main` and is meant for early adopters.
+- `sha-<full 40-character commit>` identifies the source revision. Rerunning the workflow for that commit can replace the tagged image. Pin the image by digest if you need the exact same build.
+- `edge` follows the newest successful main build and is meant for early adopters.
+
+The fork's publish workflow pushes only those two tags. It does not push a `latest` tag or semver image tags, so do not expect them to pin this image. GitHub releases created by release-please are source releases; no workflow maps a release tag to an image tag.
 
 ## Updating
 
-For the standalone `compose.yaml` install, pull the newest stable release and restart:
+For the standalone `compose.yaml` install, pull the newest main build or change the tag to the published `sha-<40-character commit>` you want, then restart:
 
 ```bash
 docker compose pull
 docker compose up -d
 ```
 
-If you pin releases, change the image tag in `compose.yaml` to the target `vX.Y.Z` first, then run the same commands. Stasharr applies Prisma migrations automatically when the app container starts.
+Stasharr applies Prisma migrations automatically when the app container starts.
 
 ## Rollback
 
-To roll back, change the image tag in `compose.yaml` back to a known-good `vX.Y.Z`, then pull and restart:
+To roll back, change the image tag in `compose.yaml` back to a previously published `sha-<40-character commit>`, then pull and restart:
 
 ```bash
 docker compose pull

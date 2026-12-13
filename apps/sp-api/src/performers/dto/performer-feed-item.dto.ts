@@ -1,4 +1,5 @@
 import { type DiscoverySource } from '../../providers/catalog/catalog-provider.util';
+import { type CatalogMatchReason } from '../../providers/catalog/catalog-dedup.util';
 import { PerformerGender } from './performers-query.dto';
 
 export interface PerformerFeedItemDto {
@@ -13,5 +14,7 @@ export interface PerformerFeedItemDto {
   cardImageUrl: string | null;
   source?: DiscoverySource;
   sources?: DiscoverySource[];
+  /** Evidence for a merged cross-source identity; absent on single-source rows. */
+  matchReasons?: CatalogMatchReason[];
   viewUrl?: string;
 }

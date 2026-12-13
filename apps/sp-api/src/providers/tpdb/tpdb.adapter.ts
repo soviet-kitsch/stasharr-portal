@@ -170,6 +170,15 @@ const TPDB_GENDER_TO_PARAM: Partial<Record<StashdbPerformerGender, string>> = {
 
 const TPDB_NUMERIC_ID_CACHE_MAX = 2000;
 const TPDB_SCENES_MAX_PER_PAGE = 25;
+/**
+ * Hard cap on explicit performer filters fused into one scene request. It
+ * matches the discovery capability `tpdbMultiPerformerCap` and is exported so
+ * the filtered-scenes helper rejects with the same limit instead of defining a
+ * second one.
+ */
+export const TPDB_SCENES_MAX_PERFORMER_FANOUT = 4;
+/** Provider calls kept in flight while a multi-performer request fans out. */
+const TPDB_SCENES_FANOUT_CONCURRENCY = 3;
 /** Bounded /sites pool used to enforce the advertised NAME order locally. */
 const TPDB_SITES_POOL_MAX = 200;
 const TPDB_SITES_PAGE_MAX = 100;
@@ -184,6 +193,77 @@ export class TpdbRateLimitError extends CatalogFeedRateLimitError {
     super(retryAfterMs, message);
     this.name = 'TpdbRateLimitError';
   }
+}
+
+/** Trim, drop blanks and deduplicate performer filters without reordering. */
+function normalizePerformerFilterIds(
+  ids: readonly string[] | undefined,
+): string[] {
+  if (!Array.isArray(ids)) {
+    return [];
+  }
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const raw of ids) {
+    if (typeof raw !== 'string') {
+      continue;
+    }
+    const id = raw.trim();
+    if (!id || seen.has(id)) {
+      continue;
+    }
+    seen.add(id);
+    result.push(id);
+  }
+  return result;
+}
+
+/**
+ * Run `worker` over `items` with at most `limit` calls in flight and keep the
+ * results in input order.
+ *
+ * After the first failure no new item starts. Calls already in flight are
+ * allowed to settle before the first error is rethrown, so a rejected fan-out
+ * leaves no provider request running behind it.
+ */
+async function runBoundedFanOut<T, R>(
+  items: readonly T[],
+  limit: number,
+  worker: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  if (items.length === 0) {
+    return results;
+  }
+  const concurrency = Math.max(1, Math.min(limit, items.length));
+  let nextIndex = 0;
+  let failed = false;
+  let firstFailure: unknown;
+
+  const run = async (): Promise<void> => {
+    while (!failed) {
+      const index = nextIndex;
+      if (index >= items.length) {
+        return;
+      }
+      nextIndex += 1;
+      try {
+        results[index] = await worker(items[index], index);
+      } catch (error) {
+        if (!failed) {
+          failed = true;
+          firstFailure = error;
+        }
+        return;
+      }
+    }
+  };
+
+  await Promise.all(Array.from({ length: concurrency }, () => run()));
+  if (failed) {
+    throw firstFailure;
+  }
+  return results;
 }
 
 @Injectable()
@@ -233,6 +313,14 @@ export class TpdbAdapter {
   async getScenesBySort(
     config: StashdbAdapterSceneFeedConfig,
   ): Promise<StashdbTrendingScenesResult> {
+    const performerIds = normalizePerformerFilterIds(config.performerIds);
+    if (performerIds.length > TPDB_SCENES_MAX_PERFORMER_FANOUT) {
+      // Reject before any request: never silently drop an explicit filter.
+      throw new BadRequestException(
+        `ThePornDB scenes support at most ${TPDB_SCENES_MAX_PERFORMER_FANOUT} performer filters per request.`,
+      );
+    }
+
     const sortParam = this.mapSceneSortParam(config.sort, config.direction);
     const scenesPerPage = this.clampScenesPerPage(config.perPage);
     const baseParams: Record<string, string> = {
@@ -256,10 +344,6 @@ export class TpdbAdapter {
     if (tagId) {
       baseParams.tag = tagId;
     }
-
-    const performerIds = (config.performerIds ?? [])
-      .map((entry) => entry.trim())
-      .filter((entry) => entry.length > 0);
 
     if (performerIds.length === 0) {
       const payload = await this.getJson<TpdbListResponse<TpdbSceneRecord>>(
@@ -291,22 +375,29 @@ export class TpdbAdapter {
       );
     }
 
-    const numericIds = await Promise.all(
-      performerIds.map((id) => this.resolvePerformerNumericId(id, config)),
+    // One numeric resolution per unique performer, at most three provider
+    // calls in flight. The pool stops starting new lookups after the first
+    // failure and settles what is already running before rethrowing, so no
+    // request outlives the rejection.
+    const numericIds = await runBoundedFanOut(
+      performerIds,
+      TPDB_SCENES_FANOUT_CONCURRENCY,
+      (id) => this.resolvePerformerNumericId(id, config),
     );
     const mode = config.performerMode ?? 'OR';
     const perQuerySize = this.clampScenesPerPage(
       mode === 'AND' ? TPDB_SCENES_MAX_PER_PAGE : config.perPage,
     );
-    const responses = await Promise.all(
-      numericIds.map((numericId) =>
+    const responses = await runBoundedFanOut(
+      numericIds,
+      TPDB_SCENES_FANOUT_CONCURRENCY,
+      (numericId) =>
         this.getJson<TpdbListResponse<TpdbSceneRecord>>(config, '/scenes', {
           ...baseParams,
           page: '1',
           per_page: perQuerySize,
           performer_id: numericId,
         }),
-      ),
     );
     const mappedLists = responses.map((payload) =>
       this.mapScenesListResponse(payload, 1, Number(perQuerySize)),

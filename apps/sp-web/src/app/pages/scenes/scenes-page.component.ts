@@ -87,6 +87,8 @@ import {
   SceneTagMatchMode,
   SceneTagOption,
   SceneTrendingEvidence,
+  CatalogMatchProvenance,
+  catalogMatchProvenance,
   isSceneStatusRequestable,
 } from '../../core/api/discover.types';
 import { RuntimeHealthService } from '../../core/api/runtime-health.service';
@@ -1238,6 +1240,10 @@ export class ScenesPageComponent implements OnInit, AfterViewInit, OnDestroy {
     }
 
     return [{ label: sources.map(integrationLabel).join(' · ') }];
+  }
+
+  protected sceneMatchProvenance(item: SceneExplorerItem): CatalogMatchProvenance | null {
+    return catalogMatchProvenance(item.matchReasons);
   }
 
   protected onSourceChanged(nextValue: string): void {

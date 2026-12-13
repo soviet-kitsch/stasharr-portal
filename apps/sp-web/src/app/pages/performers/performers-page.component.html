@@ -348,6 +348,14 @@
               @if (performerSourceLabel(item); as sourceLabel) {
                 <span class="performer-source-badge">{{ sourceLabel }}</span>
               }
+              @if (performerMatchProvenance(item); as provenance) {
+                <p
+                  class="performer-match"
+                  [attr.data-testid]="'performer-match-provenance-' + item.id"
+                >
+                  Grouped by {{ provenance.summary }}
+                </p>
+              }
             </div>
           </div>
         </article>

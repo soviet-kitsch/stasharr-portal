@@ -53,6 +53,8 @@ import { integrationLabel } from '../../core/api/integrations.types';
 import { SetupStatusStore } from '../../core/api/setup-status.store';
 import { AppNotificationsService } from '../../core/notifications/app-notifications.service';
 import {
+  CatalogMatchProvenance,
+  catalogMatchProvenance,
   PerformerFeedItem,
   PerformerGender,
   PerformerSort,
@@ -597,6 +599,10 @@ export class PerformersPageComponent implements OnInit, AfterViewInit, OnDestroy
       return null;
     }
     return sources.map(integrationLabel).join(' · ');
+  }
+
+  protected performerMatchProvenance(item: PerformerFeedItem): CatalogMatchProvenance | null {
+    return catalogMatchProvenance(item.matchReasons);
   }
 
   protected hasActiveFilters(): boolean {

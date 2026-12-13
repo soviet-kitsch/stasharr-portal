@@ -1,5 +1,6 @@
 import { DOCUMENT } from '@angular/common';
 import { Injectable, Signal, inject, signal } from '@angular/core';
+import { readStoredValue, writeStoredValue } from '../browser-storage';
 
 export type ThemeMode = 'light' | 'dark';
 
@@ -40,9 +41,7 @@ export class ThemeService {
       return 'light';
     }
 
-    return window.matchMedia('(prefers-color-scheme: dark)').matches
-      ? 'dark'
-      : 'light';
+    return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
   }
 
   private applyTheme(theme: ThemeMode): void {
@@ -52,19 +51,11 @@ export class ThemeService {
   }
 
   private readStoredTheme(): ThemeMode | null {
-    if (typeof window === 'undefined') {
-      return null;
-    }
-
-    const value = window.localStorage.getItem(ThemeService.STORAGE_KEY);
+    const value = readStoredValue(ThemeService.STORAGE_KEY);
     return value === 'light' || value === 'dark' ? value : null;
   }
 
   private persistTheme(theme: ThemeMode): void {
-    if (typeof window === 'undefined') {
-      return;
-    }
-
-    window.localStorage.setItem(ThemeService.STORAGE_KEY, theme);
+    writeStoredValue(ThemeService.STORAGE_KEY, theme);
   }
 }

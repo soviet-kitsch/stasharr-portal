@@ -30,13 +30,13 @@ import {
   Subject,
   Subscription,
   catchError,
+  concat,
   debounceTime,
   distinctUntilChanged,
   filter,
   finalize,
   from,
   mergeMap,
-  toArray,
   map,
   of,
   switchMap,
@@ -89,6 +89,7 @@ type HomeRailView = HomeRailConfig & {
   sourceLabel: string | null;
   notice: string | null;
   limited: boolean;
+  loading: boolean;
   totalKind?: SceneFeedTotalKind;
 };
 
@@ -100,11 +101,7 @@ interface RailLoadResult {
   totalKind?: SceneFeedTotalKind;
 }
 
-interface RailContentState {
-  itemsById: Record<string, HomeRailItem[]>;
-  errorsById: Record<string, string>;
-  coverageById: Record<string, Pick<RailLoadResult, 'limited' | 'totalKind'>>;
-}
+type RailCoverage = Pick<RailLoadResult, 'limited' | 'totalKind'>;
 
 interface MultiSelectOption {
   label: string;
@@ -122,12 +119,28 @@ const HOME_RETURN_RAIL_PARAM = 'rail';
 const HOME_RETURN_CARD_PARAM = 'card';
 const HOME_RETURN_SCROLL_PARAM = 'scroll';
 const HOME_RETURN_STATE_KEY = 'stasharr.homeRailReturn';
+const HOME_RETURN_RESTORE_DEADLINE_MS = 4000;
+const READER_NAVIGATION_KEYS = new Set([
+  'Tab',
+  'Enter',
+  ' ',
+  'Spacebar',
+  'ArrowUp',
+  'ArrowDown',
+  'ArrowLeft',
+  'ArrowRight',
+  'Home',
+  'End',
+  'PageUp',
+  'PageDown',
+]);
 const OVERLAY_SAMPLE_FRACTIONS = [0.2, 0.5, 0.8] as const;
 
 interface HomeRailReturnTarget {
   railId: string;
   cardId: string;
   scrollLeft: number | null;
+  scrollTop: number | null;
 }
 
 @Component({
@@ -214,14 +227,19 @@ export class HomePageComponent implements OnInit, OnDestroy {
   private readonly studioSearchTerms = new Subject<string>();
   private loadSubscription: Subscription | null = null;
   private saveSubscription: Subscription | null = null;
+  private railLoadGeneration = 0;
   private tagSearchSubscription: Subscription | null = null;
   private studioSearchSubscription: Subscription | null = null;
   private railFormMutationSubscription: Subscription | null = null;
   private railDeleteSubscription: Subscription | null = null;
   private pendingRailReturn: HomeRailReturnTarget | null = null;
-  private railReturnRestoreScheduled = false;
+  private railReturnRestoreTimer: number | null = null;
+  private railReturnDeadlineTimer: number | null = null;
+  private railReturnRestoreDeadlineMs = HOME_RETURN_RESTORE_DEADLINE_MS;
   private railReturnRestoreAttempts = 0;
   private railReturnVerificationTimer: number | null = null;
+  private railReturnIntentTracking = false;
+  private restoringRailReturn = false;
   private cardActivationCaptureAttached = false;
   private returnUrlCleanupScheduled = false;
   private destroyed = false;
@@ -260,8 +278,9 @@ export class HomePageComponent implements OnInit, OnDestroy {
   protected readonly formStudioSelectedIdsModel = signal<string[]>([]);
 
   protected readonly railItemsById = signal<Record<string, HomeRailItem[]>>({});
-  private readonly railCoverageById = signal<RailContentState['coverageById']>({});
+  private readonly railCoverageById = signal<Record<string, RailCoverage>>({});
   protected readonly railErrorsById = signal<Record<string, string>>({});
+  protected readonly railLoadingById = signal<Record<string, boolean>>({});
   protected readonly railScrollLeftById = signal<Record<string, number>>({});
   protected readonly requestModalOpen = signal(false);
   protected readonly requestContext = signal<SceneRequestContext | null>(null);
@@ -294,7 +313,7 @@ export class HomePageComponent implements OnInit, OnDestroy {
   ngOnDestroy(): void {
     this.destroyed = true;
     this.detachCardActivationCapture();
-    this.cancelRailReturnVerification();
+    this.cancelPendingRailReturn();
     this.loadSubscription?.unsubscribe();
     this.saveSubscription?.unsubscribe();
     this.tagSearchSubscription?.unsubscribe();
@@ -305,6 +324,7 @@ export class HomePageComponent implements OnInit, OnDestroy {
 
   protected loadHome(): void {
     this.loadSubscription?.unsubscribe();
+    this.saveSubscription?.unsubscribe();
     this.loading.set(true);
     this.configError.set(null);
     this.saveError.set(null);
@@ -316,25 +336,25 @@ export class HomePageComponent implements OnInit, OnDestroy {
         switchMap((rails) => {
           this.railConfigs.set(rails);
           this.draftRails.set(this.cloneRails(rails));
-          this.railItemsById.set({});
-          this.railErrorsById.set({});
-          this.railCoverageById.set({});
-          return this.loadRailContent(rails);
+          const generation = this.beginRailContent(rails);
+          this.loading.set(false);
+          return this.loadRailContent(rails).pipe(map((result) => ({ result, generation })));
         }),
         finalize(() => this.loading.set(false)),
       )
       .subscribe({
-        next: (content) => {
-          this.railItemsById.set(content.itemsById);
-          this.railErrorsById.set(content.errorsById);
-          this.railCoverageById.set(content.coverageById);
+        next: ({ result, generation }) => this.applyRailResult(result, generation),
+        complete: () => {
+          // Defensive: never leave a rail spinning if an inner completed without a result.
+          this.railLoadingById.set({});
           this.scheduleRailReturnRestore();
         },
         error: () => {
           this.configError.set('Unable to load Home rail configuration right now.');
           this.railConfigs.set([]);
           this.draftRails.set([]);
-          this.pendingRailReturn = null;
+          this.clearRailContent();
+          this.cancelPendingRailReturn();
         },
       });
   }
@@ -365,13 +385,20 @@ export class HomePageComponent implements OnInit, OnDestroy {
             ? (scope.reason ?? 'The configured sort is unavailable. Showing the supported sort.')
             : null,
           limited: coverage?.limited === true,
+          loading: this.railLoadingById()[rail.id] === true,
           totalKind: coverage?.totalKind,
         };
       });
   }
 
   protected showRail(rail: HomeRailView): boolean {
-    return rail.items.length > 0 || rail.error !== null || rail.notice !== null || rail.limited;
+    return (
+      rail.loading ||
+      rail.items.length > 0 ||
+      rail.error !== null ||
+      rail.notice !== null ||
+      rail.limited
+    );
   }
 
   protected totalLoadedScenes(): number {
@@ -550,6 +577,7 @@ export class HomePageComponent implements OnInit, OnDestroy {
     }
 
     this.saveSubscription?.unsubscribe();
+    this.loadSubscription?.unsubscribe();
     this.savingRails.set(true);
     this.saveError.set(null);
 
@@ -570,19 +598,21 @@ export class HomePageComponent implements OnInit, OnDestroy {
         switchMap((rails) => {
           this.railConfigs.set(rails);
           this.draftRails.set(this.cloneRails(rails));
-          return this.loadRailContent(rails).pipe(map((content) => ({ rails, content })));
+          const generation = this.beginRailContent(rails);
+          return this.loadRailContent(rails).pipe(map((result) => ({ result, generation })));
         }),
         finalize(() => this.savingRails.set(false)),
       )
       .subscribe({
-        next: ({ content }) => {
-          this.railItemsById.set(content.itemsById);
-          this.railErrorsById.set(content.errorsById);
-          this.railCoverageById.set(content.coverageById);
+        next: ({ result, generation }) => this.applyRailResult(result, generation),
+        complete: () => {
+          this.railLoadingById.set({});
           this.scheduleRailReturnRestore();
           this.editorOpen.set(false);
         },
         error: () => {
+          this.pauseRailContentAfterFailedSave();
+          this.railLoadingById.set({});
           this.saveError.set('Unable to save Home rails right now.');
         },
       });
@@ -924,6 +954,9 @@ export class HomePageComponent implements OnInit, OnDestroy {
       railId,
       cardId: item.id,
       scrollLeft: Math.max(0, Math.round(viewport?.scrollLeft ?? 0)),
+      // The public return link only carries the rail offset; this internal marker also
+      // keeps the departure document offset so browser Back can restore it exactly.
+      scrollTop: Math.max(0, Math.round(window.scrollY || 0)),
     });
   }
 
@@ -932,6 +965,10 @@ export class HomePageComponent implements OnInit, OnDestroy {
    * part of the card is visible, which can leave the title or the focus ring cut off.
    */
   protected onRailCardFocusIn(event: FocusEvent): void {
+    if (this.restoringRailReturn) {
+      return;
+    }
+
     const target = event.target;
     if (!(target instanceof Element) || !target.closest('.media-link-stretch')) {
       return;
@@ -1093,50 +1130,119 @@ export class HomePageComponent implements OnInit, OnDestroy {
     return rail.config.studioIds.length;
   }
 
+  /**
+   * Emits each enabled rail as soon as it settles so healthy rails paint without
+   * waiting for the slowest sibling. Preflight (local validation) results are
+   * emitted first without consuming a network slot; network rails stay capped.
+   */
   private loadRailContent(rails: HomeRailConfig[]) {
-    const enabledRails = rails.filter((rail) => rail.enabled);
-    return from(enabledRails).pipe(
-      mergeMap(
-        (rail) =>
-          this.loadSingleRail(rail).pipe(
-            catchError(() =>
-              of<RailLoadResult>({
-                id: rail.id,
-                items: [],
-                error: this.railLoadErrorMessage(rail),
-              }),
+    const localResults: RailLoadResult[] = [];
+    const networkRails: HomeRailConfig[] = [];
+
+    for (const rail of rails) {
+      if (!rail.enabled) continue;
+      const localResult = this.railPreflightResult(rail);
+      if (localResult) {
+        localResults.push(localResult);
+      } else {
+        networkRails.push(rail);
+      }
+    }
+
+    return concat(
+      from(localResults),
+      from(networkRails).pipe(
+        mergeMap(
+          (rail) =>
+            this.loadSingleRail(rail).pipe(
+              catchError(() =>
+                of<RailLoadResult>({
+                  id: rail.id,
+                  items: [],
+                  error: this.railLoadErrorMessage(rail),
+                }),
+              ),
             ),
-          ),
-        HomePageComponent.MAX_CONCURRENT_RAIL_LOADS,
+          HomePageComponent.MAX_CONCURRENT_RAIL_LOADS,
+        ),
       ),
-      toArray(),
-      map((results): RailContentState => {
-        const itemsById: RailContentState['itemsById'] = {};
-        const errorsById: RailContentState['errorsById'] = {};
-        const coverageById: RailContentState['coverageById'] = {};
-
-        for (const result of results) {
-          itemsById[result.id] = result.items;
-          coverageById[result.id] = { limited: result.limited, totalKind: result.totalKind };
-          if (result.error) {
-            errorsById[result.id] = result.error;
-          }
-        }
-
-        return { itemsById, errorsById, coverageById };
-      }),
     );
+  }
+
+  private beginRailContent(rails: HomeRailConfig[]): number {
+    this.railLoadGeneration += 1;
+    const loadingById: Record<string, boolean> = {};
+    for (const rail of rails) {
+      if (rail.enabled) {
+        loadingById[rail.id] = true;
+      }
+    }
+    this.railItemsById.set({});
+    this.railErrorsById.set({});
+    this.railCoverageById.set({});
+    this.railLoadingById.set(loadingById);
+    return this.railLoadGeneration;
+  }
+
+  private clearRailContent(): void {
+    this.railItemsById.set({});
+    this.railErrorsById.set({});
+    this.railCoverageById.set({});
+    this.railLoadingById.set({});
+  }
+
+  /**
+   * A rejected save keeps the persisted configuration, but the canceled load left
+   * empty rails behind. Leave each affected rail visibly in place with an honest
+   * recovery message instead of silently dropping its content or spinning forever.
+   */
+  private pauseRailContentAfterFailedSave(): void {
+    const items = this.railItemsById();
+    const next: Record<string, string> = { ...this.railErrorsById() };
+    for (const rail of this.railConfigs()) {
+      if (!rail.enabled || (items[rail.id]?.length ?? 0) > 0 || next[rail.id]) {
+        continue;
+      }
+      next[rail.id] = 'Rail content paused by the failed save. Reload Home to refresh.';
+    }
+    this.railErrorsById.set(next);
+  }
+
+  private applyRailResult(result: RailLoadResult, generation: number): void {
+    if (generation !== this.railLoadGeneration) {
+      return;
+    }
+    this.railItemsById.update((items) => ({ ...items, [result.id]: result.items }));
+    this.railErrorsById.update((errors) => {
+      const next = { ...errors };
+      if (result.error) {
+        next[result.id] = result.error;
+      } else {
+        delete next[result.id];
+      }
+      return next;
+    });
+    this.railCoverageById.update((coverage) => ({
+      ...coverage,
+      [result.id]: { limited: result.limited, totalKind: result.totalKind },
+    }));
+    this.railLoadingById.update((loading) => {
+      const next = { ...loading };
+      delete next[result.id];
+      return next;
+    });
+    this.scheduleRailReturnDeadline();
   }
 
   private railLoadErrorMessage(rail: HomeRailConfig): string {
     return `Unable to load ${rail.title.toLowerCase()} right now.`;
   }
 
-  private loadSingleRail(rail: HomeRailConfig) {
+  private railPreflightResult(rail: HomeRailConfig): RailLoadResult | null {
     const scope = this.railSelection(rail.source, rail.config.sort);
     const issues = this.railFilterIssues(rail);
     if (!scope || issues.length || (rail.source === 'STASH' && scope.adjusted)) {
-      return of<RailLoadResult>({
+      return {
         id: rail.id,
         items: [],
         error: !scope
@@ -1144,6 +1250,22 @@ export class HomePageComponent implements OnInit, OnDestroy {
           : issues.length
             ? issues.join(' ')
             : 'Open the library to browse using the supported sort.',
+      };
+    }
+    return null;
+  }
+
+  private loadSingleRail(rail: HomeRailConfig) {
+    const localResult = this.railPreflightResult(rail);
+    if (localResult) {
+      return of(localResult);
+    }
+    const scope = this.railSelection(rail.source, rail.config.sort);
+    if (!scope) {
+      return of<RailLoadResult>({
+        id: rail.id,
+        items: [],
+        error: 'No configured source can load this rail.',
       });
     }
     if (rail.source === 'STASH') {
@@ -1600,7 +1722,7 @@ export class HomePageComponent implements OnInit, OnDestroy {
     const rawScroll = query.get(HOME_RETURN_SCROLL_PARAM);
     const queryTarget: HomeRailReturnTarget | null =
       railId.length > 0 && cardId.length > 0
-        ? { railId, cardId, scrollLeft: this.parseScrollOffset(rawScroll) }
+        ? { railId, cardId, scrollLeft: this.parseScrollOffset(rawScroll), scrollTop: null }
         : null;
 
     if (
@@ -1615,6 +1737,12 @@ export class HomePageComponent implements OnInit, OnDestroy {
     const historyTarget = queryTarget ? null : this.readHomeRailHistoryState();
     this.pendingRailReturn = queryTarget ?? historyTarget;
     this.railReturnRestoreAttempts = 0;
+
+    if (this.pendingRailReturn) {
+      this.startRailReturnIntentTracking();
+    } else {
+      this.stopRailReturnIntentTracking();
+    }
 
     if (queryTarget || historyTarget) {
       this.clearHomeRailHistoryState();
@@ -1716,7 +1844,13 @@ export class HomePageComponent implements OnInit, OnDestroy {
         ? Math.round(rawScroll)
         : null;
 
-    return { railId, cardId, scrollLeft };
+    const rawScrollTop = value['scrollTop'];
+    const scrollTop =
+      typeof rawScrollTop === 'number' && Number.isFinite(rawScrollTop) && rawScrollTop >= 0
+        ? Math.round(rawScrollTop)
+        : null;
+
+    return { railId, cardId, scrollLeft, scrollTop };
   }
 
   private clearHomeRailHistoryState(): void {
@@ -1744,13 +1878,13 @@ export class HomePageComponent implements OnInit, OnDestroy {
   }
 
   private scheduleRailReturnRestore(): void {
-    if (!this.pendingRailReturn || this.railReturnRestoreScheduled) {
+    if (!this.pendingRailReturn || this.railReturnRestoreTimer !== null) {
       return;
     }
 
-    this.railReturnRestoreScheduled = true;
-    window.setTimeout(() => {
-      this.railReturnRestoreScheduled = false;
+    this.clearRailReturnDeadline();
+    this.railReturnRestoreTimer = window.setTimeout(() => {
+      this.railReturnRestoreTimer = null;
       if (this.destroyed) {
         return;
       }
@@ -1758,18 +1892,164 @@ export class HomePageComponent implements OnInit, OnDestroy {
     }, 0);
   }
 
+  /**
+   * A return can be ready while unrelated rails are still outstanding. Never let that
+   * wait run forever: restore after a bounded delay once the target card exists.
+   */
+  private scheduleRailReturnDeadline(): void {
+    const pending = this.pendingRailReturn;
+    if (this.destroyed || !pending) {
+      return;
+    }
+
+    const items = this.railItemsById()[pending.railId];
+    if (!items?.some((item) => item.id === pending.cardId)) {
+      return;
+    }
+
+    this.armRailReturnDeadline();
+  }
+
+  private armRailReturnDeadline(): void {
+    if (
+      this.destroyed ||
+      !this.pendingRailReturn ||
+      this.railReturnRestoreTimer !== null ||
+      this.railReturnDeadlineTimer !== null
+    ) {
+      return;
+    }
+
+    this.railReturnDeadlineTimer = window.setTimeout(() => {
+      this.railReturnDeadlineTimer = null;
+      if (this.destroyed) {
+        return;
+      }
+      this.restoreRailReturn();
+    }, this.railReturnRestoreDeadlineMs);
+  }
+
+  private clearRailReturnTimers(): void {
+    if (this.railReturnRestoreTimer !== null) {
+      window.clearTimeout(this.railReturnRestoreTimer);
+      this.railReturnRestoreTimer = null;
+    }
+    this.clearRailReturnDeadline();
+  }
+
+  private clearRailReturnDeadline(): void {
+    if (this.railReturnDeadlineTimer === null) {
+      return;
+    }
+
+    window.clearTimeout(this.railReturnDeadlineTimer);
+    this.railReturnDeadlineTimer = null;
+  }
+
+  /**
+   * Any explicit reader intent while a return is still pending retires the restore and
+   * its queued correction, so a late success or failure never steals focus or scroll.
+   */
+  private cancelPendingRailReturn(): void {
+    this.pendingRailReturn = null;
+    this.railReturnRestoreAttempts = 0;
+    this.clearRailReturnTimers();
+    this.cancelRailReturnVerification();
+    this.stopRailReturnIntentTracking();
+  }
+
+  private startRailReturnIntentTracking(): void {
+    if (this.railReturnIntentTracking || typeof document === 'undefined') {
+      return;
+    }
+
+    document.addEventListener('keydown', this.onRailReturnIntentKeydown, true);
+    document.addEventListener('pointerdown', this.onRailReturnIntentPointer, true);
+    document.addEventListener('wheel', this.onRailReturnIntentScroll, {
+      capture: true,
+      passive: true,
+    });
+    document.addEventListener('touchstart', this.onRailReturnIntentScroll, {
+      capture: true,
+      passive: true,
+    });
+    document.addEventListener('focusin', this.onRailReturnIntentFocusIn, true);
+    this.railReturnIntentTracking = true;
+  }
+
+  private stopRailReturnIntentTracking(): void {
+    if (!this.railReturnIntentTracking || typeof document === 'undefined') {
+      return;
+    }
+
+    document.removeEventListener('keydown', this.onRailReturnIntentKeydown, true);
+    document.removeEventListener('pointerdown', this.onRailReturnIntentPointer, true);
+    document.removeEventListener('wheel', this.onRailReturnIntentScroll, true);
+    document.removeEventListener('touchstart', this.onRailReturnIntentScroll, true);
+    document.removeEventListener('focusin', this.onRailReturnIntentFocusIn, true);
+    this.railReturnIntentTracking = false;
+  }
+
+  private hasPendingRailReturnWork(): boolean {
+    // The target clears before the final layout check runs.
+    const checkingLayout = this.railReturnVerificationTimer !== null;
+    return !this.destroyed && (this.pendingRailReturn !== null || checkingLayout);
+  }
+
+  private readonly onRailReturnIntentKeydown = (event: KeyboardEvent): void => {
+    if (this.hasPendingRailReturnWork() && READER_NAVIGATION_KEYS.has(event.key)) {
+      this.cancelPendingRailReturn();
+    }
+  };
+
+  private readonly onRailReturnIntentPointer = (): void => {
+    if (!this.hasPendingRailReturnWork()) {
+      return;
+    }
+
+    this.cancelPendingRailReturn();
+  };
+
+  private readonly onRailReturnIntentScroll = (): void => {
+    if (!this.hasPendingRailReturnWork()) {
+      return;
+    }
+
+    this.cancelPendingRailReturn();
+  };
+
+  private readonly onRailReturnIntentFocusIn = (event: FocusEvent): void => {
+    if (!this.hasPendingRailReturnWork() || this.restoringRailReturn) {
+      return;
+    }
+
+    const target = event.target;
+    if (!(target instanceof Element)) {
+      return;
+    }
+
+    // Focus landing on the pending card means the reader already navigated there.
+    this.cancelPendingRailReturn();
+  };
+
   private restoreRailReturn(): void {
     const pending = this.pendingRailReturn;
     if (!pending) {
       return;
     }
 
+    this.clearRailReturnDeadline();
+
     const rail = this.rails().find((candidate) => candidate.id === pending.railId);
     const cardIsLoaded = rail?.items.some((item) => item.id === pending.cardId) ?? false;
     if (!rail || !cardIsLoaded) {
-      if (!this.loading()) {
-        this.pendingRailReturn = null;
+      if (this.loading() || this.railLoadingById()[pending.railId] === true) {
+        // Content is still loading for this rail, so the pending return is not obsolete.
+        // Keep the wait bounded instead of dropping the restore on a reload race.
+        this.armRailReturnDeadline();
+        return;
       }
+      this.cancelPendingRailReturn();
       return;
     }
 
@@ -1784,10 +2064,9 @@ export class HomePageComponent implements OnInit, OnDestroy {
       // than dropping the restore on a scheduler race.
       if (!this.loading() && this.railReturnRestoreAttempts < 30) {
         this.railReturnRestoreAttempts++;
-        this.railReturnRestoreScheduled = false;
         this.scheduleRailReturnRestore();
       } else if (!this.loading()) {
-        this.pendingRailReturn = null;
+        this.cancelPendingRailReturn();
       }
       return;
     }
@@ -1797,10 +2076,34 @@ export class HomePageComponent implements OnInit, OnDestroy {
     this.alignRailCard(viewport, card, pending.scrollLeft);
 
     const focusTarget = card.querySelector<HTMLElement>('.media-link-stretch');
-    focusTarget?.focus();
+    this.restoringRailReturn = true;
+    try {
+      if (pending.scrollTop === null) {
+        focusTarget?.focus();
+      } else {
+        // The marker kept the departure document offset; use it verbatim instead of
+        // letting native focus centring pick a different one (mobile +99px drift).
+        focusTarget?.focus({ preventScroll: true });
+        this.restoreDocumentScrollTop(pending.scrollTop);
+      }
+    } finally {
+      this.restoringRailReturn = false;
+    }
+
     this.revealRailCard(viewport, card, null);
     this.pendingRailReturn = null;
+    this.railReturnRestoreAttempts = 0;
     this.scheduleRailReturnVerification(pending.railId, card);
+  }
+
+  private restoreDocumentScrollTop(scrollTop: number): void {
+    const maxScrollY = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
+    const nextScrollY = Math.round(Math.min(Math.max(0, scrollTop), maxScrollY));
+    if (Math.abs(nextScrollY - window.scrollY) < 1) {
+      return;
+    }
+
+    window.scrollTo({ top: nextScrollY, behavior: 'instant' });
   }
 
   /**
@@ -1810,13 +2113,14 @@ export class HomePageComponent implements OnInit, OnDestroy {
    */
   private scheduleRailReturnVerification(railId: string, card: HTMLElement): void {
     this.cancelRailReturnVerification();
+    this.startRailReturnIntentTracking();
     this.railReturnVerificationTimer = window.setTimeout(() => {
       this.railReturnVerificationTimer = null;
       const viewport = this.findRailViewport(railId);
-      if (this.destroyed || !viewport || !card.isConnected) {
-        return;
+      if (!this.destroyed && viewport && card.isConnected) {
+        this.revealRailCard(viewport, card, null);
       }
-      this.revealRailCard(viewport, card, null);
+      this.stopRailReturnIntentTracking();
     }, 0);
   }
 

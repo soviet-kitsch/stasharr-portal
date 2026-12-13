@@ -401,17 +401,27 @@
     } @else {
       <section class="grid">
         @for (item of scenes(); track item.id) {
-          <app-scene-card
-            [item]="item"
-            [requestable]="isRequestable(item)"
-            [topBadges]="sceneCardBadges(item)"
-            tone="surface"
-            [sceneQueryParams]="{ returnTo: currentRouteUrl() }"
-            [primaryLinkMode]="item.source === 'STASH' ? 'external' : 'scene'"
-            [externalHref]="item.viewUrl ?? null"
-            [studioBadgeRoute]="item.source === 'STASH' ? 'none' : 'scenes'"
-            (request)="openRequestModal($event)"
-          />
+          <div class="grid-item">
+            <app-scene-card
+              [item]="item"
+              [requestable]="isRequestable(item)"
+              [topBadges]="sceneCardBadges(item)"
+              tone="surface"
+              [sceneQueryParams]="{ returnTo: currentRouteUrl() }"
+              [primaryLinkMode]="item.source === 'STASH' ? 'external' : 'scene'"
+              [externalHref]="item.viewUrl ?? null"
+              [studioBadgeRoute]="item.source === 'STASH' ? 'none' : 'scenes'"
+              (request)="openRequestModal($event)"
+            />
+            @if (sceneMatchProvenance(item); as provenance) {
+              <p
+                class="match-provenance"
+                [attr.data-testid]="'performer-scene-match-provenance-' + item.id"
+              >
+                Grouped by {{ provenance.summary }}
+              </p>
+            }
+          </div>
         }
       </section>
     }

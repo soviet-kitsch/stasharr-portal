@@ -5,7 +5,10 @@ import {
   combinedFeedFingerprint,
   combinedFeedHasMore,
   combinedFeedRowSignature,
+  combinedFeedRowUrls,
+  combinedFeedSourceScopedEntry,
   compareCombinedFeedRows,
+  parseCombinedFeedSourceScopedEntry,
   summarizeCombinedFeed,
   withCombinedFeedTimeout,
   type CombinedFeedCursorState,
@@ -459,6 +462,111 @@ describe('combined feed ordering and totals', () => {
         }),
       ),
     ).toBe('same title|2026-12-01|');
+    expect(
+      combinedFeedRowSignature(
+        row({
+          rawId: '2',
+          source: 'TPDB',
+          title: 'Same, Title!',
+          studioName: 'A/B Studio',
+          releaseDate: '2026-12-01',
+        }),
+      ),
+    ).toBe('same title|2026-12-01|a b studio');
+    expect(
+      combinedFeedRowSignature(
+        row({
+          rawId: '3',
+          source: 'TPDB',
+          title: 'Placeholder Date Scene',
+          releaseDate: '0000-00-00',
+        }),
+      ),
+    ).toBe('');
+  });
+
+  it('refuses to persist an impossible calendar date in a signature', () => {
+    for (const value of [
+      '2026-02-30',
+      '2026-02-31',
+      '2026-05-99',
+      '2025-02-29',
+      '1900-02-29',
+    ]) {
+      expect(
+        combinedFeedRowSignature(
+          row({
+            rawId: 'impossible',
+            source: 'TPDB',
+            title: 'Probe Impossible Signature',
+            studioName: 'Probe Studio',
+            releaseDate: value,
+            date: value,
+          }),
+        ),
+      ).toBe('');
+    }
+    expect(
+      combinedFeedRowSignature(
+        row({
+          rawId: 'real-leap-day',
+          source: 'TPDB',
+          title: 'Probe Real Leap Day',
+          studioName: 'Probe Studio',
+          releaseDate: '2024-02-29',
+          date: '2024-02-29',
+        }),
+      ),
+    ).toBe('probe real leap day|2024-02-29|probe studio');
+  });
+
+  it('collects only scene evidence URLs for cursor suppression', () => {
+    for (const candidate of [
+      'https://probe.example/performers/1234',
+      'https://probe.example/models/1234',
+      'https://probe.example/studios/1234',
+      'https://probe.example/categories/1234',
+      'https://probe.example/search/1234',
+      'https://probe.example/?id=1234',
+    ]) {
+      expect(
+        combinedFeedRowUrls(
+          row({ rawId: 'urls', source: 'TPDB', sourceUrls: [candidate] }),
+        ),
+      ).toEqual([]);
+    }
+    expect(
+      combinedFeedRowUrls(
+        row({
+          rawId: 'urls',
+          source: 'TPDB',
+          sourceUrls: [
+            'https://probe.example/studios/acme/scenes/1234',
+            'https://probe.example/scenes/1234?b=2&a=1',
+            'https://probe.example/scenes/1234?a=1&b=2',
+          ],
+        }),
+      ),
+    ).toEqual([
+      'https://probe.example/studios/acme/scenes/1234',
+      'https://probe.example/scenes/1234?a=1&b=2',
+    ]);
+  });
+
+  it('qualifies and parses suppression entries by source', () => {
+    const entry = combinedFeedSourceScopedEntry(
+      'TPDB',
+      'https://probe.example/scenes/1234',
+    );
+    expect(entry.startsWith('TPDB\u0000')).toBe(true);
+    expect(parseCombinedFeedSourceScopedEntry(entry)).toEqual({
+      source: 'TPDB',
+      value: 'https://probe.example/scenes/1234',
+    });
+    expect(
+      parseCombinedFeedSourceScopedEntry('https://probe.example/scenes/1234'),
+    ).toBeNull();
+    expect(parseCombinedFeedSourceScopedEntry('TPDB\u0000')).toBeNull();
   });
 });
 

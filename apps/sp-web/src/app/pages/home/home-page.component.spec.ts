@@ -1,5 +1,5 @@
 import { readyDiscoveryData } from '../performers/discovery-test-data';
-import { Subject, type Observable } from 'rxjs';
+import { Subject, throwError, type Observable } from 'rxjs';
 import { Location } from '@angular/common';
 import { Component, signal } from '@angular/core';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
@@ -365,6 +365,12 @@ describe('HomePageComponent', () => {
     return section as HTMLElement;
   }
 
+  function railTitlesIn(root: HTMLElement): string[] {
+    return Array.from(root.querySelectorAll('.rail-section h2')).map(
+      (heading) => heading.textContent?.replace(/\s+/g, ' ').trim() ?? '',
+    );
+  }
+
   function railSectionByTitle(
     fixture: ComponentFixture<HomePageComponent>,
     title: string,
@@ -552,6 +558,48 @@ describe('HomePageComponent', () => {
         restoreOwnProperty(document, 'elementsFromPoint', elementsFromPoint);
       },
     };
+  }
+
+  /**
+   * Writes the internal one-shot browser-Back marker Home reads on a return, then
+   * hands back the two controlled rail feeds so a test can release the held rail
+   * after the reader acts.
+   */
+  async function renderPendingReturnFixture() {
+    const catalog = buildTestRails()[0]!;
+    const targetFeed = new Subject<ScenesFeedResponse>();
+    const laterFeed = new Subject<ScenesFeedResponse>();
+    const cardId = 'tpdb-target';
+    let requested = 0;
+    const { fixture, discoverService } = await renderPage({
+      data: readyDiscoveryData,
+      rails: [
+        { ...catalog, id: 'rail-target', title: 'Target Rail', sortOrder: 0 },
+        { ...catalog, id: 'rail-later', title: 'Later Rail', sortOrder: 1 },
+      ],
+      catalogFeed: () => (requested++ === 0 ? targetFeed : laterFeed),
+    });
+    const component = fixture.componentInstance as any;
+    writeReturnMarker({ railId: 'rail-target', cardId, scrollLeft: 0, scrollTop: 0 });
+    component.consumeHomeReturnState();
+
+    return {
+      fixture,
+      component,
+      discoverService,
+      targetFeed,
+      laterFeed,
+      returnFeed: () => buildDiscoverFeed([buildDiscoveryItem({ id: cardId, source: 'TPDB' })]),
+    };
+  }
+
+  function writeReturnMarker(target: {
+    railId: string;
+    cardId: string;
+    scrollLeft: number;
+    scrollTop: number;
+  }): void {
+    window.history.replaceState({ 'stasharr.homeRailReturn': target }, '');
   }
 
   it('routes STASHDB rails to /scenes and STASH rails to /library', async () => {
@@ -874,6 +922,7 @@ describe('HomePageComponent', () => {
       railId: 'rail-stashdb',
       cardId: 'stashdb-scene-1',
       scrollLeft: 0,
+      scrollTop: 0,
     });
   });
 
@@ -910,6 +959,7 @@ describe('HomePageComponent', () => {
         railId: 'rail-stashdb',
         cardId: 'stashdb-scene-1',
         scrollLeft: 0,
+        scrollTop: 0,
       });
     } finally {
       replaceState.mockRestore();
@@ -940,6 +990,7 @@ describe('HomePageComponent', () => {
       railId: 'rail-stashdb',
       cardId: 'stashdb-scene-1',
       scrollLeft: 0,
+      scrollTop: 0,
     });
   });
 
@@ -1162,5 +1213,482 @@ describe('HomePageComponent', () => {
     const url = new URL(link.href);
     expect(url.searchParams.get('source')).toBe('TPDB');
     expect(url.searchParams.has('tags')).toBe(false);
+  });
+
+  it('populates healthy rails in configured order while a slower sibling is still loading', async () => {
+    const catalog = buildTestRails()[0]!;
+    if (catalog.source !== 'STASHDB') throw new Error('Expected catalog rail');
+    const fast = new Subject<ScenesFeedResponse>();
+    const slow = new Subject<ScenesFeedResponse>();
+    let requested = 0;
+    const { fixture } = await renderPage({
+      data: readyDiscoveryData,
+      rails: [
+        { ...catalog, id: 'rail-fast', title: 'Fast Rail', sortOrder: 0 },
+        { ...catalog, id: 'rail-slow', title: 'Slow Rail', sortOrder: 1 },
+      ],
+      catalogFeed: () => (requested++ === 0 ? fast : slow),
+    });
+    const root = fixture.nativeElement as HTMLElement;
+
+    expect(railTitlesIn(root)).toEqual(['Fast Rail', 'Slow Rail']);
+    expect(railSectionIn(root, 'Fast Rail').textContent).toContain('Loading scenes...');
+    expect(railSectionIn(root, 'Slow Rail').textContent).toContain('Loading scenes...');
+    expect(fixture.nativeElement.textContent).not.toContain('No scenes matched this rail.');
+
+    fast.next(buildDiscoverFeed([buildDiscoveryItem({ id: 'fast-scene', title: 'Fast Scene' })]));
+    fast.complete();
+    fixture.detectChanges();
+
+    expect(railSectionIn(root, 'Fast Rail').querySelector('app-scene-card')?.textContent).toContain(
+      'Fast Scene',
+    );
+    expect(railSectionIn(root, 'Fast Rail').textContent).not.toContain('Loading scenes...');
+    expect(railSectionIn(root, 'Slow Rail').textContent).toContain('Loading scenes...');
+
+    slow.next(buildDiscoverFeed([buildDiscoveryItem({ id: 'slow-scene', title: 'Slow Scene' })]));
+    slow.complete();
+    await flushHomeTimers();
+    fixture.detectChanges();
+
+    expect(railTitlesIn(root)).toEqual(['Fast Rail', 'Slow Rail']);
+    expect(railSectionIn(root, 'Slow Rail').querySelector('app-scene-card')?.textContent).toContain(
+      'Slow Scene',
+    );
+    expect(fixture.nativeElement.textContent).not.toContain('Loading scenes...');
+  });
+
+  it('keeps a failed rail local while a healthy sibling still populates', async () => {
+    const catalog = buildTestRails()[0]!;
+    const broken = new Subject<ScenesFeedResponse>();
+    const healthy = new Subject<ScenesFeedResponse>();
+    let requested = 0;
+    const { fixture } = await renderPage({
+      data: readyDiscoveryData,
+      rails: [
+        { ...catalog, id: 'rail-broken', title: 'Broken Rail', sortOrder: 0 },
+        { ...catalog, id: 'rail-healthy', title: 'Healthy Rail', sortOrder: 1 },
+      ],
+      catalogFeed: () => (requested++ === 0 ? broken : healthy),
+    });
+    const root = fixture.nativeElement as HTMLElement;
+
+    broken.error(new Error('Catalog provider failed'));
+    healthy.next(
+      buildDiscoverFeed([buildDiscoveryItem({ id: 'healthy-scene', title: 'Healthy Scene' })]),
+    );
+    healthy.complete();
+    fixture.detectChanges();
+
+    expect(railSectionIn(root, 'Broken Rail').textContent).toContain(
+      'Unable to load broken rail right now.',
+    );
+    expect(
+      railSectionIn(root, 'Healthy Rail').querySelector('app-scene-card')?.textContent,
+    ).toContain('Healthy Scene');
+    expect(railSectionIn(root, 'Healthy Rail').textContent).not.toContain('Unable to load');
+    expect(railTitlesIn(root)).toEqual(['Broken Rail', 'Healthy Rail']);
+  });
+
+  it('recovers a failed rail on refresh and clears the previous error and loading state', async () => {
+    const catalog = buildTestRails()[0]!;
+    const firstAttempt = new Subject<ScenesFeedResponse>();
+    let requested = 0;
+    const { fixture } = await renderPage({
+      data: readyDiscoveryData,
+      rails: [{ ...catalog, id: 'rail-retry', title: 'Retry Rail', sortOrder: 0 }],
+      catalogFeed: () =>
+        requested++ === 0
+          ? firstAttempt
+          : of(buildDiscoverFeed([buildDiscoveryItem({ id: 'recovered', title: 'Recovered' })])),
+    });
+    const component = fixture.componentInstance as any;
+    const root = fixture.nativeElement as HTMLElement;
+
+    firstAttempt.error(new Error('Temporary provider failure'));
+    fixture.detectChanges();
+    expect(railSectionIn(root, 'Retry Rail').textContent).toContain(
+      'Unable to load retry rail right now.',
+    );
+    expect(component.railLoadingById()).toEqual({});
+
+    component.loadHome();
+    fixture.detectChanges();
+    await flushHomeTimers();
+    fixture.detectChanges();
+
+    expect(railSectionIn(root, 'Retry Rail').textContent).not.toContain('Unable to load');
+    expect(
+      railSectionIn(root, 'Retry Rail').querySelector('app-scene-card')?.textContent,
+    ).toContain('Recovered');
+    expect(component.railErrorsById()).toEqual({});
+    expect(component.railLoadingById()).toEqual({});
+  });
+
+  it('cancels in-flight rail requests on refresh and ignores late results', async () => {
+    const catalog = buildTestRails()[0]!;
+    const stale = new Subject<ScenesFeedResponse>();
+    let requested = 0;
+    const { fixture, discoverService } = await renderPage({
+      data: readyDiscoveryData,
+      rails: [{ ...catalog, id: 'rail-refresh', title: 'Refresh Rail', sortOrder: 0 }],
+      catalogFeed: () =>
+        requested++ === 0
+          ? stale
+          : of(buildDiscoverFeed([buildDiscoveryItem({ id: 'fresh', title: 'Fresh Scene' })])),
+    });
+    const component = fixture.componentInstance as any;
+    const root = fixture.nativeElement as HTMLElement;
+
+    component.loadHome();
+    await flushHomeTimers();
+    fixture.detectChanges();
+
+    expect(stale.observed).toBe(false);
+    expect(discoverService.getScenesFeed).toHaveBeenCalledTimes(2);
+
+    stale.next(buildDiscoverFeed([buildDiscoveryItem({ id: 'stale', title: 'Stale Scene' })]));
+    stale.complete();
+    fixture.detectChanges();
+
+    expect(fixture.nativeElement.querySelectorAll('app-scene-card')).toHaveLength(1);
+    expect(root.textContent).toContain('Fresh Scene');
+    expect(root.textContent).not.toContain('Stale Scene');
+    expect(component.railLoadingById()).toEqual({});
+  });
+
+  it('terminates cleanly when no rails are enabled', async () => {
+    const rails = buildTestRails().map((rail) => ({ ...rail, enabled: false }));
+    const { fixture, discoverService, homeService } = await renderPage({ rails });
+    const component = fixture.componentInstance as any;
+
+    expect(component.loading()).toBe(false);
+    expect(component.railLoadingById()).toEqual({});
+    expect(discoverService.getScenesFeed).not.toHaveBeenCalled();
+    expect(homeService.getRailItems).not.toHaveBeenCalled();
+    expect(fixture.nativeElement.textContent).toContain('No Home rails are enabled');
+    expect(fixture.nativeElement.textContent).not.toContain('Loading scenes...');
+  });
+
+  it('replaces prior rail content and clears removed rails after a save', async () => {
+    const catalog = buildTestRails()[0]!;
+    const kept = { ...catalog, id: 'rail-kept', title: 'Kept Rail', sortOrder: 0 };
+    const removed = { ...catalog, id: 'rail-removed', title: 'Removed Rail', sortOrder: 1 };
+    const { fixture, homeService } = await renderPage({
+      data: readyDiscoveryData,
+      rails: [kept, removed],
+      catalogFeed: () => of(buildDiscoverFeed([buildDiscoveryItem()])),
+    });
+    const component = fixture.componentInstance as any;
+    const root = fixture.nativeElement as HTMLElement;
+
+    expect(component.railItemsById()['rail-removed']).toBeDefined();
+    homeService.updateRails.mockReturnValue(of([kept]));
+
+    component.setDraftRailEnabled('rail-removed', false);
+    component.saveRails();
+    fixture.detectChanges();
+    await flushHomeTimers();
+    fixture.detectChanges();
+
+    expect(component.savingRails()).toBe(false);
+    expect(component.railItemsById()['rail-removed']).toBeUndefined();
+    expect(root.textContent).not.toContain('Removed Rail');
+    expect(railSectionByTitle(fixture, 'Kept Rail').querySelector('app-scene-card')).toBeTruthy();
+  });
+
+  it('keeps rails visible with a recovery message when a rail save is rejected', async () => {
+    const catalog = buildTestRails()[0]!;
+    const pending = [new Subject<ScenesFeedResponse>(), new Subject<ScenesFeedResponse>()];
+    let requested = 0;
+    const rails = [
+      { ...catalog, id: 'rail-pending-a', title: 'Pending A', sortOrder: 0 },
+      { ...catalog, id: 'rail-pending-b', title: 'Pending B', sortOrder: 1 },
+    ];
+    const { fixture, homeService, discoverService } = await renderPage({
+      data: readyDiscoveryData,
+      rails,
+      catalogFeed: () => pending[requested++]!,
+    });
+    const component = fixture.componentInstance as any;
+    const root = fixture.nativeElement as HTMLElement;
+    expect(component.railLoadingById()).toEqual({
+      'rail-pending-a': true,
+      'rail-pending-b': true,
+    });
+
+    component.openEditor();
+    fixture.detectChanges();
+    homeService.updateRails.mockReturnValue(throwError(() => new Error('Fixture save failed')));
+    component.setDraftRailEnabled('rail-pending-b', false);
+    component.saveRails();
+    await flushHomeTimers();
+    fixture.detectChanges();
+
+    expect(component.savingRails()).toBe(false);
+    expect(component.railLoadingById()).toEqual({});
+    expect(component.saveError()).toBe('Unable to save Home rails right now.');
+    expect(railTitlesIn(root)).toEqual(['Pending A', 'Pending B']);
+    expect(root.textContent).not.toContain('No scenes matched this rail.');
+    expect(root.textContent).toContain('Rail content paused by the failed save.');
+    expect(root.querySelector('.editor-error')?.textContent).toContain(
+      'Unable to save Home rails right now.',
+    );
+    expect(pending[0]!.observed).toBe(false);
+    expect(pending[1]!.observed).toBe(false);
+
+    // A fresh Home load is the recovery path; it clears the pause message and paints cards.
+    discoverService.getScenesFeed.mockReturnValue(
+      of(buildDiscoverFeed([buildDiscoveryItem({ id: 'recovered-scene', title: 'Recovered' })])),
+    );
+    component.loadHome();
+    await flushHomeTimers();
+    fixture.detectChanges();
+    await flushHomeTimers();
+    fixture.detectChanges();
+
+    expect(component.railErrorsById()).toEqual({});
+    expect(component.railLoadingById()).toEqual({});
+    expect(root.textContent).not.toContain('Rail content paused by the failed save.');
+    expect(root.querySelectorAll('app-scene-card').length).toBe(2);
+  });
+
+  it('restores a pending return once when the reader leaves it untouched', async () => {
+    const { fixture, component, targetFeed, laterFeed, returnFeed } =
+      await renderPendingReturnFixture();
+    const root = fixture.nativeElement as HTMLElement;
+
+    targetFeed.next(returnFeed());
+    targetFeed.complete();
+    fixture.detectChanges();
+
+    laterFeed.complete();
+    await flushHomeTimers();
+    fixture.detectChanges();
+
+    const link = railSectionIn(root, 'Target Rail').querySelector(
+      '.media-link-stretch',
+    ) as HTMLAnchorElement;
+    expect(document.activeElement).toBe(link);
+    expect(component.pendingRailReturn).toBeNull();
+  });
+
+  it('does not steal the reader later focus when a held rail completes the pending return', async () => {
+    const { fixture, component, targetFeed, laterFeed, returnFeed } =
+      await renderPendingReturnFixture();
+    const root = fixture.nativeElement as HTMLElement;
+    const browse = root.querySelector(
+      'nav[aria-label="Home shortcuts"] a[href="/scenes"]',
+    ) as HTMLAnchorElement;
+    expect(browse).toBeTruthy();
+
+    targetFeed.next(returnFeed());
+    targetFeed.complete();
+    fixture.detectChanges();
+    expect(component.pendingRailReturn).not.toBeNull();
+
+    // Explicit keyboard navigation away from the still-pending return.
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true }));
+    browse.focus();
+    expect(document.activeElement).toBe(browse);
+    expect(component.pendingRailReturn).toBeNull();
+
+    laterFeed.complete();
+    await flushHomeTimers();
+    fixture.detectChanges();
+
+    expect(document.activeElement).toBe(browse);
+  });
+
+  it('does not scroll or focus Home when the reader scrolls before a held rail completes', async () => {
+    const { fixture, component, targetFeed, laterFeed, returnFeed } =
+      await renderPendingReturnFixture();
+    const root = fixture.nativeElement as HTMLElement;
+    const metrics = installViewportMetrics({ viewportHeight: 900 });
+
+    try {
+      component.railReturnRestoreDeadlineMs = 15;
+      targetFeed.next(returnFeed());
+      targetFeed.complete();
+      fixture.detectChanges();
+
+      root.dispatchEvent(new WheelEvent('wheel', { deltaY: 240, bubbles: true }));
+      expect(component.pendingRailReturn).toBeNull();
+
+      // Neither the bounded deadline nor the late failure may revive the restore.
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      laterFeed.error(new Error('Fixture rail failed'));
+      await flushHomeTimers();
+      fixture.detectChanges();
+
+      expect(metrics.scrollCalls()).toEqual([]);
+      expect(document.activeElement?.closest('[data-home-rail-card]') ?? null).toBeNull();
+    } finally {
+      metrics.restore();
+    }
+  });
+
+  it('cancels the queued restore correction when the reader scrolls right after the restore', async () => {
+    const { fixture } = await renderPage({
+      data: readyDiscoveryData,
+      rails: [{ ...buildTestRails()[0]!, id: 'rail-one', title: 'One Rail', sortOrder: 0 }],
+      catalogFeed: () =>
+        of(buildDiscoverFeed([buildDiscoveryItem({ id: 'tpdb-one', source: 'TPDB' })])),
+    });
+    const component = fixture.componentInstance as any;
+    const root = fixture.nativeElement as HTMLElement;
+    const metrics = installViewportMetrics({ viewportHeight: 844, scrollHeight: 4000 });
+    const geometry = installRailGeometry(root, 'One Rail', {
+      viewportLeft: 13,
+      viewportWidth: 360,
+      cardLeftInContent: 0,
+      cardWidth: 304,
+      cardTop: 300,
+      cardHeight: 190,
+      maxScroll: 2600,
+      initialScrollLeft: 0,
+    });
+
+    try {
+      writeReturnMarker({ railId: 'rail-one', cardId: 'tpdb-one', scrollLeft: 0, scrollTop: 0 });
+      component.consumeHomeReturnState();
+      component.restoreRailReturn();
+      expect(component.pendingRailReturn).toBeNull();
+      expect(metrics.scrollCalls()).toEqual([]);
+
+      // Reader scrolls, then a late layout pass tries to clip the restored card.
+      expect(component.railReturnVerificationTimer).not.toBeNull();
+      document.dispatchEvent(new WheelEvent('wheel', { deltaY: 120, bubbles: true }));
+      expect(component.railReturnVerificationTimer).toBeNull();
+      expect(component.railReturnIntentTracking).toBe(false);
+      geometry.card.getBoundingClientRect = () => domRect(13, 317, -240, -50);
+      await flushHomeTimers();
+      fixture.detectChanges();
+
+      expect(metrics.scrollCalls()).toEqual([]);
+    } finally {
+      geometry.restore();
+      metrics.restore();
+    }
+  });
+
+  it('restores the exact departure document scroll recorded on the one-shot marker', async () => {
+    const { fixture } = await renderPage({
+      data: readyDiscoveryData,
+      rails: [{ ...buildTestRails()[0]!, id: 'rail-return', title: 'Return Rail', sortOrder: 0 }],
+      catalogFeed: () =>
+        of(buildDiscoverFeed([buildDiscoveryItem({ id: 'tpdb-return', source: 'TPDB' })])),
+    });
+    const component = fixture.componentInstance as any;
+    const root = fixture.nativeElement as HTMLElement;
+    const metrics = installViewportMetrics({ viewportHeight: 844, scrollHeight: 4000 });
+    const geometry = installRailGeometry(root, 'Return Rail', {
+      viewportLeft: 13,
+      viewportWidth: 360,
+      cardLeftInContent: 2400,
+      cardWidth: 304,
+      cardTop: 991,
+      cardHeight: 190,
+      maxScroll: 2600,
+      initialScrollLeft: 2372,
+      initialScrollY: 0,
+      scrollY: metrics.scrollY,
+    });
+
+    try {
+      writeReturnMarker({
+        railId: 'rail-return',
+        cardId: 'tpdb-return',
+        scrollLeft: 2372,
+        scrollTop: 565,
+      });
+      component.consumeHomeReturnState();
+      component.restoreRailReturn();
+
+      expect(metrics.scrollCalls()).toEqual([{ top: 565, behavior: 'instant' }]);
+      expect(geometry.isCardFullyVisible()).toBe(true);
+      expect(document.activeElement).toBe(geometry.card.querySelector('.media-link-stretch'));
+      expect(component.pendingRailReturn).toBeNull();
+    } finally {
+      geometry.restore();
+      metrics.restore();
+    }
+  });
+
+  it('keeps a pending return across a reload and restores it when the card comes back', async () => {
+    const { fixture, component, discoverService, targetFeed, laterFeed, returnFeed } =
+      await renderPendingReturnFixture();
+    const root = fixture.nativeElement as HTMLElement;
+    component.railReturnRestoreDeadlineMs = 20;
+
+    targetFeed.next(returnFeed());
+    targetFeed.complete();
+    fixture.detectChanges();
+    expect(component.pendingRailReturn).not.toBeNull();
+
+    // A reload (for example after a rail-form save) clears rail content mid-return.
+    const reloadFeeds = [new Subject<ScenesFeedResponse>(), new Subject<ScenesFeedResponse>()];
+    let reloadRequested = 0;
+    discoverService.getScenesFeed.mockImplementation(() => reloadFeeds[reloadRequested++]!);
+    component.loadHome();
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    fixture.detectChanges();
+    expect(component.pendingRailReturn).not.toBeNull();
+
+    reloadFeeds[0]!.next(returnFeed());
+    reloadFeeds[0]!.complete();
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    fixture.detectChanges();
+
+    const link = railSectionIn(root, 'Target Rail').querySelector(
+      '.media-link-stretch',
+    ) as HTMLAnchorElement;
+    expect(component.pendingRailReturn).toBeNull();
+    expect(document.activeElement).toBe(link);
+    void laterFeed;
+  });
+
+  it('bounds a pending return when an unrelated rail never settles', async () => {
+    const { fixture, component, targetFeed, laterFeed, returnFeed } =
+      await renderPendingReturnFixture();
+    const root = fixture.nativeElement as HTMLElement;
+    component.railReturnRestoreDeadlineMs = 15;
+
+    targetFeed.next(returnFeed());
+    targetFeed.complete();
+    fixture.detectChanges();
+
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    fixture.detectChanges();
+
+    const link = railSectionIn(root, 'Target Rail').querySelector(
+      '.media-link-stretch',
+    ) as HTMLAnchorElement;
+    expect(component.pendingRailReturn).toBeNull();
+    expect(document.activeElement).toBe(link);
+
+    laterFeed.complete();
+    await flushHomeTimers();
+    fixture.detectChanges();
+    expect(document.activeElement).toBe(link);
+  });
+
+  it('drops a pending return when Home is destroyed before the held rail settles', async () => {
+    const { fixture, component, targetFeed, laterFeed, returnFeed } =
+      await renderPendingReturnFixture();
+
+    targetFeed.next(returnFeed());
+    targetFeed.complete();
+    fixture.detectChanges();
+    expect(component.pendingRailReturn).not.toBeNull();
+
+    fixture.destroy();
+    expect(component.pendingRailReturn).toBeNull();
+
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true }));
+    laterFeed.complete();
+    await flushHomeTimers();
+
+    expect(document.activeElement?.closest('[data-home-rail-card]') ?? null).toBeNull();
   });
 });
