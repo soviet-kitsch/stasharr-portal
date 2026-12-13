@@ -43,7 +43,7 @@ p {
 }
 
 // Muted uppercase captions for the workspace fields and ranked row.
-:is(.eyebrow, .control-field > span, .trending-title, .trending-default, .filter-pill-group) {
+:is(.eyebrow, .control-field > span, .trending-default, .filter-pill-group) {
   font-weight: 700;
   text-transform: uppercase;
   color: var(--text-muted);
@@ -66,7 +66,7 @@ p {
 }
 
 // Shared button surface for the catalog workspace actions.
-:is(.state-link, .retry-button, .filters-toggle, .reset-filters-button, .trending-link) {
+:is(.state-link, .retry-button, .filters-toggle, .reset-filters-button, .clear-refinements-button) {
   border: 1px solid var(--button-border);
   background: var(--button-bg);
   color: var(--button-text);
@@ -88,7 +88,7 @@ p {
 
 .state-link.primary,
 .filters-toggle[aria-expanded='true'],
-.trending-link.active {
+.trending-choice:active {
   border-color: var(--tone-info-border);
   background: var(--tone-info-background);
   color: var(--tone-info-text);
@@ -106,8 +106,8 @@ p {
 
 .control-row {
   display: grid;
-  // Source and sort keep whole selected values; the disclosure follows them.
-  grid-template-columns: minmax(0, 1fr) minmax(11rem, 1.15fr) auto;
+  // Source, Sort, the visible Catalog Favorites chooser and the disclosure.
+  grid-template-columns: minmax(0, 1fr) minmax(11rem, 1.15fr) minmax(8.5rem, 0.9fr) auto;
   gap: 0.4rem;
   align-items: end;
   min-width: 0;
@@ -181,7 +181,9 @@ p {
 
 .filters-panel-head {
   display: flex;
+  flex-wrap: wrap;
   justify-content: flex-end;
+  gap: 0.35rem;
 }
 
 // Scope guidance lives with the fields it explains, visible while the panel is open.
@@ -199,6 +201,7 @@ p {
   min-width: 0;
 }
 
+.clear-refinements-button,
 .reset-filters-button {
   min-height: 2.25rem;
   padding: 0.32rem 0.6rem;
@@ -208,6 +211,7 @@ p {
   cursor: pointer;
 }
 
+.clear-refinements-button:disabled,
 .reset-filters-button:disabled {
   opacity: 0.5;
   cursor: default;
@@ -218,51 +222,34 @@ p {
   .sort-direction-toggle,
   .filters-toggle,
   .reset-filters-button,
+  .clear-refinements-button,
   .retry-button
 ):focus-visible,
-.trending-link:focus-visible,
+.trending-choice:focus-visible,
 .filter-pill:focus-visible {
   outline: 2px solid var(--focus-ring);
   outline-offset: 2px;
 }
 
-.trending-row {
+// The one Sort command opens this inline source choice; nothing else is permanent.
+.trending-chooser {
+  display: grid;
+  gap: 0.4rem;
+  padding: 0.45rem;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--surface-2);
+}
+
+.trending-chooser-head {
   display: flex;
-  flex-wrap: nowrap;
   align-items: center;
-  gap: 0.45rem;
-  padding-top: 0.4rem;
-  border-top: 1px solid var(--border-subtle);
-  min-width: 0;
+  justify-content: space-between;
+  gap: 0.5rem;
 }
 
-.trending-title {
-  flex: 0 0 auto;
-  font-size: 0.66rem;
-  letter-spacing: 0.04em;
-}
-
-.trending-links {
-  display: flex;
-  flex-wrap: nowrap;
-  gap: 0.35rem;
-  min-width: 0;
-  overflow-x: auto;
-}
-
-.trending-link {
-  flex: 0 0 auto;
-  display: inline-flex;
-  align-items: center;
+.trending-choice {
   gap: 0.3rem;
-  min-height: 2rem;
-  max-width: 100%;
-  padding: 0.2rem 0.5rem;
-  border-radius: 999px;
-  font-size: 0.74rem;
-  font-weight: 700;
-  text-decoration: none;
-  overflow-wrap: anywhere;
 }
 
 .trending-default {
@@ -326,7 +313,8 @@ p {
 
 .filter-limit-note,
 .controls-note,
-.discovery-notice {
+.discovery-notice,
+.trending-chooser-copy {
   font-size: 0.78rem;
   line-height: 1.35;
   color: var(--text-muted);
@@ -587,14 +575,18 @@ p {
 }
 
 @media (max-width: 560px) {
-  // Source and sort keep the whole value; the disclosure drops to its own row.
+  // Two compact rows: Source + Sort, then Catalog Favorites + Filters.
   .control-row {
-    grid-template-columns: minmax(0, 1fr) 11rem;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  }
+
+  .favorites-field {
+    grid-column: 1;
   }
 
   .filters-toggle {
-    grid-column: 1 / -1;
-    justify-self: end;
+    grid-column: 2;
+    justify-self: stretch;
   }
 
   .filters-row {
@@ -610,22 +602,17 @@ p {
 
 @media (max-width: 359px) {
   .control-row {
-    grid-template-columns: 7.5rem minmax(0, 1fr);
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
     align-items: start;
   }
 
   .sort-with-direction {
     grid-template-columns: minmax(0, 1fr);
-    row-gap: 0.3rem;
+    row-gap: 0.25rem;
   }
 
   .sort-direction-toggle {
     justify-self: start;
-  }
-
-  .filters-toggle {
-    grid-column: 1 / -1;
-    justify-self: stretch;
   }
 }
 
@@ -633,8 +620,9 @@ p {
   .state-link,
   .retry-button,
   .reset-filters-button,
+  .clear-refinements-button,
   .filter-pill,
-  .trending-link {
+  .trending-choice {
     min-height: var(--scenes-control-height);
   }
 }

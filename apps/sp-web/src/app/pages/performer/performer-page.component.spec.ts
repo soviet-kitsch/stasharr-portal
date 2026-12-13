@@ -158,12 +158,13 @@ describe('PerformerPageComponent', () => {
       ],
     }).compileComponents();
 
+    const navigateSpy = vi.spyOn(TestBed.inject(Router), 'navigate').mockResolvedValue(true);
     const fixture = TestBed.createComponent(PerformerPageComponent);
     fixture.detectChanges();
     await fixture.whenStable();
     fixture.detectChanges();
 
-    return { fixture, discoverService, queryParamMap$ };
+    return { fixture, discoverService, queryParamMap$, navigateSpy };
   }
 
   it('keeps the delayed tag label wrap-ready and restores focus on Escape after pointer selection', async () => {
@@ -337,17 +338,111 @@ describe('PerformerPageComponent', () => {
     });
   });
 
-  it('uses the server-ranked source for a combined Trending deep link and offers only ranked providers', async () => {
+  it('renders ranked Trending through the visible Sort label without permanent source links', async () => {
     const { fixture, discoverService } = await renderPage({ sort: 'TRENDING' }, readyDiscoveryData);
     expect(discoverService.getPerformerScenesFeed).toHaveBeenCalledExactlyOnceWith(
       'performer-1',
       1,
       24,
-      expect.objectContaining({ source: 'STASHDB', sort: 'TRENDING' }),
+      expect.objectContaining({ source: 'STASHDB', sort: 'TRENDING', direction: 'DESC' }),
     );
-    expect(fixture.nativeElement.textContent).toContain('Trending ranks are per source.');
-    expect(fixture.nativeElement.textContent).toContain('FansDB Trending');
-    expect(fixture.nativeElement.textContent).not.toContain('ThePornDB Trending');
+    const root = fixture.nativeElement as HTMLElement;
+    expect(root.textContent).toContain('Trending ranks are per source.');
+    expect(root.textContent).toContain('Showing Trending for StashDB.');
+    expect(root.textContent).not.toContain('FansDB Trending');
+    expect(root.textContent).not.toContain('ThePornDB Trending');
+    expect(root.querySelector('.sort-static')?.textContent?.trim()).toBe('Trending');
+    expect(root.querySelector('.sort-direction-toggle')).toBeNull();
+    expect(root.querySelector('.discovery-scope')?.textContent).toContain('Sort: Trending');
+  });
+
+  it('keeps source, order and favorite studios visible, counts only folded categories and returns focus on Escape', async () => {
+    const { fixture, discoverService } = await renderPage(
+      {
+        source: 'ALL',
+        studios: 'stashdb:one',
+        tags: 'stashdb:one,stashdb:two',
+      },
+      readyDiscoveryData,
+    );
+    const root = fixture.nativeElement as HTMLElement;
+    const component = fixture.componentInstance as any;
+    const panel = root.querySelector<HTMLElement>('#performer-filters-panel')!;
+    const toggle = root.querySelector<HTMLButtonElement>(
+      '[data-testid="performer-filters-toggle"]',
+    )!;
+
+    expect(panel.hidden).toBe(true);
+    expect(toggle.textContent).toContain('Filters (2)');
+    expect(component.activeFilterCount()).toBe(2);
+    expect(root.querySelector('#performer-scenes-source')).toBeTruthy();
+    expect(root.querySelector('.sort-static')?.textContent?.trim()).toBe('Date');
+    expect(root.querySelector('.sort-direction-toggle')).toBeTruthy();
+    expect(root.querySelector('#performer-favorite-studios')).toBeTruthy();
+    expect(root.textContent).toContain('Favorite studios only');
+    expect(root.textContent).not.toContain('Only Favorite Studios');
+    expect(panel.contains(root.querySelector('#performer-studios'))).toBe(true);
+    expect(panel.contains(root.querySelector('#performer-tags'))).toBe(true);
+    expect(panel.contains(root.querySelector('#performer-scenes-source'))).toBe(false);
+    expect(panel.contains(toggle)).toBe(false);
+
+    const callsBeforeDisclosure = discoverService.getPerformerScenesFeed.mock.calls.length;
+    toggle.click();
+    fixture.detectChanges();
+    expect(panel.hidden).toBe(false);
+    expect(discoverService.getPerformerScenesFeed).toHaveBeenCalledTimes(callsBeforeDisclosure);
+
+    toggle.focus();
+    toggle.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }),
+    );
+    fixture.detectChanges();
+    expect(panel.hidden).toBe(true);
+    expect(document.activeElement).toBe(toggle);
+  });
+
+  it('clears refinements without losing source and order, then resets the whole view explicitly', async () => {
+    const { fixture, discoverService } = await renderPage(
+      {
+        source: 'STASHDB',
+        sort: 'TRENDING',
+        studios: 'stashdb:one',
+        tags: 'stashdb:one',
+        favStudios: '1',
+      },
+      readyDiscoveryData,
+    );
+    const component = fixture.componentInstance as any;
+    const callsBefore = discoverService.getPerformerScenesFeed.mock.calls.length;
+    expect(component.activeFilterCount()).toBe(2);
+
+    component.clearRefinements();
+    expect(component.selectedSource()).toBe('STASHDB');
+    expect(component.sceneSort()).toBe('TRENDING');
+    expect(component.sceneSortDirection()).toBe('DESC');
+    expect(component.onlyFavoriteStudios()).toBe(false);
+    expect(component.selectedStudios()).toEqual([]);
+    expect(component.selectedTags()).toEqual([]);
+    expect(discoverService.getPerformerScenesFeed).toHaveBeenCalledTimes(callsBefore + 1);
+
+    component.resetView();
+    expect(component.selectedSource()).toBe('ALL');
+    expect(component.sceneSort()).toBe('DATE');
+    expect(component.sceneSortDirection()).toBe('DESC');
+    expect(component.onlyFavoriteStudios()).toBe(false);
+    expect(discoverService.getPerformerScenesFeed).toHaveBeenCalledTimes(callsBefore + 2);
+    expect(discoverService.getPerformerScenesFeed.mock.lastCall?.[3]).toEqual(
+      expect.objectContaining({ source: 'ALL', sort: 'DATE', direction: 'DESC' }),
+    );
+  });
+
+  it('does not invent a favorite-studios control where the source does not support it', async () => {
+    const { fixture } = await renderPage({ source: 'TPDB' }, readyDiscoveryData);
+    const root = fixture.nativeElement as HTMLElement;
+
+    expect(root.querySelector('#performer-favorite-studios')).toBeNull();
+    expect(root.textContent).not.toContain('Favorite studios only');
+    expect(root.querySelector('#performer-scenes-source')).toBeTruthy();
   });
 
   it('waits for removal of excess, cross-source and unavailable filters before loading TPDB', async () => {
@@ -374,6 +469,58 @@ describe('PerformerPageComponent', () => {
       1,
       24,
       expect.objectContaining({ source: 'TPDB', studioIds: ['tpdb:studio'], tagIds: ['tpdb:one'] }),
+    );
+  });
+
+  it('replaces a misleading ranked ASC URL in place with one DESC request', async () => {
+    const { fixture, discoverService, navigateSpy, queryParamMap$ } = await renderPage(
+      {
+        sort: 'TRENDING',
+        dir: 'ASC',
+        source: 'STASHDB',
+        studios: 'stashdb:one',
+        returnTo: '/performers',
+      },
+      readyDiscoveryData,
+    );
+
+    expect(navigateSpy).toHaveBeenCalledTimes(1);
+    expect(navigateSpy).toHaveBeenCalledWith(
+      [],
+      expect.objectContaining({
+        queryParams: { dir: null },
+        queryParamsHandling: 'merge',
+        replaceUrl: true,
+      }),
+    );
+    expect(discoverService.getPerformerScenesFeed).toHaveBeenCalledTimes(1);
+    expect(discoverService.getPerformerScenesFeed.mock.lastCall?.[3]).toEqual(
+      expect.objectContaining({ sort: 'TRENDING', direction: 'DESC' }),
+    );
+
+    // The replaceUrl echo no longer carries `dir`; it must not add history or a request.
+    queryParamMap$.next(
+      convertToParamMap({
+        sort: 'TRENDING',
+        source: 'STASHDB',
+        studios: 'stashdb:one',
+        returnTo: '/performers',
+      }),
+    );
+    fixture.detectChanges();
+    expect(navigateSpy).toHaveBeenCalledTimes(1);
+    expect(discoverService.getPerformerScenesFeed).toHaveBeenCalledTimes(1);
+  });
+
+  it('preserves an ordinary ASC direction without rewriting the URL', async () => {
+    const { discoverService, navigateSpy } = await renderPage(
+      { sort: 'DATE', dir: 'ASC', returnTo: '/performers' },
+      readyDiscoveryData,
+    );
+
+    expect(navigateSpy).not.toHaveBeenCalled();
+    expect(discoverService.getPerformerScenesFeed.mock.lastCall?.[3]).toEqual(
+      expect.objectContaining({ sort: 'DATE', direction: 'ASC' }),
     );
   });
 });

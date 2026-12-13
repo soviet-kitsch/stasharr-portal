@@ -128,6 +128,7 @@ interface SelectedStudioChip {
 interface ScenesPageFeedState extends FeedState<SceneExplorerItem> {
   readonly source: DiscoverySourceFilter;
   readonly sort: SceneFeedSort;
+  readonly direction: SortDirection;
   readonly trendingStatus: ScenesFeedTrendingStatus | null;
   readonly nextCursor: string | null;
   readonly totalKind: SceneFeedTotalKind | null;
@@ -180,6 +181,8 @@ interface SceneUrlState {
 }
 
 const SCENES_SURFACE = 'SCENES' as const;
+/** Sort control command: ALL cannot rank across sources, so it opens a scoped choice. */
+const TRENDING_CHOOSER_VALUE = 'TRENDING_CHOOSER';
 const SCENES_SORT_ORDER: readonly SceneFeedSort[] = [
   'TRENDING',
   'DATE',
@@ -213,6 +216,14 @@ const COVERAGE_REASON_COPY: Readonly<Record<SceneFeedCoverageReason, string>> = 
   STALE: 'using a stale ranking',
   UNSUPPORTED: 'does not support these filters',
 };
+
+/**
+ * Truthful guidance for an explicitly requested All Sources rank when the
+ * server matrix is delayed, failed or absent. A blended order is never a safe
+ * guess, so the client names the constraint and offers the DATE default.
+ */
+const LEGACY_ALL_TRENDING_REASON =
+  'Trending ranks are per source. All Sources cannot rank scenes across catalogs, and discovery options are unavailable. Open Release Date, or choose one catalog source to use its ranked Trending.';
 
 @Component({
   selector: 'app-scenes-page',
@@ -279,6 +290,7 @@ export class ScenesPageComponent implements OnInit, AfterViewInit, OnDestroy {
   private readonly feedMemory = injectFeedStateMemory<ScenesPageFeedState>(() => ({
     source: this.selectedSource(),
     sort: this.selectedSort(),
+    direction: this.selectedDirection(),
     items: this.items(),
     page: this.page(),
     total: this.total(),
@@ -327,6 +339,8 @@ export class ScenesPageComponent implements OnInit, AfterViewInit, OnDestroy {
   }
 
   @ViewChild('filtersToggle') private filtersToggleRef?: ElementRef<HTMLButtonElement>;
+  @ViewChild('sortSelect') private sortSelectRef?: Select;
+  @ViewChild('trendingChooser') private trendingChooserRef?: ElementRef<HTMLElement>;
 
   /**
    * PrimeNG appends the studio and tag overlays to <body>. A bounded width keeps
@@ -390,6 +404,13 @@ export class ScenesPageComponent implements OnInit, AfterViewInit, OnDestroy {
   protected readonly selectedSort = signal<SceneFeedSort>(ScenesPageComponent.DEFAULT_SORT);
   protected readonly selectedDirection = signal<SortDirection>(
     ScenesPageComponent.DEFAULT_DIRECTION,
+  );
+  /**
+   * Ranked sorts publish a server-owned order, so the generic direction toggle
+   * never applies to them: the highest rank is always first.
+   */
+  protected readonly directionToggleAvailable = computed(
+    () => !this.usesFixedRank(this.selectedSort()),
   );
   protected readonly selectedFavorites = signal<FavoritesFilterOption>(
     ScenesPageComponent.DEFAULT_FAVORITES,
@@ -463,6 +484,23 @@ export class ScenesPageComponent implements OnInit, AfterViewInit, OnDestroy {
       this.supportedSortsFor(this.selectedSource()).includes(option.value),
     );
   });
+  /**
+   * One Sort entry. All Sources has no shared rank, so its Trending command
+   * opens the eligible per-source choices instead of pretending to sort.
+   */
+  protected readonly trendingChooserAvailable = computed(
+    () => this.selectedSource() === 'ALL' && this.eligibleTrendingChoices().length > 0,
+  );
+  protected readonly sortControlOptions = computed<Array<{ value: string; label: string }>>(() => {
+    const allSources = this.selectedSource() === 'ALL';
+    const options = this.sortOptions()
+      .filter((option) => !(allSources && option.value === 'TRENDING'))
+      .map((option) => ({ value: option.value as string, label: option.label }));
+    if (!this.trendingChooserAvailable()) {
+      return options;
+    }
+    return [...options, { value: TRENDING_CHOOSER_VALUE, label: 'Trending…' }];
+  });
   protected readonly favoritesOptions = computed(() => {
     const favorites = this.activeFilterBounds()?.favorites;
     if (!favorites) {
@@ -528,14 +566,20 @@ export class ScenesPageComponent implements OnInit, AfterViewInit, OnDestroy {
   });
   /** A server reason that blocks the requested scope instead of broadening it. */
   private readonly unsupportedSelectionReason = computed<string | null>(() => {
-    const capabilities = this.capabilities();
-    if (!capabilities) {
-      return null;
-    }
-
+    // A legacy/outage issue is named even without server rules, so an explicit
+    // All Sources rank is explained instead of being guessed into a request.
     const issue = this.requestedSourceIssue() ?? this.requestedSortIssue();
     if (issue) {
       return issue;
+    }
+
+    const capabilities = this.capabilities();
+    if (!capabilities) {
+      // Also covers an in-page selection or any other path that reaches a
+      // combined rank without a verified server matrix.
+      return this.selectedSource() === 'ALL' && this.selectedSort() === 'TRENDING'
+        ? LEGACY_ALL_TRENDING_REASON
+        : null;
     }
 
     const source = this.selectedSource();
@@ -632,9 +676,13 @@ export class ScenesPageComponent implements OnInit, AfterViewInit, OnDestroy {
     source: DiscoverySourceFilter;
     sort: SceneFeedSort;
   } | null>(() => {
-    const capabilities = this.capabilities();
-    if (!capabilities || this.blockedScopeReason() === null) {
+    if (this.blockedScopeReason() === null) {
       return null;
+    }
+    const capabilities = this.capabilities();
+    if (!capabilities) {
+      // Legacy/outage recovery: keep the same scope on the safe DATE default.
+      return { source: this.selectedSource(), sort: 'DATE' };
     }
     if (this.unsupportedSelectionReason() === null) {
       return { source: this.selectedSource(), sort: this.selectedSort() };
@@ -681,6 +729,8 @@ export class ScenesPageComponent implements OnInit, AfterViewInit, OnDestroy {
       queryParams: {
         source: fallback.source,
         sort: fallback.sort,
+        // A fixed rank carries no user direction; recovery must not inherit it.
+        ...(this.usesFixedRank(this.selectedSort()) ? { dir: null } : {}),
         ...(clearsFilters
           ? {
               fav: null,
@@ -700,8 +750,17 @@ export class ScenesPageComponent implements OnInit, AfterViewInit, OnDestroy {
   protected readonly trendingChoices = computed(() =>
     listSupportedTrendingChoices(this.capabilities(), SCENES_SURFACE),
   );
+  /**
+   * A source is offered only when its own ranked Trending accepts every filter
+   * the user already holds, so confirming can never silently drop or block one.
+   */
+  protected readonly eligibleTrendingChoices = computed(() =>
+    this.trendingChoices().filter(
+      (choice) => this.filterConflict(choice.source, 'TRENDING') === null,
+    ),
+  );
   protected readonly trendingDefaultSource = computed<DiscoveryCapabilitySource | null>(() => {
-    const choices = this.trendingChoices();
+    const choices = this.eligibleTrendingChoices();
     if (choices.length === 0) {
       return null;
     }
@@ -808,7 +867,10 @@ export class ScenesPageComponent implements OnInit, AfterViewInit, OnDestroy {
     if (this.selectedSort() !== this.defaultSortForSource(this.selectedSource())) {
       pills.push({ id: 'sort', group: 'Sort', value: this.sortLabel(this.selectedSort()) });
     }
-    if (this.selectedDirection() !== ScenesPageComponent.DEFAULT_DIRECTION) {
+    if (
+      !this.usesFixedRank(this.selectedSort()) &&
+      this.selectedDirection() !== ScenesPageComponent.DEFAULT_DIRECTION
+    ) {
       pills.push({
         id: 'direction',
         group: 'Direction',
@@ -859,11 +921,22 @@ export class ScenesPageComponent implements OnInit, AfterViewInit, OnDestroy {
     return pills;
   });
   protected readonly filtersOpen = signal(false);
-  /** Counts only the secondary filters that live inside the disclosure. */
+  protected readonly trendingChooserOpen = signal(false);
+  /** Counts only the categories hidden inside the disclosure; Favorites stays visible. */
   protected readonly activeFilterCount = computed(
     () =>
-      this.filterPills().filter((pill) => !['source', 'sort', 'direction'].includes(pill.id))
-        .length,
+      Number(this.selectedPerformers().length > 0) +
+      Number(this.selectedStudios().length > 0) +
+      Number(this.selectedTags().length > 0),
+  );
+  protected readonly hasActiveRefinements = computed(
+    () =>
+      this.selectedFavorites() !== ScenesPageComponent.DEFAULT_FAVORITES ||
+      this.selectedTagMode() !== ScenesPageComponent.DEFAULT_TAG_MODE ||
+      this.selectedPerformerMode() !== 'OR' ||
+      this.selectedTags().length > 0 ||
+      this.selectedStudios().length > 0 ||
+      this.selectedPerformers().length > 0,
   );
   protected readonly pageAlert = computed(() =>
     buildReadinessPageAlert(
@@ -1053,7 +1126,7 @@ export class ScenesPageComponent implements OnInit, AfterViewInit, OnDestroy {
   private defaultSortForSource(source: DiscoverySourceFilter): SceneFeedSort {
     const capabilities = this.capabilities();
     if (!capabilities) {
-      return ScenesPageComponent.DEFAULT_SORT;
+      return this.legacyDefaultSortForSource(source);
     }
 
     const surfaceFallback = capabilities.surfaces[SCENES_SURFACE].fallback;
@@ -1065,6 +1138,18 @@ export class ScenesPageComponent implements OnInit, AfterViewInit, OnDestroy {
     return SCENES_SORT_ORDER.find((sort) => supported.includes(sort)) ?? supported[0] ?? 'DATE';
   }
 
+  /**
+   * Without a server matrix, All Sources and Stash cannot be assumed to own a
+   * cross-catalog rank, so Release Date is the safe unqualified default. Other
+   * sources keep their historical per-source Trending default.
+   */
+  private legacyDefaultSortForSource(source: DiscoverySourceFilter): SceneFeedSort {
+    if (source === 'ALL' || source === 'STASH') {
+      return 'DATE';
+    }
+    return ScenesPageComponent.DEFAULT_SORT;
+  }
+
   private isSelectionSupported(source: DiscoverySourceFilter, sort: SceneFeedSort): boolean {
     const capabilities = this.capabilities();
     if (!capabilities) {
@@ -1074,6 +1159,22 @@ export class ScenesPageComponent implements OnInit, AfterViewInit, OnDestroy {
       findDiscoveryChoice(capabilities, SCENES_SURFACE, source, sort as DiscoveryCapabilitySort)
         ?.supported === true
     );
+  }
+
+  /**
+   * Ranked sorts are a fixed server ranking, not a sortable column. Their
+   * direction is therefore never a preference: highest rank first.
+   */
+  private usesFixedRank(sort: SceneFeedSort): boolean {
+    return sort === 'TRENDING';
+  }
+
+  /**
+   * Normalizes an incoming or held direction for the selected sort. A legacy
+   * or merged `dir=ASC` cannot reverse a fixed rank.
+   */
+  private normalizeDirection(sort: SceneFeedSort, direction: SortDirection): SortDirection {
+    return this.usesFixedRank(sort) ? ScenesPageComponent.DEFAULT_DIRECTION : direction;
   }
 
   protected sourceLabel(source: DiscoverySourceFilter): string {
@@ -1103,10 +1204,6 @@ export class ScenesPageComponent implements OnInit, AfterViewInit, OnDestroy {
 
   protected sortLabel(sort: SceneFeedSort): string {
     return ScenesPageComponent.SORT_OPTIONS.find((option) => option.value === sort)?.label ?? sort;
-  }
-
-  protected isActiveTrending(source: DiscoveryCapabilitySource): boolean {
-    return this.selectedSource() === source && this.selectedSort() === 'TRENDING';
   }
 
   protected maxStudiosForScope(): number {
@@ -1247,6 +1344,7 @@ export class ScenesPageComponent implements OnInit, AfterViewInit, OnDestroy {
   }
 
   protected onSourceChanged(nextValue: string): void {
+    this.trendingChooserOpen.set(false);
     const normalized = readSourceFilter(nextValue);
     if (this.selectedSource() === normalized) {
       return;
@@ -1261,10 +1359,15 @@ export class ScenesPageComponent implements OnInit, AfterViewInit, OnDestroy {
       }
     } else if (
       (this.selectedSort() === 'POPULARITY' && !this.canSortByPopularity(normalized)) ||
-      (normalized === 'STASH' && this.selectedSort() === 'TRENDING')
+      ((normalized === 'STASH' || normalized === 'ALL') && this.selectedSort() === 'TRENDING')
     ) {
+      // No server matrix: a combined or Stash rank is unverified, so switch to
+      // the supported DATE order before any feed dispatch.
       this.selectedSort.set('DATE');
     }
+    this.selectedDirection.set(
+      this.normalizeDirection(this.selectedSort(), this.selectedDirection()),
+    );
     this.syncUrlWithCurrentFilters(false);
     this.resetFeedAndReload();
   }
@@ -1275,6 +1378,12 @@ export class ScenesPageComponent implements OnInit, AfterViewInit, OnDestroy {
   }
 
   protected onSortChanged(nextValue: string): void {
+    if (nextValue === TRENDING_CHOOSER_VALUE) {
+      this.openTrendingChooser();
+      return;
+    }
+
+    this.trendingChooserOpen.set(false);
     const sort = this.sortOptions().find((option) => option.value === nextValue)?.value;
     if (!sort || this.selectedSort() === sort) {
       return;
@@ -1283,10 +1392,79 @@ export class ScenesPageComponent implements OnInit, AfterViewInit, OnDestroy {
     this.selectedSort.set(sort);
     this.requestedSortIssue.set(null);
     if (sort === 'POPULARITY') {
-      this.selectedDirection.set('DESC');
+      this.selectedDirection.set(ScenesPageComponent.DEFAULT_DIRECTION);
     }
+    this.selectedDirection.set(this.normalizeDirection(sort, this.selectedDirection()));
     this.syncUrlWithCurrentFilters(false);
     this.resetFeedAndReload();
+  }
+
+  /** Opening the source choice is inert: no request and no URL change. */
+  protected openTrendingChooser(): void {
+    if (this.trendingChooserOpen() || !this.trendingChooserAvailable()) {
+      return;
+    }
+
+    this.trendingChooserOpen.set(true);
+    afterNextRender(
+      () => {
+        // PrimeNG writes the command value after ngModelChange returns.
+        this.sortSelectRef?.writeValue(this.selectedSort());
+        if (!this.trendingChooserOpen()) return;
+        this.trendingChooserRef?.nativeElement
+          .querySelector<HTMLButtonElement>('[data-trending-choice]')
+          ?.focus();
+      },
+      { injector: this.injector },
+    );
+  }
+
+  /** Escape or Cancel restores the previous value and the Sort control focus. */
+  protected cancelTrendingChooser(): void {
+    if (!this.trendingChooserOpen()) {
+      return;
+    }
+
+    this.trendingChooserOpen.set(false);
+    this.focusSortControl();
+  }
+
+  protected onTrendingChooserEscape(event: Event): void {
+    if (!this.trendingChooserOpen()) {
+      return;
+    }
+
+    event.preventDefault();
+    event.stopPropagation();
+    this.cancelTrendingChooser();
+  }
+
+  /** One scoped navigation and one first-page request for the chosen source. */
+  protected chooseTrendingSource(source: DiscoveryCapabilitySource): void {
+    if (!this.trendingChooserOpen()) {
+      return;
+    }
+
+    const choice = this.eligibleTrendingChoices().find((entry) => entry.source === source);
+    this.trendingChooserOpen.set(false);
+    if (!choice) {
+      this.focusSortControl();
+      return;
+    }
+
+    this.selectedSource.set(source);
+    this.selectedSort.set('TRENDING');
+    this.requestedSourceIssue.set(null);
+    this.requestedSortIssue.set(null);
+    this.selectedDirection.set(this.normalizeDirection('TRENDING', this.selectedDirection()));
+    this.syncUrlWithCurrentFilters(false);
+    this.resetFeedAndReload();
+    this.focusSortControl();
+  }
+
+  private focusSortControl(): void {
+    this.sortSelectRef?.writeValue(this.selectedSort());
+    this.sortSelectRef?.focus();
   }
 
   private canSortByPopularity(source: DiscoverySourceFilter): boolean {
@@ -1295,6 +1473,12 @@ export class ScenesPageComponent implements OnInit, AfterViewInit, OnDestroy {
 
   protected onDirectionChanged(nextValue: string): void {
     if (nextValue !== 'ASC' && nextValue !== 'DESC') {
+      return;
+    }
+
+    // Ranked Trending has no user direction; ignore a toggle that a stale
+    // control or programmatic call could still issue.
+    if (this.usesFixedRank(this.selectedSort())) {
       return;
     }
 
@@ -1367,7 +1551,8 @@ export class ScenesPageComponent implements OnInit, AfterViewInit, OnDestroy {
     const orderingChanged = this.usingServerRules()
       ? this.selectedSort() !== this.defaultSortForSource(this.selectedSource()) ||
         this.selectedSource() !== this.scopeDefaultSource()
-      : this.selectedSort() !== ScenesPageComponent.DEFAULT_SORT || this.selectedSource() !== 'ALL';
+      : this.selectedSort() !== this.defaultSortForSource(this.selectedSource()) ||
+        this.selectedSource() !== 'ALL';
 
     return (
       orderingChanged ||
@@ -1382,6 +1567,7 @@ export class ScenesPageComponent implements OnInit, AfterViewInit, OnDestroy {
   }
 
   protected resetFilters(): void {
+    this.trendingChooserOpen.set(false);
     if (!this.hasActiveFilters()) {
       return;
     }
@@ -1391,12 +1577,29 @@ export class ScenesPageComponent implements OnInit, AfterViewInit, OnDestroy {
       this.selectedSource.set(source);
       this.selectedSort.set(this.defaultSortForSource(source));
     } else {
-      this.selectedSort.set(ScenesPageComponent.DEFAULT_SORT);
+      this.selectedSort.set(this.defaultSortForSource('ALL'));
       this.selectedSource.set('ALL');
     }
     this.requestedSourceIssue.set(null);
     this.requestedSortIssue.set(null);
     this.selectedDirection.set(ScenesPageComponent.DEFAULT_DIRECTION);
+    this.resetSecondaryFilters();
+    this.syncUrlWithCurrentFilters(false);
+    this.resetFeedAndReload();
+  }
+
+  /** Clear only the secondary filters; the source, sort and direction stay. */
+  protected clearRefinements(): void {
+    if (!this.hasActiveRefinements()) {
+      return;
+    }
+
+    this.resetSecondaryFilters();
+    this.syncUrlWithCurrentFilters(false);
+    this.resetFeedAndReload();
+  }
+
+  private resetSecondaryFilters(): void {
     this.selectedFavorites.set(ScenesPageComponent.DEFAULT_FAVORITES);
     this.selectedTagMode.set(ScenesPageComponent.DEFAULT_TAG_MODE);
     this.selectedPerformers.set([]);
@@ -1415,8 +1618,6 @@ export class ScenesPageComponent implements OnInit, AfterViewInit, OnDestroy {
     this.studioSearchError.set(null);
     this.tagSearchTerms.next('');
     this.studioSearchTerms.next('');
-    this.syncUrlWithCurrentFilters(false);
-    this.resetFeedAndReload();
   }
 
   /**
@@ -1462,6 +1663,11 @@ export class ScenesPageComponent implements OnInit, AfterViewInit, OnDestroy {
       return;
     }
 
+    // Removing the sort override can restore a source's ranked default, so the
+    // held direction must not survive as ASC.
+    this.selectedDirection.set(
+      this.normalizeDirection(this.selectedSort(), this.selectedDirection()),
+    );
     this.syncUrlWithCurrentFilters(false);
     this.resetFeedAndReload();
     afterNextRender(
@@ -1541,8 +1747,8 @@ export class ScenesPageComponent implements OnInit, AfterViewInit, OnDestroy {
       return `Results come from ${this.sourceLabel(source)}. Sorts and filters reflect what that source supports.`;
     }
 
-    if (this.selectedSource() === 'ALL' && this.selectedSort() === 'TRENDING') {
-      return "Combined Trending interleaves each source's own ranking. There is no global score across catalogs.";
+    if (this.selectedSource() === 'ALL') {
+      return 'Combined scenes use Release Date or Title across sources. Choose one source to use its own sorts and filters.';
     }
 
     const trending = this.tpdbTrendingContext();
@@ -2247,7 +2453,12 @@ export class ScenesPageComponent implements OnInit, AfterViewInit, OnDestroy {
 
   private restoreSavedFeed(): boolean {
     const saved = this.feedMemory.restore();
-    if (!saved || saved.source !== this.selectedSource() || saved.sort !== this.selectedSort()) {
+    if (
+      !saved ||
+      saved.source !== this.selectedSource() ||
+      saved.sort !== this.selectedSort() ||
+      saved.direction !== this.selectedDirection()
+    ) {
       return false;
     }
     this.feedVersion += 1;
@@ -2346,7 +2557,14 @@ export class ScenesPageComponent implements OnInit, AfterViewInit, OnDestroy {
     this.queryParamSubscription = this.route.queryParamMap.subscribe((queryParamMap) => {
       const urlState = this.readUrlState(queryParamMap);
       const changed = this.applyUrlState(urlState);
-      if (queryParamMap.has('lifecycle') || this.hasLegacyLibraryOverlayParams(queryParamMap)) {
+      // Fixed-rank directions are not preferences, so a legacy or merged
+      // `dir` is removed from the URL without a second feed request.
+      const staleFixedRankDirection = this.usesFixedRank(urlState.sort) && queryParamMap.has('dir');
+      if (
+        queryParamMap.has('lifecycle') ||
+        this.hasLegacyLibraryOverlayParams(queryParamMap) ||
+        staleFixedRankDirection
+      ) {
         this.syncUrlWithCurrentFilters(true);
       }
       if (queryParamMap.has('page') || queryParamMap.has('cursor')) {
@@ -2382,10 +2600,12 @@ export class ScenesPageComponent implements OnInit, AfterViewInit, OnDestroy {
         ? favoritesParam
         : ScenesPageComponent.DEFAULT_FAVORITES;
     const directionParam = queryParamMap.get('dir');
-    const direction: SortDirection =
+    const requestedDirection: SortDirection =
       directionParam === 'ASC' || directionParam === 'DESC'
         ? directionParam
         : ScenesPageComponent.DEFAULT_DIRECTION;
+    // A legacy or shortcut `dir=ASC` must not reverse a fixed rank on entry.
+    const direction = this.normalizeDirection(sort.sort, requestedDirection);
 
     const modeParam = queryParamMap.get('mode');
     const mode: SceneTagMatchMode =
@@ -2500,9 +2720,16 @@ export class ScenesPageComponent implements OnInit, AfterViewInit, OnDestroy {
     rawValue: string | null | undefined,
   ): { sort: SceneFeedSort; issue: string | null } {
     if (!this.usingServerRules()) {
-      const requestedSort =
-        ScenesPageComponent.SORT_OPTIONS.find((option) => option.value === rawValue)?.value ??
-        ScenesPageComponent.DEFAULT_SORT;
+      const requestedSort = ScenesPageComponent.SORT_OPTIONS.find(
+        (option) => option.value === rawValue,
+      )?.value;
+      if (!requestedSort) {
+        return { sort: this.legacyDefaultSortForSource(source), issue: null };
+      }
+      if (source === 'ALL' && requestedSort === 'TRENDING') {
+        // Keep the explicit constraint visible and name why it cannot run.
+        return { sort: 'TRENDING', issue: LEGACY_ALL_TRENDING_REASON };
+      }
       const sort =
         (requestedSort === 'POPULARITY' && !this.canSortByPopularity(source)) ||
         (source === 'STASH' && requestedSort === 'TRENDING')
@@ -2550,6 +2777,7 @@ export class ScenesPageComponent implements OnInit, AfterViewInit, OnDestroy {
       studiosChanged ||
       JSON.stringify(this.selectedPerformers()) !== JSON.stringify(state.performers);
 
+    if (changed || issuesChanged) this.trendingChooserOpen.set(false);
     if (!changed) return issuesChanged;
 
     this.selectedPerformers.set(state.performers);
@@ -2616,6 +2844,7 @@ export class ScenesPageComponent implements OnInit, AfterViewInit, OnDestroy {
           ? null
           : this.selectedSort(),
       dir:
+        this.usesFixedRank(this.selectedSort()) ||
         this.selectedDirection() === ScenesPageComponent.DEFAULT_DIRECTION
           ? null
           : this.selectedDirection(),

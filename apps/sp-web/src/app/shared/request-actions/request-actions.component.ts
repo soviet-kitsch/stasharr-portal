@@ -93,15 +93,50 @@ export class RequestActionsComponent {
    * labelled while every gated or mutating action moves to the More menu.
    */
   @Input() inspectionLead = false;
+  @Input() acquisitionContext = false;
+  @Input() staleObservations = false;
+  @Input() stage: string | null = null;
+  @Input() diagnosticCode: string | null = null;
+  @Input() checkedAt: string | null = null;
   @ViewChild(StashAvailabilityComponent) private availability?: StashAvailabilityComponent;
   @ViewChild(HydraSearchComponent) private hydra?: HydraSearchComponent;
   @ViewChild(ImportMatchReviewComponent) private matchReview?: ImportMatchReviewComponent;
   private static readonly INSPECTION_KEYS = ['history', 'stash-availability'];
   private static readonly NO_PINNED_KEYS: string[] = [];
+  private static readonly HISTORY_ONLY = ['history'];
+  private static readonly UPSTREAM_STAGES: Record<string, string> = {
+    DOWNLOADING: 'DOWNLOADING',
+    QUEUED: 'REQUESTED',
+    WHISPARR_IMPORT_PENDING: 'IMPORT_PENDING',
+    WHISPARR_BLOCKED: 'FAILED',
+  };
   protected get pinnedKeys(): string[] {
-    return this.inspectionLead
-      ? RequestActionsComponent.INSPECTION_KEYS
-      : RequestActionsComponent.NO_PINNED_KEYS;
+    if (!this.inspectionLead) return RequestActionsComponent.NO_PINNED_KEYS;
+    if (!this.acquisitionContext) return RequestActionsComponent.INSPECTION_KEYS;
+    if (this.staleObservations) return RequestActionsComponent.HISTORY_ONLY;
+    const promoted = this.promotedInspectionKey();
+    return promoted ? ['history', promoted] : RequestActionsComponent.HISTORY_ONLY;
+  }
+  private promotedInspectionKey(): string | null {
+    if (!this.hasCurrentEvidence()) return null;
+    const condition = this.condition;
+    if (condition === 'WAITING_FOR_STASH_MATCH') {
+      if (this.diagnosticCode !== condition || this.stage !== 'IMPORT_PENDING') return null;
+      return this.importReviewAvailable ? 'stash' : 'stash-availability';
+    }
+    if (
+      condition &&
+      this.diagnosticCode === condition &&
+      this.stage === RequestActionsComponent.UPSTREAM_STAGES[condition] &&
+      !!this.whisparrViewUrl
+    )
+      return 'whisparr';
+    return null;
+  }
+  private hasCurrentEvidence(): boolean {
+    if (this.diagnosticCode === 'STATUS_UNAVAILABLE') return false;
+    if (!this.checkedAt) return false;
+    return !Number.isNaN(new Date(this.checkedAt).getTime());
   }
   protected get rowActions(): RowAction[] {
     const actions: RowAction[] = [];

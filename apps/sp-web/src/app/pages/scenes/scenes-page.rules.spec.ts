@@ -580,6 +580,14 @@ describe('Scenes page server-owned discovery rules', () => {
     expect(sortValues(component)).toEqual(['DATE', 'TITLE']);
     expect(sortValues(component)).not.toContain('POPULARITY');
     expect(sortValues(component)).not.toContain('TRENDING');
+    // One Sort entry carries the eligible ranked choices instead of a second row.
+    expect(component.sortControlOptions().map((option: { value: string }) => option.value)).toEqual(
+      ['DATE', 'TITLE', 'TRENDING_CHOOSER'],
+    );
+    expect(
+      component.eligibleTrendingChoices().map((choice: { source: string }) => choice.source),
+    ).toEqual(['STASHDB', 'FANSDB', 'TPDB']);
+    expect(component.trendingDefaultSource()).toBe('STASHDB');
     expect(sourceValues(component)).toEqual(['ALL', 'STASHDB', 'FANSDB', 'TPDB', 'STASH']);
     expect(discoverService.getScenesFeed).toHaveBeenCalledTimes(1);
     expect(discoverService.getScenesFeed).toHaveBeenLastCalledWith(
@@ -638,49 +646,169 @@ describe('Scenes page server-owned discovery rules', () => {
     );
   });
 
-  it('offers ranked Trending as one source at a time with a default and a real link', async () => {
-    const { fixture, component } = await renderPage({
-      query: { source: 'TPDB', sort: 'TRENDING' },
+  it('dismisses the pending Trending choice on sort, source, reset and history changes', async () => {
+    const { component, queryParamMap$ } = await renderPage({
+      query: { source: 'ALL', sort: 'DATE' },
     });
+    const open = () => {
+      component.onSortChanged('TRENDING_CHOOSER');
+      expect(component.trendingChooserOpen()).toBe(true);
+    };
+    open();
+    component.onSortChanged('TITLE');
+    expect(component.trendingChooserOpen()).toBe(false);
+    open();
+    component.onSourceChanged('STASHDB');
+    component.onSourceChanged('ALL');
+    expect(component.trendingChooserOpen()).toBe(false);
+    open();
+    component.resetFilters();
+    expect(component.trendingChooserOpen()).toBe(false);
+    component.onSourceChanged('ALL');
+    open();
+    queryParamMap$.next(convertToParamMap({ source: 'STASHDB', sort: 'DATE' }));
+    expect(component.trendingChooserOpen()).toBe(false);
+  });
+
+  it('offers ranked Trending as one Sort command that chooses a source without a request or navigation', async () => {
+    const { fixture, component, discoverService, navigateSpy } = await renderPage({
+      query: { source: 'ALL', sort: 'DATE', tags: 'tpdb:tag-1', tagNames: 'Tag One' },
+    });
+    discoverService.getScenesFeed.mockClear();
+    navigateSpy.mockClear();
 
     expect(component.trendingChoices().map((choice: { source: string }) => choice.source)).toEqual([
       'STASHDB',
       'FANSDB',
       'TPDB',
     ]);
-    expect(component.trendingDefaultSource()).toBe('STASHDB');
-
-    const links = Array.from(
-      fixture.nativeElement.querySelectorAll('.trending-link'),
-    ) as HTMLAnchorElement[];
-    expect(links).toHaveLength(3);
-    expect(links.map((link) => link.getAttribute('data-testid'))).toEqual([
-      'scenes-trending-STASHDB',
-      'scenes-trending-FANSDB',
-      'scenes-trending-TPDB',
+    // The held TPDB tag makes only ThePornDB eligible; confirming keeps it.
+    expect(
+      component.eligibleTrendingChoices().map((choice: { source: string }) => choice.source),
+    ).toEqual(['TPDB']);
+    expect(component.trendingDefaultSource()).toBe('TPDB');
+    expect(component.sortControlOptions()).toEqual([
+      { value: 'DATE', label: 'Release Date' },
+      { value: 'TITLE', label: 'Title' },
+      { value: 'TRENDING_CHOOSER', label: 'Trending…' },
     ]);
+    // All Sources never exposes a direct blended rank in the Sort control.
     expect(
-      links.find((link) => link.dataset['testid'] === 'scenes-trending-TPDB')?.dataset['testid'],
-    ).toBe('scenes-trending-TPDB');
-    for (const link of links) {
-      expect(link.getAttribute('href')).toContain('sort=TRENDING');
-      expect(link.getAttribute('href')).toContain('source=');
-    }
-    expect(links.some((link) => (link.getAttribute('href') ?? '').includes('source=ALL'))).toBe(
-      false,
-    );
+      component
+        .sortControlOptions()
+        .some((option: { value: string }) => option.value === 'TRENDING'),
+    ).toBe(false);
+    // The former permanent row is gone; one Sort entry replaces it.
+    expect(fixture.nativeElement.querySelector('.trending-row')).toBeNull();
+    expect(fixture.nativeElement.querySelectorAll('.trending-link')).toHaveLength(0);
     expect(
-      links
-        .find((link) => link.dataset['testid'] === 'scenes-trending-TPDB')
-        ?.getAttribute('aria-current'),
-    ).toBe('page');
-    expect(
-      links.find((link) => link.dataset['testid'] === 'scenes-trending-STASHDB')?.textContent,
-    ).toContain('Default');
+      fixture.nativeElement.querySelector('[data-testid="scenes-trending-chooser"]'),
+    ).toBeNull();
 
-    const note = fixture.nativeElement.querySelector('.controls-note')?.textContent ?? '';
-    expect(note).toContain("ThePornDB Trending shows that source's own ranking");
-    expect(note).not.toContain('global score');
+    component.onSortChanged('TRENDING_CHOOSER');
+    fixture.detectChanges();
+
+    const chooser = fixture.nativeElement.querySelector(
+      '[data-testid="scenes-trending-chooser"]',
+    ) as HTMLElement | null;
+    expect(chooser).not.toBeNull();
+    const choices = Array.from(
+      chooser!.querySelectorAll<HTMLButtonElement>('[data-trending-choice]'),
+    );
+    expect(choices.map((choice) => choice.dataset['trendingChoice'])).toEqual(['TPDB']);
+    expect(choices.some((choice) => choice.textContent?.includes('All Sources'))).toBe(false);
+    expect(chooser?.textContent).toContain('Default');
+    // Opening the command changes neither the value, the URL nor the feed.
+    expect(component.selectedSort()).toBe('DATE');
+    expect(discoverService.getScenesFeed).not.toHaveBeenCalled();
+    expect(navigateSpy).not.toHaveBeenCalled();
+
+    choices[0].focus();
+    choices[0].dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    fixture.detectChanges();
+
+    expect(
+      fixture.nativeElement.querySelector('[data-testid="scenes-trending-chooser"]'),
+    ).toBeNull();
+    expect(component.selectedSort()).toBe('DATE');
+    expect(component.selectedSource()).toBe('ALL');
+    expect(document.activeElement).toBe(fixture.nativeElement.querySelector('#scenes-sort'));
+    expect(discoverService.getScenesFeed).not.toHaveBeenCalled();
+    expect(navigateSpy).not.toHaveBeenCalled();
+
+    component.onSortChanged('TRENDING_CHOOSER');
+    fixture.detectChanges();
+    (
+      fixture.nativeElement.querySelector('[data-trending-choice="TPDB"]') as HTMLButtonElement
+    ).click();
+    fixture.detectChanges();
+
+    // Confirm: one scoped navigation and one first-page request, filters kept.
+    expect(component.selectedSource()).toBe('TPDB');
+    expect(component.selectedSort()).toBe('TRENDING');
+    expect(component.selectedDirection()).toBe('DESC');
+    expect(component.selectedTagIds()).toEqual(['tpdb:tag-1']);
+    expect(discoverService.getScenesFeed).toHaveBeenCalledTimes(1);
+    expect(discoverService.getScenesFeed).toHaveBeenLastCalledWith(
+      1,
+      24,
+      'TRENDING',
+      'DESC',
+      ['tpdb:tag-1'],
+      'OR',
+      undefined,
+      [],
+      [],
+      'OR',
+      'TPDB',
+    );
+    expect(navigateSpy).toHaveBeenCalledTimes(1);
+    expect(navigateSpy.mock.lastCall?.[1]?.queryParams).toMatchObject({
+      source: 'TPDB',
+      sort: 'TRENDING',
+      tags: 'tpdb:tag-1',
+      dir: null,
+    });
+  });
+
+  it('omits the Trending command without an eligible source and keeps direct Trending on one source', async () => {
+    const { fixture, component, discoverService } = await renderPage({
+      query: { source: 'ALL', sort: 'DATE' },
+      routeState: {
+        status: 'ready',
+        capabilities: readyCapabilities({ catalogs: [], stash: true, primary: null }),
+      },
+    });
+
+    expect(component.trendingChoices()).toEqual([]);
+    expect(component.trendingChooserAvailable()).toBe(false);
+    expect(component.sortControlOptions()).toEqual([]);
+    component.onSortChanged('TRENDING_CHOOSER');
+    fixture.detectChanges();
+    expect(
+      fixture.nativeElement.querySelector('[data-testid="scenes-trending-chooser"]'),
+    ).toBeNull();
+    expect(discoverService.getScenesFeed).not.toHaveBeenCalled();
+
+    TestBed.resetTestingModule();
+
+    const direct = await renderPage({ query: { source: 'TPDB', sort: 'DATE' } });
+    expect(
+      direct.component.sortControlOptions().map((option: { value: string }) => option.value),
+    ).toContain('TRENDING');
+    expect(
+      direct.component.sortControlOptions().map((option: { value: string }) => option.value),
+    ).not.toContain('TRENDING_CHOOSER');
+    direct.discoverService.getScenesFeed.mockClear();
+    direct.component.onSortChanged('TRENDING');
+    direct.fixture.detectChanges();
+    expect(direct.discoverService.getScenesFeed).toHaveBeenCalledTimes(1);
+    expect(direct.discoverService.getScenesFeed.mock.lastCall?.slice(0, 4)).toEqual([
+      1,
+      24,
+      'TRENDING',
+      'DESC',
+    ]);
   });
 
   it('names an unsupported combined Trending deep link and offers one server fallback', async () => {
@@ -704,6 +832,130 @@ describe('Scenes page server-owned discovery rules', () => {
     expect(fallback.getAttribute('href')).toContain('sort=TRENDING');
     expect(discoverService.getScenesFeed).not.toHaveBeenCalled();
     expect(component.blockedScopeReason()).toContain('Trending ranks are per source');
+  });
+
+  it('keeps a merged ranked shortcut highest-first with its filters and one request while stripping dir', async () => {
+    const { fixture, component, discoverService, navigateSpy } = await renderPage({
+      query: {
+        source: 'TPDB',
+        sort: 'TRENDING',
+        dir: 'ASC',
+        tags: 'tpdb:tag-1',
+        tagNames: 'Tag One',
+      },
+    });
+
+    expect(component.selectedSort()).toBe('TRENDING');
+    expect(component.selectedDirection()).toBe('DESC');
+    expect(fixture.nativeElement.querySelector('[data-testid="scenes-sort-direction"]')).toBeNull();
+    expect(fixture.nativeElement.querySelector('[data-testid="scene-pill-direction"]')).toBeNull();
+    expect(discoverService.getScenesFeed).toHaveBeenCalledTimes(1);
+    expect(discoverService.getScenesFeed).toHaveBeenCalledWith(
+      1,
+      24,
+      'TRENDING',
+      'DESC',
+      ['tpdb:tag-1'],
+      'OR',
+      undefined,
+      [],
+      [],
+      'OR',
+      'TPDB',
+    );
+    expect(navigateSpy).toHaveBeenCalledTimes(1);
+    expect(navigateSpy).toHaveBeenCalledWith([], {
+      relativeTo: expect.anything(),
+      queryParams: expect.objectContaining({
+        sort: 'TRENDING',
+        source: 'TPDB',
+        tags: 'tpdb:tag-1',
+        dir: null,
+      }),
+      queryParamsHandling: 'merge',
+      replaceUrl: true,
+    });
+  });
+
+  it('switches an earlier Title ASC scope to ranked Trending highest-first in one request', async () => {
+    const { fixture, component, discoverService, navigateSpy } = await renderPage({
+      query: { source: 'TPDB', sort: 'TITLE', dir: 'ASC' },
+    });
+    expect(component.selectedDirection()).toBe('ASC');
+    discoverService.getScenesFeed.mockClear();
+    navigateSpy.mockClear();
+
+    component.onSortChanged('TRENDING');
+    fixture.detectChanges();
+
+    expect(component.selectedSort()).toBe('TRENDING');
+    expect(component.selectedDirection()).toBe('DESC');
+    expect(fixture.nativeElement.querySelector('[data-testid="scenes-sort-direction"]')).toBeNull();
+    expect(discoverService.getScenesFeed).toHaveBeenCalledTimes(1);
+    expect(discoverService.getScenesFeed).toHaveBeenCalledWith(
+      1,
+      24,
+      'TRENDING',
+      'DESC',
+      [],
+      'OR',
+      undefined,
+      [],
+      [],
+      'OR',
+      'TPDB',
+    );
+    expect(navigateSpy).toHaveBeenCalledTimes(1);
+    expect(navigateSpy.mock.lastCall?.[1]?.queryParams).toMatchObject({
+      sort: 'TRENDING',
+      source: 'TPDB',
+      dir: null,
+    });
+  });
+
+  it('removing the sort override from Title ASC restores ranked Trending highest-first', async () => {
+    const { fixture, component, discoverService } = await renderPage({
+      query: { source: 'TPDB', sort: 'TITLE', dir: 'ASC' },
+    });
+    expect(component.filterPills().map((pill: { id: string }) => pill.id)).toContain('sort');
+    discoverService.getScenesFeed.mockClear();
+
+    component.removeFilterPill('sort', fixture.nativeElement);
+    fixture.detectChanges();
+
+    expect(component.selectedSort()).toBe('TRENDING');
+    expect(component.selectedDirection()).toBe('DESC');
+    expect(discoverService.getScenesFeed).toHaveBeenCalledTimes(1);
+    expect(discoverService.getScenesFeed).toHaveBeenCalledWith(
+      1,
+      24,
+      'TRENDING',
+      'DESC',
+      [],
+      'OR',
+      undefined,
+      [],
+      [],
+      'OR',
+      'TPDB',
+    );
+  });
+
+  it('never requests combined ALL Trending for a legacy dir=ASC deep link', async () => {
+    const { fixture, component, discoverService } = await renderPage({
+      query: { source: 'ALL', sort: 'TRENDING', dir: 'ASC' },
+    });
+
+    expect(discoverService.getScenesFeed).not.toHaveBeenCalled();
+    expect(component.selectedDirection()).toBe('DESC');
+    expect(component.blockedScopeReason()).toContain('Trending ranks are per source');
+    expect(fixture.nativeElement.querySelector('[data-testid="scenes-sort-direction"]')).toBeNull();
+    const fallback = fixture.nativeElement.querySelector(
+      '[data-testid="scenes-scope-fallback"]',
+    ) as HTMLAnchorElement | null;
+    expect(fallback?.getAttribute('href')).toContain('source=STASHDB');
+    expect(fallback?.getAttribute('href')).toContain('sort=TRENDING');
+    expect(fallback?.getAttribute('href')).not.toContain('dir=');
   });
 
   it('reports an unconfigured source instead of widening it to All Sources', async () => {
@@ -1131,10 +1383,13 @@ describe('Scenes page server-owned discovery rules', () => {
       expect(fixture.nativeElement.textContent).toContain(
         discoveryCapabilitiesFailure(reason).message,
       );
+      // Discovery options are down: All Sources must use the supported DATE
+      // default instead of a guessed blended rank, and exactly once.
+      expect(discoverService.getScenesFeed).toHaveBeenCalledTimes(1);
       expect(discoverService.getScenesFeed).toHaveBeenLastCalledWith(
         1,
         24,
-        'TRENDING',
+        'DATE',
         'DESC',
         [],
         'OR',
@@ -1144,6 +1399,11 @@ describe('Scenes page server-owned discovery rules', () => {
         'OR',
         'ALL',
       );
+      expect(
+        discoverService.getScenesFeed.mock.calls.filter(
+          (call) => call[2] === 'TRENDING' && call[10] === 'ALL',
+        ),
+      ).toEqual([]);
 
       const retry = fixture.nativeElement.querySelector(
         '[data-testid="scenes-discovery-error"] .state-link.primary',
@@ -1160,6 +1420,8 @@ describe('Scenes page server-owned discovery rules', () => {
       expect(retryCapabilities).toHaveBeenCalledTimes(1);
       expect(component.selectedSource()).toBe('ALL');
       expect(component.selectedSort()).toBe('DATE');
+      // Exactly one reload on rules arrival; no duplicated scope request.
+      expect(discoverService.getScenesFeed).toHaveBeenCalledTimes(2);
       expect(discoverService.getScenesFeed).toHaveBeenLastCalledWith(
         1,
         24,
@@ -1173,8 +1435,162 @@ describe('Scenes page server-owned discovery rules', () => {
         'OR',
         'ALL',
       );
+      expect(
+        discoverService.getScenesFeed.mock.calls.filter(
+          (call) => call[2] === 'TRENDING' && call[10] === 'ALL',
+        ),
+      ).toEqual([]);
     },
   );
+
+  it('names an explicitly requested All Sources Trending scope during an outage and offers Release Date', async () => {
+    const { fixture, component, discoverService, navigateSpy } = await renderPage({
+      query: { source: 'ALL', sort: 'TRENDING', dir: 'ASC' },
+      routeState: discoveryCapabilitiesFailure('http'),
+    });
+
+    // The failed rules window must never guess a blended rank.
+    expect(discoverService.getScenesFeed).not.toHaveBeenCalled();
+    expect(component.selectedSort()).toBe('TRENDING');
+    expect(component.selectedDirection()).toBe('DESC');
+    expect(component.blockedScopeReason()).toContain('Trending ranks are per source');
+    expect(component.blockedScopeReason()).toContain('discovery options are unavailable');
+    expect(fixture.nativeElement.querySelector('[data-testid="scenes-sort-direction"]')).toBeNull();
+
+    const blocked = fixture.nativeElement.querySelector(
+      '[data-testid="scenes-unsupported-state"]',
+    ) as HTMLElement | null;
+    expect(blocked).not.toBeNull();
+    expect(blocked?.textContent).toContain('Nothing was broadened automatically');
+    const fallback = blocked?.querySelector(
+      '[data-testid="scenes-scope-fallback"]',
+    ) as HTMLAnchorElement | null;
+    expect(fallback).not.toBeNull();
+    expect(fallback?.textContent).toContain('All Sources');
+    expect(fallback?.textContent).toContain('Release Date');
+    expect(fallback?.getAttribute('href')).toContain('source=ALL');
+    expect(fallback?.getAttribute('href')).toContain('sort=DATE');
+    expect(fallback?.getAttribute('href')).not.toContain('dir=');
+
+    // The meaningless direction is removed in one replace navigation while the
+    // explicit sort constraint stays visible in the URL.
+    expect(navigateSpy).toHaveBeenCalledTimes(1);
+    expect(navigateSpy).toHaveBeenCalledWith(
+      [],
+      expect.objectContaining({
+        queryParams: expect.objectContaining({ sort: 'TRENDING', dir: null }),
+        queryParamsHandling: 'merge',
+        replaceUrl: true,
+      }),
+    );
+  });
+
+  it('keeps the server blocker after an outage retry for an explicitly requested All Sources Trending scope', async () => {
+    const retryCapabilities = vi.fn(() =>
+      of({ ok: true, capabilities: readyCapabilities() } as DiscoveryCapabilitiesParseResult),
+    );
+    const { fixture, component, discoverService } = await renderPage({
+      query: { source: 'ALL', sort: 'TRENDING' },
+      routeState: discoveryCapabilitiesFailure('timeout'),
+      retryCapabilities,
+    });
+
+    expect(discoverService.getScenesFeed).not.toHaveBeenCalled();
+
+    const retry = fixture.nativeElement.querySelector(
+      '[data-testid="scenes-discovery-error"] .state-link.primary',
+    ) as HTMLButtonElement | null;
+    retry?.click();
+    fixture.detectChanges();
+    await fixture.whenStable();
+    fixture.detectChanges();
+
+    expect(retryCapabilities).toHaveBeenCalledTimes(1);
+    expect(discoverService.getScenesFeed).not.toHaveBeenCalled();
+    expect(component.selectedSort()).toBe('TRENDING');
+    expect(component.blockedScopeReason()).toContain('Trending ranks are per source');
+    const fallback = fixture.nativeElement.querySelector(
+      '[data-testid="scenes-scope-fallback"]',
+    ) as HTMLAnchorElement | null;
+    expect(fallback?.getAttribute('href')).toContain('source=STASHDB');
+    expect(fallback?.getAttribute('href')).toContain('sort=TRENDING');
+  });
+
+  it('switches a legacy ranked source to All Sources with Release Date instead of a blended rank', async () => {
+    const { component, discoverService } = await renderPage({
+      query: { source: 'TPDB', sort: 'TRENDING' },
+      routeState: discoveryCapabilitiesFailure('http'),
+    });
+    expect(discoverService.getScenesFeed).toHaveBeenCalledTimes(1);
+    expect(discoverService.getScenesFeed.mock.lastCall?.slice(0, 4)).toEqual([
+      1,
+      24,
+      'TRENDING',
+      'DESC',
+    ]);
+
+    component.onSourceChanged('ALL');
+
+    expect(component.selectedSource()).toBe('ALL');
+    expect(component.selectedSort()).toBe('DATE');
+    expect(discoverService.getScenesFeed).toHaveBeenCalledTimes(2);
+    expect(discoverService.getScenesFeed.mock.lastCall?.slice(0, 4)).toEqual([
+      1,
+      24,
+      'DATE',
+      'DESC',
+    ]);
+    expect(discoverService.getScenesFeed.mock.lastCall?.[10]).toBe('ALL');
+    expect(
+      discoverService.getScenesFeed.mock.calls.filter(
+        (call) => call[2] === 'TRENDING' && call[10] === 'ALL',
+      ),
+    ).toEqual([]);
+  });
+
+  it('blocks selecting Trending for All Sources during an outage and recovers to Release Date', async () => {
+    const { fixture, component, discoverService } = await renderPage({
+      query: { source: 'ALL', sort: 'DATE' },
+      routeState: discoveryCapabilitiesFailure('http'),
+    });
+    expect(discoverService.getScenesFeed).toHaveBeenCalledTimes(1);
+    expect(discoverService.getScenesFeed.mock.lastCall?.slice(0, 3)).toEqual([1, 24, 'DATE']);
+
+    component.onSortChanged('TRENDING');
+    fixture.detectChanges();
+
+    expect(component.selectedSort()).toBe('TRENDING');
+    expect(component.selectedDirection()).toBe('DESC');
+    expect(component.blockedScopeReason()).toContain('Trending ranks are per source');
+    expect(discoverService.getScenesFeed).toHaveBeenCalledTimes(1);
+
+    component.onSortChanged('DATE');
+    fixture.detectChanges();
+
+    expect(component.blockedScopeReason()).toBeNull();
+    expect(discoverService.getScenesFeed).toHaveBeenCalledTimes(2);
+    expect(discoverService.getScenesFeed.mock.lastCall?.slice(0, 3)).toEqual([1, 24, 'DATE']);
+  });
+
+  it('resets a blocked legacy All Sources Trending scope to Release Date with one request', async () => {
+    const { component, discoverService } = await renderPage({
+      query: { source: 'ALL', sort: 'TRENDING' },
+      routeState: discoveryCapabilitiesFailure('http'),
+    });
+    expect(discoverService.getScenesFeed).not.toHaveBeenCalled();
+
+    component.resetFilters();
+
+    expect(component.selectedSort()).toBe('DATE');
+    expect(component.selectedDirection()).toBe('DESC');
+    expect(discoverService.getScenesFeed).toHaveBeenCalledTimes(1);
+    expect(discoverService.getScenesFeed.mock.lastCall?.slice(0, 4)).toEqual([
+      1,
+      24,
+      'DATE',
+      'DESC',
+    ]);
+  });
 
   it('continues the legacy controls on a 404 without offering a retry', async () => {
     const { fixture } = await renderPage({
@@ -1209,7 +1625,7 @@ describe('Scenes page server-owned discovery rules', () => {
     ).toContain('capped per source');
   });
 
-  it('folds secondary filters into a counted disclosure with Escape and focus return', async () => {
+  it('folds secondary filters into a counted disclosure while Favorites stays visible', async () => {
     const { fixture } = await renderPage({
       query: {
         source: 'STASHDB',
@@ -1232,8 +1648,15 @@ describe('Scenes page server-owned discovery rules', () => {
     const pills = fixture.nativeElement.querySelector(
       '[data-testid="scenes-filter-pills"]',
     ) as HTMLElement | null;
+    const favorites = fixture.nativeElement.querySelector(
+      '#scenes-favorites',
+    ) as HTMLElement | null;
 
-    expect(toggle.textContent).toContain('Filters (5)');
+    // Two tags count once alongside the studio and performer categories.
+    expect(toggle.textContent).toContain('Filters (3)');
+    // Catalog Favorites is a visible control, not a folded category.
+    expect(favorites).not.toBeNull();
+    expect(panel.contains(favorites)).toBe(false);
     expect(toggle.getAttribute('aria-controls')).toBe('scenes-filters-panel');
     expect(toggle.getAttribute('aria-expanded')).toBe('false');
     expect(panel.hidden).toBe(true);
@@ -1242,18 +1665,26 @@ describe('Scenes page server-owned discovery rules', () => {
     expect(pills?.textContent).toContain('Performer One');
     expect(pills?.textContent).toContain('Studio One');
     expect(pills?.textContent).toContain('StashDB');
+    expect(pills?.textContent).toContain('All Favorites');
 
     toggle.click();
     fixture.detectChanges();
     expect(toggle.getAttribute('aria-expanded')).toBe('true');
     expect(panel.hidden).toBe(false);
 
+    // Refinements and the full view reset are distinct actions in the disclosure.
+    const clear = panel.querySelector('.clear-refinements-button') as HTMLButtonElement;
+    const reset = panel.querySelector('.reset-filters-button') as HTMLButtonElement;
+    expect(clear.textContent).toContain('Clear refinements');
+    expect(clear.disabled).toBe(false);
+    expect(reset.textContent).toContain('Reset view');
+    expect(reset.disabled).toBe(false);
+
     // Scope prose is disclosed with the secondary controls instead of crowding the feed.
     const guidance = panel.querySelector('.controls-note');
     expect(guidance).not.toBeNull();
     expect(guidance?.textContent?.trim().length).toBeGreaterThan(0);
 
-    const reset = panel.querySelector('.reset-filters-button') as HTMLButtonElement;
     reset.focus();
     reset.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
     fixture.detectChanges();
@@ -1261,6 +1692,125 @@ describe('Scenes page server-owned discovery rules', () => {
     expect(panel.hidden).toBe(true);
     expect(toggle.getAttribute('aria-expanded')).toBe('false');
     expect(document.activeElement).toBe(toggle);
+  });
+
+  it('clears refinements without losing the source and order, then Reset view restores the defaults', async () => {
+    const { fixture, component, discoverService, navigateSpy } = await renderPage({
+      query: {
+        source: 'STASHDB',
+        sort: 'TITLE',
+        dir: 'ASC',
+        fav: 'ALL',
+        mode: 'AND',
+        tags: 'tag-1',
+        tagNames: 'One',
+        studios: 'studio-1',
+        studioNames: 'Studio One',
+        performers: 'p-1',
+        performerNames: JSON.stringify(['Performer One']),
+        performerMode: 'AND',
+      },
+    });
+    discoverService.getScenesFeed.mockClear();
+    navigateSpy.mockClear();
+
+    const toggle = fixture.nativeElement.querySelector(
+      '[data-testid="scenes-filters-toggle"]',
+    ) as HTMLButtonElement;
+    toggle.click();
+    fixture.detectChanges();
+
+    const clear = fixture.nativeElement.querySelector(
+      '.clear-refinements-button',
+    ) as HTMLButtonElement;
+    expect(clear.disabled).toBe(false);
+    clear.click();
+    fixture.detectChanges();
+    await fixture.whenStable();
+    fixture.detectChanges();
+
+    expect(component.selectedSource()).toBe('STASHDB');
+    expect(component.selectedSort()).toBe('TITLE');
+    expect(component.selectedDirection()).toBe('ASC');
+    expect(component.selectedFavorites()).toBe('NONE');
+    expect(component.selectedPerformers()).toEqual([]);
+    expect(component.selectedStudios()).toEqual([]);
+    expect(component.selectedTags()).toEqual([]);
+    expect(component.selectedPerformerMode()).toBe('OR');
+    expect(component.selectedTagMode()).toBe('OR');
+    expect(component.hasActiveRefinements()).toBe(false);
+    expect(discoverService.getScenesFeed).toHaveBeenCalledTimes(1);
+    expect(discoverService.getScenesFeed).toHaveBeenLastCalledWith(
+      1,
+      24,
+      'TITLE',
+      'ASC',
+      [],
+      'OR',
+      undefined,
+      [],
+      [],
+      'OR',
+      'STASHDB',
+    );
+    expect(navigateSpy).toHaveBeenCalledTimes(1);
+
+    const reset = fixture.nativeElement.querySelector('.reset-filters-button') as HTMLButtonElement;
+    expect(reset.disabled).toBe(false);
+    reset.click();
+    fixture.detectChanges();
+    await fixture.whenStable();
+    fixture.detectChanges();
+
+    expect(component.selectedSource()).toBe('ALL');
+    expect(component.selectedSort()).toBe('DATE');
+    expect(component.selectedDirection()).toBe('DESC');
+    expect(discoverService.getScenesFeed).toHaveBeenCalledTimes(2);
+    expect(discoverService.getScenesFeed.mock.lastCall?.slice(0, 4)).toEqual([
+      1,
+      24,
+      'DATE',
+      'DESC',
+    ]);
+  });
+
+  it('shows match-mode controls only when the scope offers more than one supported value', async () => {
+    const wide = await renderPage({ query: { source: 'STASHDB', sort: 'DATE' } });
+    (
+      wide.fixture.nativeElement.querySelector(
+        '[data-testid="scenes-filters-toggle"]',
+      ) as HTMLButtonElement
+    ).click();
+    wide.fixture.detectChanges();
+    expect(wide.fixture.nativeElement.querySelector('#scenes-performer-mode')).not.toBeNull();
+    expect(wide.fixture.nativeElement.querySelector('#scenes-tag-mode')).not.toBeNull();
+
+    TestBed.resetTestingModule();
+
+    const capabilities = readyCapabilities();
+    const choice = capabilities.surfaces.SCENES.choices.find(
+      (entry) => entry.source === 'STASHDB' && entry.sort === 'DATE' && entry.supported,
+    );
+    expect(choice).toBeDefined();
+    choice!.filters.performerModes = ['OR'];
+    choice!.filters.tagModes = ['OR'];
+
+    const narrow = await renderPage({
+      query: { source: 'STASHDB', sort: 'DATE' },
+      routeState: { status: 'ready', capabilities },
+    });
+    (
+      narrow.fixture.nativeElement.querySelector(
+        '[data-testid="scenes-filters-toggle"]',
+      ) as HTMLButtonElement
+    ).click();
+    narrow.fixture.detectChanges();
+
+    // One supported value needs no chooser; the constrained arrays stay intact.
+    expect(narrow.fixture.nativeElement.querySelector('#scenes-performer-mode')).toBeNull();
+    expect(narrow.fixture.nativeElement.querySelector('#scenes-tag-mode')).toBeNull();
+    expect(choice!.filters.performerModes).toEqual(['OR']);
+    expect(choice!.filters.tagModes).toEqual(['OR']);
   });
 
   it('bounds the body-appended studio and tag overlays so an extreme option cannot widen the layout', async () => {

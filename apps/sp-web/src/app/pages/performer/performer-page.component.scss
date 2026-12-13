@@ -251,15 +251,121 @@ main > button {
 
 .controls-row {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 9.5rem), 1fr));
   gap: 0.55rem;
+  align-items: end;
+  min-width: 0;
 }
 
 .toggle-label {
   display: inline-flex;
   align-items: center;
   gap: 0.45rem;
+  min-height: var(--app-control-height, 2.5rem);
   font-size: 0.84rem;
+}
+
+.sort-static {
+  display: flex;
+  align-items: center;
+  min-height: var(--app-control-height, 2.5rem);
+  padding: 0 0.55rem;
+  border-radius: var(--app-control-radius, 7px);
+  border: 1px solid var(--app-control-border, var(--border-strong));
+  background: var(--app-control-bg, var(--surface-elevated));
+  color: var(--text-primary);
+  font-size: 0.84rem;
+  overflow-wrap: anywhere;
+}
+
+.filters-toggle {
+  min-height: var(--app-control-height, 2.5rem);
+  max-width: 100%;
+  padding: 0 0.55rem;
+  border-radius: 999px;
+  border: 1px solid var(--button-border);
+  background: var(--button-bg);
+  color: var(--button-text);
+  font: inherit;
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.3rem;
+  white-space: nowrap;
+  cursor: pointer;
+  align-self: end;
+}
+
+.filters-toggle[aria-expanded='true'] {
+  border-color: var(--tone-info-border);
+  background: var(--tone-info-background);
+  color: var(--tone-info-text);
+}
+
+.filters-toggle i.open {
+  transform: rotate(180deg);
+}
+
+.filters-panel {
+  display: grid;
+  gap: 0.5rem;
+  min-width: 0;
+  margin-top: 0.55rem;
+  padding: 0.45rem;
+  border-radius: 8px;
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-2);
+}
+
+.filters-panel[hidden] {
+  display: none;
+}
+
+.filters-panel-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 0.35rem;
+}
+
+.filters-panel .controls-note {
+  padding: 0.35rem 0.45rem;
+  border-radius: 6px;
+  background: var(--surface-1);
+  color: var(--text-muted);
+  font-size: 0.78rem;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.clear-refinements-button,
+.reset-filters-button {
+  min-height: 2.25rem;
+  padding: 0.32rem 0.6rem;
+  border-radius: 999px;
+  border: 1px solid var(--button-border);
+  background: var(--button-bg);
+  color: var(--button-text);
+  font: inherit;
+  font-size: 0.72rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.clear-refinements-button:disabled,
+.reset-filters-button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.filters-toggle:focus-visible,
+.clear-refinements-button:focus-visible,
+.reset-filters-button:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
 }
 
 .filter-grid {
@@ -370,6 +476,20 @@ main > button {
 
   .grid {
     grid-template-columns: 1fr;
+  }
+}
+
+// 44px touch targets for the page controls on compact and coarse-pointer layouts.
+@media (max-width: 900px), (pointer: coarse) {
+  .controls-shell {
+    --app-control-height: 2.75rem;
+  }
+
+  .filters-toggle,
+  .clear-refinements-button,
+  .reset-filters-button,
+  .discovery-chip {
+    min-height: 2.75rem;
   }
 }
 

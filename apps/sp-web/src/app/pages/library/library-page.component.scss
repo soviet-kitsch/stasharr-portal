@@ -10,6 +10,13 @@
   --library-group-divider: color-mix(in srgb, var(--border-strong) 46%, transparent);
 }
 
+// Keep the compact toolbar high on the page so the first result clears the
+// fixed mobile navigation without scrolling.
+main.app-page-shell {
+  --app-page-padding-start: 0.6rem;
+  --app-page-padding-end: 1.2rem;
+}
+
 h1,
 h2,
 p {
@@ -20,13 +27,41 @@ a {
   color: inherit;
 }
 
+.page-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.1rem 0.6rem;
+  min-width: 0;
+}
+
+.page-head h1 {
+  font-size: clamp(1.3rem, 1.1rem + 0.5vw, 1.6rem);
+  line-height: 1.15;
+  letter-spacing: -0.01em;
+}
+
 .state {
   margin-top: 1rem;
   color: var(--text-muted);
 }
 
+.page-head .state {
+  margin-top: 0;
+  font-size: 0.84rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.eyebrow {
+  font-size: 0.68rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
 .page-alert {
-  margin-top: 0.9rem;
+  margin-top: 0.7rem;
   --app-alert-padding: 0.75rem 0.85rem;
   --app-alert-radius: 10px;
 }
@@ -38,118 +73,202 @@ a {
 }
 
 .controls-shell {
-  margin-top: 0.9rem;
-  --app-section-padding: 0.7rem;
-  --app-section-gap: 0.55rem;
+  margin-top: 0.45rem;
+  --app-section-padding: 0.4rem;
+  --app-section-gap: 0.4rem;
   --app-section-radius: 10px;
 }
 
-.controls-row {
+.control-row {
   display: grid;
-  grid-template-columns: repeat(12, minmax(0, 1fr));
-  gap: 0.6rem;
-  align-items: start;
-}
-
-.control-field--source,
-.control-field--sort {
-  grid-column: span 3;
-}
-
-.control-field--query {
-  grid-column: span 6;
-}
-
-.controls-secondary {
-  display: grid;
-  grid-template-columns: repeat(12, minmax(0, 1fr));
-  gap: 0.6rem;
-  align-items: start;
-}
-
-.controls-secondary[hidden] {
-  display: none;
-}
-
-.control-field--studio,
-.control-field--tag {
-  grid-column: span 4;
-}
-
-.control-field--favorites {
-  grid-column: span 4;
-}
-
-.tag-input-row {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 8.5rem);
-  gap: 0.35rem;
+  // Source, Search, Order + direction, the visible Stash Favorites control and
+  // the Filters disclosure all fit on one desktop row.
+  grid-template-columns:
+    minmax(0, 0.9fr) minmax(0, 1.6fr) minmax(11rem, 1.1fr) minmax(9rem, 0.9fr)
+    auto;
+  gap: 0.4rem;
+  align-items: end;
   min-width: 0;
 }
 
-.tag-input-row > * {
+.control-field {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0.18rem;
   min-width: 0;
 }
 
-.sort-direction-toggle,
-.reset-filters-button,
-.filters-toggle,
-.filter-toggle,
-.filter-chip,
-.retry-button {
-  font: inherit;
+.control-field > * {
+  min-width: 0;
 }
 
-.filters-toggle,
-.reset-filters-button,
-.filter-toggle {
-  padding: 0.38rem 0.68rem;
+.control-field > .app-control-label {
+  font-size: 0.66rem;
+  letter-spacing: 0.05em;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.sort-with-direction {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 0.25rem;
+  align-items: center;
+  min-width: 0;
+}
+
+.favorites-toggle,
+.filters-toggle {
+  min-height: var(--app-control-height, 2.5rem);
+  padding: 0 0.55rem;
   border-radius: 999px;
   border: 1px solid var(--button-border);
   background: var(--button-bg);
   color: var(--button-text);
-  font-size: 0.74rem;
+  font: inherit;
+  font-size: 0.72rem;
   font-weight: 700;
   letter-spacing: 0.02em;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.3rem;
+  white-space: nowrap;
   cursor: pointer;
 }
 
-.filters-toggle {
-  display: inline-flex;
+.favorites-toggle {
+  width: 100%;
+  justify-content: space-between;
+}
+
+.favorites-toggle-label {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  text-align: start;
+}
+
+.favorites-toggle[aria-expanded='true'],
+.filters-toggle[aria-expanded='true'] {
+  border-color: var(--library-accent-border);
+  background: var(--library-accent-bg);
+  color: var(--library-accent-text);
+}
+
+.favorites-toggle i.open,
+.filters-toggle i.open {
+  transform: rotate(180deg);
+}
+
+.favorites-panel,
+.filters-panel {
+  display: grid;
+  gap: 0.45rem;
+  padding: 0.45rem;
+  border-radius: 8px;
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-2);
+  min-width: 0;
+}
+
+.filters-panel[hidden] {
+  display: none;
+}
+
+.favorites-panel-head,
+.filters-panel-head {
+  display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 0.25rem;
+  gap: 0.35rem 0.6rem;
+  min-width: 0;
+}
+
+.filters-panel-head {
+  justify-content: flex-end;
+}
+
+.favorites-selected {
+  margin-inline-end: auto;
+  font-size: 0.74rem;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.favorites-note,
+.controls-note {
+  font-size: 0.78rem;
+  line-height: 1.35;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+.favorites-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  min-width: 0;
 }
 
 .filter-toggle {
-  min-height: 2.5rem;
+  min-height: 2.25rem;
+  padding: 0.34rem 0.6rem;
+  border-radius: 999px;
+  border: 1px solid var(--button-border);
+  background: var(--button-bg);
+  color: var(--button-text);
+  font: inherit;
+  font-size: 0.74rem;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  cursor: pointer;
 }
 
-.filters-toggle[aria-expanded='true'],
 .filter-toggle.is-active {
   border-color: var(--library-accent-border);
   background: var(--library-accent-bg);
   color: var(--library-accent-text);
 }
 
-.filters-count {
-  color: inherit;
+.clear-refinements-button,
+.reset-filters-button {
+  min-height: 2.25rem;
+  padding: 0.32rem 0.6rem;
+  border-radius: 999px;
+  border: 1px solid var(--button-border);
+  background: var(--button-bg);
+  color: var(--button-text);
+  font: inherit;
+  font-size: 0.72rem;
   font-weight: 700;
+  cursor: pointer;
 }
 
-.local-favorites-toggles {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.45rem;
-}
-
+.clear-refinements-button:disabled,
 .reset-filters-button:disabled {
   opacity: 0.5;
   cursor: default;
 }
 
-.controls-note {
-  font-size: 0.8rem;
-  color: var(--text-muted);
+.filters-row {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr));
+  gap: 0.5rem;
+  align-items: start;
+  min-width: 0;
+}
+
+.tag-input-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 7.5rem);
+  gap: 0.35rem;
+  min-width: 0;
+}
+
+.tag-input-row > * {
+  min-width: 0;
 }
 
 .active-filters {
@@ -185,6 +304,7 @@ a {
   gap: 0.35rem;
   max-width: 100%;
   padding: 0.28rem 0.58rem;
+  font: inherit;
   font-size: 0.78rem;
   line-height: 1.35;
   text-align: start;
@@ -217,7 +337,7 @@ a {
 }
 
 .state-shell {
-  margin-top: 0.9rem;
+  margin-top: 0.7rem;
   --app-state-padding: 1rem;
   --app-state-radius: 10px;
   --app-state-gap: 0.65rem;
@@ -258,20 +378,20 @@ a {
 }
 
 .result-group {
-  margin-top: 1rem;
+  margin-top: 0.8rem;
   min-width: 0;
 }
 
 .result-group + .result-group {
-  margin-top: 1.35rem;
-  padding-top: 1.1rem;
+  margin-top: 1.2rem;
+  padding-top: 1rem;
   border-top: 1px solid var(--library-group-divider);
 }
 
 .group-header {
   display: grid;
   gap: 0.18rem;
-  margin-bottom: 0.65rem;
+  margin-bottom: 0.55rem;
   min-width: 0;
 }
 
@@ -395,8 +515,10 @@ a {
   margin-top: 0.5rem;
 }
 
-.reset-filters-button:focus-visible,
+.favorites-toggle:focus-visible,
 .filters-toggle:focus-visible,
+.clear-refinements-button:focus-visible,
+.reset-filters-button:focus-visible,
 .filter-toggle:focus-visible,
 .filter-chip:focus-visible,
 .primary-link:focus-visible,
@@ -406,42 +528,42 @@ a {
   outline-offset: 2px;
 }
 
-@media (max-width: 1180px) {
-  .control-field--studio,
-  .control-field--tag {
-    grid-column: span 6;
-  }
-
-  .control-field--favorites {
-    grid-column: 1 / -1;
-  }
-}
-
 @media (max-width: 900px) {
-  .controls-row {
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1.22fr);
-  }
-
-  .control-field--source {
-    grid-column: 1;
-  }
-
-  .control-field--sort {
-    grid-column: 2;
+  // Two compact bands: Search, then Source + Order, then Favorites + Filters.
+  .control-row {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
   .control-field--query {
     grid-column: 1 / -1;
+    grid-row: 1;
   }
 
-  .controls-secondary {
-    grid-template-columns: minmax(0, 1fr);
+  .control-field--source {
+    grid-column: 1;
+    grid-row: 2;
   }
 
-  .control-field--studio,
-  .control-field--tag,
+  .control-field--sort {
+    grid-column: 2;
+    grid-row: 2;
+  }
+
   .control-field--favorites {
-    grid-column: 1 / -1;
+    grid-column: 1;
+    grid-row: 3;
+  }
+
+  .filters-toggle {
+    grid-column: 2;
+    grid-row: 3;
+    align-self: end;
+    justify-self: stretch;
+  }
+
+  .filters-row {
+    grid-template-columns: 1fr;
+    gap: 0.45rem;
   }
 
   .tag-input-row {
@@ -449,15 +571,18 @@ a {
   }
 }
 
+// 44px touch targets for the page controls on compact and coarse-pointer layouts.
 @media (max-width: 900px), (pointer: coarse) {
   .controls-shell {
     --app-control-height: 2.75rem;
   }
 
-  .reset-filters-button,
+  .favorites-toggle,
   .filters-toggle,
   .filter-toggle,
   .filter-chip,
+  .clear-refinements-button,
+  .reset-filters-button,
   .retry-button,
   .primary-link,
   .secondary-link {
@@ -479,13 +604,13 @@ a {
   }
 }
 
-@media (max-width: 379px) {
-  .controls-row {
-    grid-template-columns: 1fr;
+@media (max-width: 359px) {
+  .sort-with-direction {
+    grid-template-columns: minmax(0, 1fr);
+    row-gap: 0.25rem;
   }
 
-  .control-field--source,
-  .control-field--sort {
-    grid-column: 1 / -1;
+  .sort-direction-toggle {
+    justify-self: start;
   }
 }

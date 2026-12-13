@@ -17,25 +17,19 @@ import {
   computed,
   DestroyRef,
   ElementRef,
+  Injector,
   OnDestroy,
   OnInit,
   ViewChild,
+  afterNextRender,
   inject,
   signal,
 } from '@angular/core';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { FormsModule } from '@angular/forms';
 import { ActivatedRoute, Router, RouterLink } from '@angular/router';
-import {
-  Subject,
-  Subscription,
-  debounceTime,
-  distinctUntilChanged,
-  finalize,
-  takeUntil,
-} from 'rxjs';
+import { Subject, Subscription, debounceTime, finalize, map, takeUntil } from 'rxjs';
 import { ButtonDirective } from 'primeng/button';
-import { InputText } from 'primeng/inputtext';
 import { Message } from 'primeng/message';
 import { ProgressSpinner } from 'primeng/progressspinner';
 import { Select } from 'primeng/select';
@@ -53,6 +47,7 @@ import {
   StudioFavoriteComponent,
 } from '../../shared/studio-favorite/studio-favorite.component';
 import {
+  discoveryFilterBounds,
   discoverySelectionNotice,
   discoverySortChoices,
   discoverySourceChoices,
@@ -70,7 +65,6 @@ import type { DiscoveryCapabilitySource } from '../../core/discovery/discovery-c
   imports: [
     RouterLink,
     FormsModule,
-    InputText,
     Message,
     ProgressSpinner,
     Select,
@@ -101,6 +95,8 @@ export class StudiosPageComponent implements OnInit, AfterViewInit, OnDestroy {
   private readonly router = inject(Router);
   private readonly route = inject(ActivatedRoute);
   private readonly destroyRef = inject(DestroyRef);
+  private readonly host = inject(ElementRef) as ElementRef<HTMLElement>;
+  private readonly injector = inject(Injector);
   private readonly pagination = new FeedPaginationPolicy();
   private readonly discovery = readDiscoverySurface(this.route.snapshot?.data);
   private readonly feedReset = new Subject<void>();
@@ -122,6 +118,8 @@ export class StudiosPageComponent implements OnInit, AfterViewInit, OnDestroy {
   private sentinelIntersecting = false;
   private feedVersion = 0;
   private hasHydratedFromUrl = false;
+  /** Last name term that already triggered a feed reload (null = unknown). */
+  private lastQueryReload: string | null = null;
   private destroyed = false;
 
   @ViewChild('loadMoreSentinel')
@@ -189,6 +187,33 @@ export class StudiosPageComponent implements OnInit, AfterViewInit, OnDestroy {
     }
     return discoverySourceOptions(this.setupStatusStore.status(), this.selectedSource());
   });
+  private readonly filterBounds = computed(() =>
+    discoveryFilterBounds(
+      this.capabilities,
+      'STUDIOS',
+      this.selectedSource() as DiscoveryCapabilitySource,
+      this.selectedSort(),
+    ),
+  );
+  protected readonly favoritesFilterAvailable = computed(
+    () => this.filterBounds()?.favorites.includes('STUDIO') !== false,
+  );
+  protected readonly scopeNotice = computed((): DiscoveryNotice | null => {
+    if (!this.capabilities) {
+      return null;
+    }
+    if (!this.favoritesFilterAvailable() && this.favoritesOnly()) {
+      return {
+        message: `${this.sourceLabel()} studio lists have no favourites filter. Turn off favourites only or choose another source.`,
+        actionLabel: 'Turn off favourites only',
+        actionQueryParams: { fav: null },
+      };
+    }
+    return null;
+  });
+  protected readonly hasActiveRefinements = computed(() => this.favoritesOnly());
+  /** One supported order needs a static label, not a one-option picker. */
+  protected readonly sortPickerAvailable = computed(() => this.studioSortOptions().length > 1);
 
   protected studioSortOptions() {
     const capabilityOptions = discoverySortChoices(
@@ -279,6 +304,26 @@ export class StudiosPageComponent implements OnInit, AfterViewInit, OnDestroy {
 
   protected removeNameFilter(): void {
     this.onNameFilterChanged('');
+  }
+
+  protected clearSourceFilter(trigger?: HTMLButtonElement): void {
+    this.focusAfterChipRemoval(trigger);
+    this.removeSourceFilter();
+  }
+
+  protected clearNameFilter(trigger?: HTMLButtonElement): void {
+    this.focusAfterChipRemoval(trigger);
+    this.removeNameFilter();
+  }
+
+  protected clearSortFilter(trigger?: HTMLButtonElement): void {
+    this.focusAfterChipRemoval(trigger);
+    this.removeSortFilter();
+  }
+
+  protected clearFavoritesFilter(trigger?: HTMLButtonElement): void {
+    this.focusAfterChipRemoval(trigger);
+    this.removeFavoritesFilter();
   }
 
   protected onSourceChanged(value: string): void {
@@ -415,6 +460,40 @@ export class StudiosPageComponent implements OnInit, AfterViewInit, OnDestroy {
     this.resetFeedAndReload();
   }
 
+  protected hasActiveFilters(): boolean {
+    return (
+      this.nameFilter().trim().length > 0 ||
+      this.selectedSort() !== StudiosPageComponent.DEFAULT_SORT ||
+      this.selectedDirection() !== StudiosPageComponent.DEFAULT_DIRECTION ||
+      this.favoritesOnly() ||
+      this.selectedSource() !== this.defaultSourceValue()
+    );
+  }
+
+  protected resetFilters(): void {
+    if (!this.hasActiveFilters()) return;
+    const effective = this.resolveFilters('ALL', StudiosPageComponent.DEFAULT_SORT);
+    this.nameFilter.set('');
+    this.selectedSource.set(effective.source);
+    this.selectedSort.set(effective.sort);
+    this.selectedDirection.set(StudiosPageComponent.DEFAULT_DIRECTION);
+    this.resetSecondaryFilters();
+    this.syncUrlWithCurrentFilters(false);
+    this.resetFeedAndReload();
+  }
+
+  /** Clear the favourites refinement; the name, source and order stay. */
+  protected clearRefinements(): void {
+    if (!this.hasActiveRefinements()) return;
+    this.resetSecondaryFilters();
+    this.syncUrlWithCurrentFilters(false);
+    this.resetFeedAndReload();
+  }
+
+  private resetSecondaryFilters(): void {
+    this.favoritesOnly.set(false);
+  }
+
   protected studioInitial(name: string): string {
     const trimmed = name.trim();
     return trimmed.length > 0 ? trimmed[0]!.toUpperCase() : '?';
@@ -448,7 +527,13 @@ export class StudiosPageComponent implements OnInit, AfterViewInit, OnDestroy {
   }
 
   private loadNextPage(): void {
-    if (this.destroyed || this.feedUnavailable() || this.inFlight() || !this.hasMore()) {
+    if (
+      this.destroyed ||
+      this.feedUnavailable() ||
+      this.scopeNotice() !== null ||
+      this.inFlight() ||
+      !this.hasMore()
+    ) {
       return;
     }
 
@@ -471,7 +556,7 @@ export class StudiosPageComponent implements OnInit, AfterViewInit, OnDestroy {
         name: this.normalizedNameFilter(),
         sort: this.selectedSort(),
         direction: this.selectedDirection(),
-        favoritesOnly: this.favoritesOnly(),
+        favoritesOnly: this.favoritesFilterAvailable() ? this.favoritesOnly() : false,
         source: this.selectedSource(),
       })
       .pipe(
@@ -702,7 +787,7 @@ export class StudiosPageComponent implements OnInit, AfterViewInit, OnDestroy {
   }
 
   private restoreSavedFeed(): boolean {
-    if (this.feedUnavailable()) return false;
+    if (this.feedUnavailable() || this.scopeNotice() !== null) return false;
     const saved = this.feedMemory.restore();
     if (!saved) {
       return false;
@@ -717,10 +802,12 @@ export class StudiosPageComponent implements OnInit, AfterViewInit, OnDestroy {
     this.limited.set(saved.limited ?? false);
     this.hasMore.set(saved.hasMore);
     this.loadMorePaused.set(false);
+    this.lastQueryReload = this.nameFilter().trim();
     return true;
   }
 
   private resetFeedAndReload(): void {
+    this.lastQueryReload = this.nameFilter().trim();
     this.feedVersion += 1;
     this.pagination.reset();
     this.feedReset.next();
@@ -745,10 +832,46 @@ export class StudiosPageComponent implements OnInit, AfterViewInit, OnDestroy {
 
   private setupNameFilterDebounce(): void {
     this.nameFilterSubscription = this.nameFilterTerms
-      .pipe(debounceTime(StudiosPageComponent.NAME_FILTER_DEBOUNCE_MS), distinctUntilChanged())
-      .subscribe(() => {
+      .pipe(
+        map((value) => value.trim()),
+        debounceTime(StudiosPageComponent.NAME_FILTER_DEBOUNCE_MS),
+      )
+      .subscribe((normalized) => {
+        // A reset or Back can replace the feed while a debounce is pending.
+        if (normalized !== this.nameFilter().trim() || normalized === this.lastQueryReload) {
+          return;
+        }
         this.resetFeedAndReload();
       });
+  }
+
+  private focusAfterChipRemoval(trigger: HTMLButtonElement | undefined): void {
+    if (!trigger) {
+      return;
+    }
+
+    const chips = Array.from(
+      this.host.nativeElement.querySelectorAll<HTMLButtonElement>('.filter-chip'),
+    );
+    const index = chips.indexOf(trigger);
+
+    afterNextRender(
+      () => {
+        const ownerDocument = trigger.ownerDocument;
+        const active = ownerDocument.activeElement;
+        if (active !== ownerDocument.body && active !== trigger) {
+          return;
+        }
+
+        const remaining =
+          this.host.nativeElement.querySelectorAll<HTMLButtonElement>('.filter-chip');
+        (
+          remaining[Math.min(Math.max(index, 0), remaining.length - 1)] ??
+          this.host.nativeElement.querySelector<HTMLElement>('#studios-query')
+        )?.focus();
+      },
+      { injector: this.injector },
+    );
   }
 
   private setupIntersectionObserver(): void {

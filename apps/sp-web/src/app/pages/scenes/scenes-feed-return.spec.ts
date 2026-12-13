@@ -1,9 +1,9 @@
-import { ViewportScroller } from '@angular/common';
+import { Location, ViewportScroller } from '@angular/common';
 import { Component, signal } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
-import { Router, provideRouter, withInMemoryScrolling } from '@angular/router';
+import { NavigationEnd, Router, provideRouter, withInMemoryScrolling } from '@angular/router';
 import { RouterTestingHarness } from '@angular/router/testing';
-import { of } from 'rxjs';
+import { filter, firstValueFrom, of } from 'rxjs';
 import { DiscoverService } from '../../core/api/discover.service';
 import { RuntimeHealthService } from '../../core/api/runtime-health.service';
 import { SetupStatusStore } from '../../core/api/setup-status.store';
@@ -128,5 +128,136 @@ describe('Scenes feed return navigation', () => {
     await harness.navigateByUrl('/detail');
     await harness.navigateByUrl(url);
     expect(api.getScenesFeed).toHaveBeenCalledTimes(4);
+  });
+
+  it('keeps ordinary sort and direction on Back while a merged ranked shortcut stays highest-first', async () => {
+    const api = {
+      getScenesFeed: vi.fn(
+        (
+          page: number,
+          _perPage: number,
+          _sort?: string,
+          _direction?: string,
+          _tagIds?: string[],
+          _tagMode?: string,
+          _favorites?: string,
+          _studioIds?: string[],
+          _performerIds?: string[],
+          _performerMode?: string,
+          _source?: string,
+        ) =>
+          of({
+            total: 60,
+            page,
+            perPage: 24,
+            hasMore: false,
+            items: [
+              {
+                id: `scene-${page}`,
+                title: `Scene ${page}`,
+                description: null,
+                imageUrl: null,
+                cardImageUrl: null,
+                studioId: 'studio-1',
+                studio: 'Example studio',
+                studioImageUrl: null,
+                releaseDate: null,
+                duration: null,
+                type: 'SCENE',
+                source: 'TPDB',
+                status: { state: 'NOT_REQUESTED' },
+                requestable: true,
+              },
+            ],
+          }),
+      ),
+      searchSceneTags: vi.fn(() => of([])),
+      searchPerformerStudios: vi.fn(() => of([])),
+    };
+    TestBed.configureTestingModule({
+      providers: [
+        provideRouter(
+          [
+            { path: 'scenes', component: ScenesPageComponent },
+            { path: 'detail', component: DetailFixture },
+          ],
+          withInMemoryScrolling({ scrollPositionRestoration: 'top' }),
+        ),
+        { provide: DiscoverService, useValue: api },
+        {
+          provide: RuntimeHealthService,
+          useValue: { ensureStarted: vi.fn(), status: signal(null) },
+        },
+        {
+          provide: SetupStatusStore,
+          useValue: {
+            status: signal({
+              setupComplete: true,
+              required: { stash: true, catalog: true, whisparr: true },
+              catalogProvider: 'STASHDB',
+            }),
+          },
+        },
+        {
+          provide: AppNotificationsService,
+          useValue: { success: vi.fn(), error: vi.fn(), info: vi.fn() },
+        },
+        {
+          provide: ViewportScroller,
+          useValue: {
+            getScrollPosition: () => [0, 0],
+            scrollToPosition: vi.fn(),
+            scrollToAnchor: vi.fn(),
+            setHistoryScrollRestoration: vi.fn(),
+            setOffset: vi.fn(),
+          },
+        },
+      ],
+    });
+    const router = TestBed.inject(Router);
+    router.setUpLocationChangeListener();
+    const harness = await RouterTestingHarness.create();
+    const component = () => harness.routeDebugElement?.componentInstance as any;
+
+    await harness.navigateByUrl('/scenes?sort=TITLE&dir=ASC', ScenesPageComponent);
+    await harness.fixture.whenStable();
+    expect(api.getScenesFeed).toHaveBeenCalledTimes(1);
+    expect(api.getScenesFeed.mock.lastCall?.slice(2, 4)).toEqual(['TITLE', 'ASC']);
+
+    await harness.navigateByUrl('/scenes?source=TPDB&sort=TRENDING&dir=ASC');
+    await harness.fixture.whenStable();
+    harness.detectChanges();
+
+    expect(api.getScenesFeed).toHaveBeenCalledTimes(2);
+    expect(api.getScenesFeed.mock.lastCall?.slice(2, 4)).toEqual(['TRENDING', 'DESC']);
+    expect(api.getScenesFeed.mock.lastCall?.[10]).toBe('TPDB');
+    // The legacy contract treats Trending as the default sort, so the URL
+    // keeps only the source and drops the meaningless direction.
+    expect(router.parseUrl(router.url).queryParams).toMatchObject({ source: 'TPDB' });
+    expect(router.parseUrl(router.url).queryParams['dir']).toBeUndefined();
+    expect(component().selectedDirection()).toBe('DESC');
+    expect(
+      harness.routeNativeElement?.querySelector('[data-testid="scenes-sort-direction"]'),
+    ).toBeNull();
+
+    const backDone = firstValueFrom(
+      router.events.pipe(filter((event): event is NavigationEnd => event instanceof NavigationEnd)),
+    );
+    TestBed.inject(Location).back();
+    await backDone;
+    await harness.fixture.whenStable();
+    harness.detectChanges();
+
+    expect(router.parseUrl(router.url).queryParams).toMatchObject({
+      sort: 'TITLE',
+      dir: 'ASC',
+    });
+    expect(component().selectedSort()).toBe('TITLE');
+    expect(component().selectedDirection()).toBe('ASC');
+    expect(api.getScenesFeed).toHaveBeenCalledTimes(3);
+    expect(api.getScenesFeed.mock.lastCall?.slice(2, 4)).toEqual(['TITLE', 'ASC']);
+    expect(
+      harness.routeNativeElement?.querySelector('[data-testid="scenes-sort-direction"]'),
+    ).not.toBeNull();
   });
 });

@@ -3,6 +3,10 @@
   min-height: 100dvh;
   color: var(--text-primary);
   font-family: var(--app-font-family);
+  // The fixed phone bottom navigation otherwise paints over a focused control
+  // and its ring when the browser scrolls it flush with the viewport edge.
+  // Reserve the painted bar height (~99.4px) plus slack.
+  --studio-focus-clearance: calc(var(--shell-mobile-nav-offset, 5.35rem) + 2rem);
 }
 
 h1,
@@ -337,9 +341,128 @@ ul {
 
 .controls-row {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 9.5rem), 1fr));
   gap: 0.6rem;
-  align-items: start;
+  align-items: end;
+  min-width: 0;
+}
+
+.sort-static {
+  display: flex;
+  align-items: center;
+  min-height: var(--app-control-height, 2.46rem);
+  padding: 0 0.55rem;
+  border-radius: var(--app-control-radius, 7px);
+  border: 1px solid var(--app-control-border, var(--border-strong));
+  background: var(--app-control-bg, var(--surface-elevated));
+  color: var(--text-primary);
+  font-size: 0.84rem;
+  overflow-wrap: anywhere;
+}
+
+.studio-context {
+  margin-top: 0.55rem;
+  color: var(--text-muted);
+  font-size: 0.82rem;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.studio-context strong {
+  color: var(--text-primary);
+}
+
+.filters-toggle {
+  min-height: var(--app-control-height, 2.46rem);
+  max-width: 100%;
+  padding: 0 0.55rem;
+  border-radius: 999px;
+  border: 1px solid var(--button-border);
+  background: var(--button-bg);
+  color: var(--button-text);
+  font: inherit;
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.3rem;
+  white-space: nowrap;
+  cursor: pointer;
+  align-self: end;
+}
+
+.filters-toggle[aria-expanded='true'] {
+  border-color: var(--tone-info-border);
+  background: var(--tone-info-background);
+  color: var(--tone-info-text);
+}
+
+.filters-toggle i.open {
+  transform: rotate(180deg);
+}
+
+.filters-panel {
+  display: grid;
+  gap: 0.5rem;
+  min-width: 0;
+  margin-top: 0.55rem;
+  padding: 0.45rem;
+  border-radius: 8px;
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-2);
+}
+
+.filters-panel[hidden] {
+  display: none;
+}
+
+.filters-panel-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 0.35rem;
+}
+
+.clear-refinements-button,
+.reset-filters-button {
+  min-height: 2.25rem;
+  padding: 0.32rem 0.6rem;
+  border-radius: 999px;
+  border: 1px solid var(--button-border);
+  background: var(--button-bg);
+  color: var(--button-text);
+  font: inherit;
+  font-size: 0.72rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.clear-refinements-button:disabled,
+.reset-filters-button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.studio-network-field {
+  display: grid;
+  gap: 0.2rem;
+  min-width: 0;
+}
+
+.control-note {
+  color: var(--text-muted);
+  font-size: 0.76rem;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.filters-toggle:focus-visible,
+.clear-refinements-button:focus-visible,
+.reset-filters-button:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
 }
 
 .performer-filter {
@@ -370,6 +493,33 @@ ul {
   display: grid;
   gap: 0.72rem;
   grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+}
+
+// Keep an extreme studio name inside the card: cap the attribution link as a
+// flex item and let its label ellipsize, so the source/status badges and the
+// footer action keep their space at every width.
+:host ::ng-deep .grid app-scene-card {
+  .studio-badge-link {
+    display: block;
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .text-badge {
+    display: block;
+    max-width: 100%;
+    min-width: 0;
+    line-height: var(--scene-card-text-badge-height);
+  }
+
+  .media-top-right {
+    flex: 0 0 auto;
+    min-width: 0;
+  }
+
+  .top-badge {
+    white-space: nowrap;
+  }
 }
 
 .load-sentinel {
@@ -419,8 +569,22 @@ ul {
   gap: 0.5rem;
   width: fit-content;
   min-height: 2.25rem;
-  margin-bottom: 0.35rem;
   cursor: pointer;
+}
+
+// 44px touch targets for the page controls on compact and coarse-pointer layouts.
+@media (max-width: 900px), (pointer: coarse) {
+  .controls-shell {
+    --app-control-height: 2.75rem;
+  }
+
+  .filters-toggle,
+  .clear-refinements-button,
+  .reset-filters-button,
+  .studio-network-toggle,
+  .discovery-chip {
+    min-height: 2.75rem;
+  }
 }
 
 .discovery-scope {
@@ -434,7 +598,7 @@ ul {
 .discovery-chip {
   max-inline-size: 100%;
   overflow-wrap: anywhere;
-  scroll-margin-block: 1rem 5rem;
+  scroll-margin-block: 1rem var(--studio-focus-clearance);
 }
 
 .discovery-link {
@@ -473,4 +637,19 @@ h1,
   min-width: 0;
   white-space: normal;
   overflow-wrap: anywhere;
+}
+
+// The fixed phone bottom navigation (actual painted height ~99.4px) otherwise
+// covers a focused control and its focus ring when real keyboard traversal
+// scrolls it flush with the viewport edge. Keep page-local scroll clearance for
+// every focusable, including the scene cards and their nested actions, and let
+// the last control scroll clear of the bar.
+@media (max-width: 720px) {
+  :host {
+    padding-block-end: 0.5rem;
+  }
+
+  :host ::ng-deep :is(a[href], button, input, select, textarea, summary, [tabindex]):focus {
+    scroll-margin-block: 1rem var(--studio-focus-clearance);
+  }
 }

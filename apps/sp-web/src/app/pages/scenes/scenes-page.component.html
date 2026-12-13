@@ -68,14 +68,15 @@
           panelStyleClass="app-overlay-panel"
         />
       </label>
-      <div class="control-field">
+      <div class="control-field sort-field">
         <span>Sort</span>
         <div class="sort-with-direction">
           <p-select
+            #sortSelect
             inputId="scenes-sort"
             [ngModel]="selectedSort()"
             (ngModelChange)="onSortChanged($event)"
-            [options]="sortOptions()"
+            [options]="sortControlOptions()"
             [placeholder]="sortLabel(selectedSort()) + ' (unavailable)'"
             ariaLabel="Sort scenes"
             optionLabel="label"
@@ -83,17 +84,34 @@
             [appendTo]="'body'"
             panelStyleClass="app-overlay-panel"
           />
-          <button
-            type="button"
-            class="sort-direction-toggle"
-            [attr.aria-label]="sortDirectionToggleLabel()"
-            [attr.title]="sortDirectionToggleLabel()"
-            (click)="toggleSortDirection()"
-          >
-            <i [class]="sortDirectionIconClass()" aria-hidden="true"></i>
-          </button>
+          @if (directionToggleAvailable()) {
+            <button
+              type="button"
+              class="sort-direction-toggle"
+              data-testid="scenes-sort-direction"
+              [attr.aria-label]="sortDirectionToggleLabel()"
+              [attr.title]="sortDirectionToggleLabel()"
+              (click)="toggleSortDirection()"
+            >
+              <i [class]="sortDirectionIconClass()" aria-hidden="true"></i>
+            </button>
+          }
         </div>
       </div>
+
+      <label class="control-field favorites-field">
+        <span>Catalog Favorites</span>
+        <p-select
+          inputId="scenes-favorites"
+          [ngModel]="selectedFavorites()"
+          (ngModelChange)="onFavoritesChanged($event)"
+          [options]="favoritesOptions()"
+          optionLabel="label"
+          optionValue="value"
+          [appendTo]="'body'"
+          panelStyleClass="app-overlay-panel"
+        />
+      </label>
 
       <button
         #filtersToggle
@@ -110,6 +128,42 @@
       </button>
     </div>
 
+    @if (trendingChooserOpen() && trendingChooserAvailable()) {
+      <div
+        #trendingChooser
+        class="trending-chooser"
+        data-testid="scenes-trending-chooser"
+        role="group"
+        aria-label="Choose one source for ranked Trending"
+        (keydown.escape)="onTrendingChooserEscape($event)"
+        (document:keydown.escape)="onTrendingChooserEscape($event)"
+      >
+        <div class="trending-chooser-head">
+          <span class="eyebrow">Ranked Trending</span>
+          <button type="button" class="state-link" (click)="cancelTrendingChooser()">Cancel</button>
+        </div>
+        <p class="trending-chooser-copy">
+          Choose one source. Each source ranks its own releases; there is no shared All Sources
+          score.
+        </p>
+        <div class="filter-pills">
+          @for (choice of eligibleTrendingChoices(); track choice.source) {
+            <button
+              type="button"
+              class="state-link trending-choice"
+              [attr.data-trending-choice]="choice.source"
+              (click)="chooseTrendingSource(choice.source)"
+            >
+              <span>{{ choice.label }}</span>
+              @if (choice.source === trendingDefaultSource()) {
+                <span class="trending-default">Default</span>
+              }
+            </button>
+          }
+        </div>
+      </div>
+    }
+
     <div
       id="scenes-filters-panel"
       class="filters-panel"
@@ -123,12 +177,21 @@
       <div class="filters-panel-head">
         <button
           type="button"
+          class="clear-refinements-button"
+          [disabled]="!hasActiveRefinements()"
+          title="Clear performers, studios, tags and favorites; keep the source and order"
+          (click)="clearRefinements()"
+        >
+          Clear refinements
+        </button>
+        <button
+          type="button"
           class="reset-filters-button"
           [disabled]="!hasActiveFilters()"
-          title="Clear filters and return to the default discovery view"
+          title="Reset the source, order and refinements to the default discovery view"
           (click)="resetFilters()"
         >
-          Clear Filters
+          Reset view
         </button>
       </div>
 
@@ -146,37 +209,25 @@
 
       <div class="filters-row">
         <label class="control-field">
-          <span>Catalog Favorites</span>
-          <p-select
-            inputId="scenes-favorites"
-            [ngModel]="selectedFavorites()"
-            (ngModelChange)="onFavoritesChanged($event)"
-            [options]="favoritesOptions()"
-            optionLabel="label"
-            optionValue="value"
-            [appendTo]="'body'"
-            panelStyleClass="app-overlay-panel"
-          />
-        </label>
-
-        <label class="control-field">
           <span>Performers in Scene</span>
           <app-performer-picker
             [source]="selectedSource()"
             [selected]="selectedPerformers()"
             (selectionChange)="onPerformersChanged($event)"
           />
-          <p-select
-            inputId="scenes-performer-mode"
-            ariaLabel="Performer match mode"
-            [ngModel]="selectedPerformerMode()"
-            (ngModelChange)="onPerformerModeChanged($event)"
-            [options]="performerMatchOptions()"
-            optionLabel="label"
-            optionValue="value"
-            [appendTo]="'body'"
-            panelStyleClass="app-overlay-panel"
-          />
+          @if (performerMatchOptions().length > 1) {
+            <p-select
+              inputId="scenes-performer-mode"
+              ariaLabel="Performer match mode"
+              [ngModel]="selectedPerformerMode()"
+              (ngModelChange)="onPerformerModeChanged($event)"
+              [options]="performerMatchOptions()"
+              optionLabel="label"
+              optionValue="value"
+              [appendTo]="'body'"
+              panelStyleClass="app-overlay-panel"
+            />
+          }
           <small>{{
             selectedPerformerMode() === 'AND'
               ? 'Scenes featuring every selected performer.'
@@ -249,17 +300,19 @@
                 placeholder="Select matching tags"
                 scrollHeight="16rem"
               />
-              <p-select
-                class="tag-mode-select"
-                inputId="scenes-tag-mode"
-                [ngModel]="selectedTagMode()"
-                (ngModelChange)="onTagMatchModeChanged($event)"
-                [options]="tagMatchOptions()"
-                optionLabel="label"
-                optionValue="value"
-                [appendTo]="'body'"
-                panelStyleClass="app-overlay-panel"
-              />
+              @if (tagMatchOptions().length > 1) {
+                <p-select
+                  class="tag-mode-select"
+                  inputId="scenes-tag-mode"
+                  [ngModel]="selectedTagMode()"
+                  (ngModelChange)="onTagMatchModeChanged($event)"
+                  [options]="tagMatchOptions()"
+                  optionLabel="label"
+                  optionValue="value"
+                  [appendTo]="'body'"
+                  panelStyleClass="app-overlay-panel"
+                />
+              }
             </div>
           </div>
         </label>
@@ -287,34 +340,6 @@
             <span class="filter-pill-close" aria-hidden="true">×</span>
           </button>
         }
-      </div>
-    }
-
-    @if (usingServerRules() && trendingChoices().length > 0) {
-      <div
-        class="trending-row"
-        role="group"
-        aria-label="Ranked Trending by source. Pick one source; each source ranks its own releases and there is no shared score."
-      >
-        <span class="trending-title">Ranked Trending</span>
-        <div class="trending-links">
-          @for (choice of trendingChoices(); track choice.source) {
-            <a
-              class="trending-link"
-              [class.active]="isActiveTrending(choice.source)"
-              [routerLink]="['/scenes']"
-              [queryParams]="{ source: choice.source, sort: 'TRENDING' }"
-              queryParamsHandling="merge"
-              [attr.aria-current]="isActiveTrending(choice.source) ? 'page' : null"
-              [attr.data-testid]="'scenes-trending-' + choice.source"
-            >
-              <span class="trending-link-label">{{ choice.label }}</span>
-              @if (choice.source === trendingDefaultSource()) {
-                <span class="trending-default">Default</span>
-              }
-            </a>
-          }
-        </div>
       </div>
     }
   </section>
@@ -349,11 +374,10 @@
       role="status"
     >
       <h2>This discovery scope is unavailable</h2>
-      <p class="app-state-copy">{{ reason }}</p>
+      <p class="app-state-copy">
+        {{ reason }} Nothing was broadened automatically; open the supported scope instead.
+      </p>
       @if (unsupportedFallback(); as fallback) {
-        <p class="app-state-copy">
-          Nothing was broadened automatically. Open the supported scope instead:
-        </p>
         <div class="state-actions app-action-row">
           <a
             class="state-link primary"

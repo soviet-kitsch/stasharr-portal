@@ -14,6 +14,36 @@ import { SetupStatusResponse } from '../../core/api/setup.types';
 import { AppNotificationsService } from '../../core/notifications/app-notifications.service';
 import { PerformersPageComponent } from './performers-page.component';
 
+const performersWithoutSecondaryFilters = (() => {
+  const ready = (readyDiscoveryData as Record<string, any>)[DISCOVERY_CAPABILITIES_ROUTE_DATA_KEY];
+  const capabilities = ready.capabilities;
+  const baseFilters = capabilities.surfaces.PERFORMERS.choices[0].filters;
+  return {
+    [DISCOVERY_CAPABILITIES_ROUTE_DATA_KEY]: {
+      status: 'ready',
+      capabilities: {
+        ...capabilities,
+        surfaces: {
+          ...capabilities.surfaces,
+          PERFORMERS: {
+            fallback: { source: 'ALL', sort: 'NAME' },
+            choices: [
+              {
+                source: 'ALL',
+                sort: 'NAME',
+                supported: true,
+                reason: null,
+                fallback: null,
+                filters: { ...baseFilters, studio: false, gender: false },
+              },
+            ],
+          },
+        },
+      },
+    },
+  };
+})();
+
 function feed(id = 'performer-1'): PerformerFeedResponse {
   return {
     total: 1,
@@ -337,6 +367,10 @@ describe('PerformersPageComponent discovery filters', () => {
     expect(fixture.nativeElement.textContent).toContain('Total performers: unknown');
     expect(fixture.nativeElement.textContent).toContain('Scenes: unknown');
     expect(fixture.nativeElement.textContent).toContain('Partial list');
+    // One supported order is a static label plus a working direction, never a
+    // one-option picker.
+    expect(fixture.nativeElement.querySelector('#performers-sort')).toBeNull();
+    expect(fixture.nativeElement.querySelector('.sort-static')?.textContent?.trim()).toBe('Name');
   });
 
   it('does not silently widen an unavailable TPDB studio-scoped directory', async () => {
@@ -373,4 +407,215 @@ describe('PerformersPageComponent discovery filters', () => {
       expect(fixture.nativeElement.textContent).toContain(state.message);
     },
   );
+
+  it('keeps source, search, static Name order with direction and one labelled favourites switch above results', async () => {
+    const { fixture, api } = await renderPage({}, { data: readyDiscoveryData });
+    const root = fixture.nativeElement as HTMLElement;
+
+    expect(root.querySelector('#performers-source')).toBeTruthy();
+    expect(root.querySelector('#performers-query')).toBeTruthy();
+    expect(root.querySelector('#performers-sort')).toBeNull();
+    expect(root.querySelector('.sort-static')?.textContent?.trim()).toBe('Name');
+    expect(root.querySelector('[data-testid="performers-sort-direction"]')).toBeTruthy();
+    expect(root.querySelector('#performers-favorites-only')).toBeTruthy();
+
+    const favoriteLabels = root.querySelectorAll('label[for="performers-favorites-only"]');
+    expect(favoriteLabels).toHaveLength(1);
+    expect(favoriteLabels[0]?.textContent?.trim()).toBe('Favorites only');
+
+    const filtersToggle = root.querySelector(
+      '[data-testid="performers-filters-toggle"]',
+    ) as HTMLButtonElement;
+    expect(filtersToggle.textContent).toContain('Filters (0)');
+    expect(
+      (root.querySelector('[data-testid="performers-filters-panel"]') as HTMLElement).hasAttribute(
+        'hidden',
+      ),
+    ).toBe(true);
+
+    (root.querySelector('[data-testid="performers-sort-direction"]') as HTMLButtonElement).click();
+    expect(api.getPerformersFeed.mock.lastCall?.[2]).toMatchObject({
+      sort: 'NAME',
+      direction: 'DESC',
+    });
+  });
+
+  it('folds studio and gender into Filters, counts active categories and closes on Escape with focus return', async () => {
+    const { fixture, component } = await renderPage({}, { data: readyDiscoveryData });
+    const root = fixture.nativeElement as HTMLElement;
+    const toggle = root.querySelector(
+      '[data-testid="performers-filters-toggle"]',
+    ) as HTMLButtonElement;
+    const panel = root.querySelector('[data-testid="performers-filters-panel"]') as HTMLElement;
+
+    expect(toggle.textContent).toContain('Filters (0)');
+    expect(panel.hasAttribute('hidden')).toBe(true);
+    expect(root.querySelector('#performers-studios')).toBeTruthy();
+    expect(root.querySelector('#performers-gender')).toBeTruthy();
+
+    component.onGenderChanged('FEMALE');
+    component.onStudioSelectionChanged('studio-1');
+    fixture.detectChanges();
+    expect(toggle.textContent).toContain('Filters (2)');
+
+    toggle.click();
+    fixture.detectChanges();
+    expect(panel.hasAttribute('hidden')).toBe(false);
+
+    toggle.focus();
+    toggle.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    fixture.detectChanges();
+    expect(panel.hasAttribute('hidden')).toBe(true);
+    expect(document.activeElement).toBe(toggle);
+  });
+
+  it('renders no Filters disclosure when the supported source has no studio or gender filters', async () => {
+    const { fixture } = await renderPage({}, { data: performersWithoutSecondaryFilters });
+    const root = fixture.nativeElement as HTMLElement;
+
+    expect(root.querySelector('[data-testid="performers-filters-toggle"]')).toBeNull();
+    expect(root.querySelector('[data-testid="performers-filters-panel"]')).toBeNull();
+  });
+
+  it('clears refinements without losing the name, source and order, then Reset view restores defaults', async () => {
+    const { fixture, api } = await renderPage(
+      {
+        source: 'STASHDB',
+        q: 'Ann',
+        gender: 'FEMALE',
+        studio: 'studio-1',
+        studioName: 'Studio One',
+        fav: '1',
+        dir: 'DESC',
+      },
+      { data: readyDiscoveryData },
+    );
+    const root = fixture.nativeElement as HTMLElement;
+
+    const activeChips = root.querySelector('[data-testid="performers-active-filters"]');
+    expect(activeChips?.textContent).toContain('Gender · FEMALE');
+    expect(activeChips?.textContent).toContain('Studio · Studio One');
+    expect(activeChips?.textContent).toContain('Favorites only');
+
+    const beforeClear = api.getPerformersFeed.mock.calls.length;
+    (
+      root.querySelector('[data-testid="performers-clear-refinements"]') as HTMLButtonElement
+    ).click();
+    fixture.detectChanges();
+    expect(api.getPerformersFeed.mock.calls.length).toBe(beforeClear + 1);
+    expect(api.getPerformersFeed.mock.lastCall?.[2]).toMatchObject({
+      name: 'Ann',
+      source: 'STASHDB',
+      sort: 'NAME',
+      direction: 'DESC',
+      gender: undefined,
+      studioId: undefined,
+      favoritesOnly: false,
+    });
+    expect(root.querySelector('[data-testid="performers-filters-toggle"]')?.textContent).toContain(
+      'Filters (0)',
+    );
+
+    const beforeReset = api.getPerformersFeed.mock.calls.length;
+    (root.querySelector('[data-testid="performers-reset-view"]') as HTMLButtonElement).click();
+    fixture.detectChanges();
+    expect(api.getPerformersFeed.mock.calls.length).toBe(beforeReset + 1);
+    expect(api.getPerformersFeed.mock.lastCall?.[2]).toEqual({
+      name: undefined,
+      gender: undefined,
+      sort: 'NAME',
+      direction: 'ASC',
+      favoritesOnly: false,
+      studioId: undefined,
+      source: 'ALL',
+    });
+  });
+
+  it('keeps one first-page request per reset while a name debounce is pending', async () => {
+    const { fixture, api } = await renderPage({}, { data: readyDiscoveryData });
+    const component = fixture.componentInstance as any;
+    const initialCalls = api.getPerformersFeed.mock.calls.length;
+    vi.useFakeTimers();
+
+    component.onNameFilterChanged('Ann');
+    fixture.detectChanges();
+    (
+      fixture.nativeElement.querySelector(
+        '[data-testid="performers-reset-view"]',
+      ) as HTMLButtonElement
+    ).click();
+    await vi.advanceTimersByTimeAsync(400);
+
+    expect(api.getPerformersFeed.mock.calls.length).toBe(initialCalls + 1);
+    expect(api.getPerformersFeed.mock.lastCall?.[2]).toMatchObject({ name: undefined });
+  });
+
+  it('refilters an identical name after Reset view while suppressing an unchanged repeat', async () => {
+    const { fixture, component, api, navigate } = await renderPage(
+      {},
+      { data: readyDiscoveryData },
+    );
+    const root = fixture.nativeElement as HTMLElement;
+    const callCount = () => api.getPerformersFeed.mock.calls.length;
+    vi.useFakeTimers();
+
+    component.onNameFilterChanged('archive');
+    await vi.advanceTimersByTimeAsync(400);
+    expect(api.getPerformersFeed.mock.lastCall?.[2]).toMatchObject({ name: 'archive' });
+    const afterArchive = callCount();
+
+    component.onNameFilterChanged('archive');
+    await vi.advanceTimersByTimeAsync(400);
+    expect(callCount()).toBe(afterArchive);
+
+    component.onFavoritesOnlyChanged(true);
+    expect(api.getPerformersFeed.mock.lastCall?.[2]).toMatchObject({
+      name: 'archive',
+      favoritesOnly: true,
+    });
+    component.clearRefinements();
+    expect(api.getPerformersFeed.mock.lastCall?.[2]).toMatchObject({
+      name: 'archive',
+      favoritesOnly: false,
+    });
+    const afterClear = callCount();
+    component.onNameFilterChanged('archive');
+    await vi.advanceTimersByTimeAsync(400);
+    expect(callCount()).toBe(afterClear);
+
+    (root.querySelector('[data-testid="performers-reset-view"]') as HTMLButtonElement).click();
+    expect(api.getPerformersFeed.mock.lastCall?.[2]).toMatchObject({ name: undefined });
+
+    const afterReset = callCount();
+    component.onNameFilterChanged('archive');
+    await vi.advanceTimersByTimeAsync(400);
+
+    expect(callCount()).toBe(afterReset + 1);
+    expect(api.getPerformersFeed.mock.lastCall?.[2]).toMatchObject({ name: 'archive' });
+    expect(navigate.mock.lastCall?.[1]?.queryParams).toMatchObject({ q: 'archive' });
+  });
+
+  it('refilters an identical name after Back restores the unfiltered directory', async () => {
+    const { fixture, component, api, queryParamMap$ } = await renderPage(
+      {},
+      { data: readyDiscoveryData },
+    );
+    const callCount = () => api.getPerformersFeed.mock.calls.length;
+    vi.useFakeTimers();
+
+    component.onNameFilterChanged('archive');
+    await vi.advanceTimersByTimeAsync(400);
+    expect(api.getPerformersFeed.mock.lastCall?.[2]).toMatchObject({ name: 'archive' });
+
+    queryParamMap$.next(convertToParamMap({}));
+    fixture.detectChanges();
+    expect(api.getPerformersFeed.mock.lastCall?.[2]).toMatchObject({ name: undefined });
+
+    const afterBack = callCount();
+    component.onNameFilterChanged('archive');
+    await vi.advanceTimersByTimeAsync(400);
+
+    expect(callCount()).toBe(afterBack + 1);
+    expect(api.getPerformersFeed.mock.lastCall?.[2]).toMatchObject({ name: 'archive' });
+  });
 });

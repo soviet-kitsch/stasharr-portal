@@ -6,7 +6,6 @@ import {
   discoverySelectionNotice,
   discoverySortChoices,
   discoverySourceChoices,
-  discoveryTrendingChoices,
   formatTotal,
   readDiscoverySurface,
   resolveDiscoverySelection,
@@ -191,6 +190,9 @@ export class StudioPageComponent implements OnInit, AfterViewInit, OnDestroy {
   private hasHydratedFilterState = false;
   private destroyed = false;
 
+  @ViewChild('filtersToggle')
+  protected filtersToggleRef?: ElementRef<HTMLButtonElement>;
+
   @ViewChild('loadMoreSentinel')
   set loadMoreSentinel(elementRef: ElementRef<HTMLDivElement> | undefined) {
     const nextElement = elementRef?.nativeElement ?? null;
@@ -228,9 +230,6 @@ export class StudioPageComponent implements OnInit, AfterViewInit, OnDestroy {
     const { source, sort } = this.sceneSelection();
     return discoveryFilterBounds(this.discovery().capabilities, 'STUDIO_SCENES', source, sort);
   });
-  protected readonly trendingChoices = computed(() =>
-    discoveryTrendingChoices(this.discovery().capabilities, 'STUDIO_SCENES'),
-  );
   protected readonly sceneSelectionNotice = computed(() => {
     const selection = this.sceneSelection();
     return discoverySelectionNotice(
@@ -385,6 +384,47 @@ export class StudioPageComponent implements OnInit, AfterViewInit, OnDestroy {
       (entry) => this.sceneBounds()?.tagModes.includes(entry.value) ?? true,
     ),
   );
+  protected readonly showSourceFilter = computed(() =>
+    this.discovery().capabilities
+      ? this.sourceOptions().length > 1
+      : this.sourceOptions().length > 1 || this.selectedSource() !== 'ALL',
+  );
+  protected readonly showFavoritesFilter = computed(() => this.favoritesOptions().length > 1);
+  protected readonly showPerformerMode = computed(
+    () => this.performerMatchOptions().length > 1 && this.selectedPerformers().length >= 2,
+  );
+  protected readonly showTagMode = computed(
+    () => this.tagMatchOptions().length > 1 && this.selectedTags().length >= 2,
+  );
+  protected readonly filtersOpen = signal(false);
+  /** Counts only the categories hidden inside the disclosure; source, order and favorites stay visible. */
+  protected readonly activeFilterCount = computed(
+    () =>
+      Number(this.selectedPerformers().length > 0) +
+      Number(this.selectedTags().length > 0) +
+      Number(this.includeChildStudios()),
+  );
+  protected readonly hasActiveRefinements = computed(
+    () =>
+      this.selectedFavorites() !== StudioPageComponent.DEFAULT_FAVORITES ||
+      this.selectedPerformers().length > 0 ||
+      this.selectedTags().length > 0 ||
+      this.selectedPerformerMode() !== 'OR' ||
+      this.selectedTagMode() !== StudioPageComponent.DEFAULT_TAG_MODE ||
+      this.includeChildStudios(),
+  );
+  protected readonly hasActiveChips = computed(
+    () =>
+      this.sceneSelection().source !== 'ALL' ||
+      this.sceneSelection().sort !== StudioPageComponent.DEFAULT_SCENE_SORT ||
+      this.sceneSortDirection() !== StudioPageComponent.DEFAULT_SCENE_DIRECTION ||
+      this.selectedPerformers().length > 0 ||
+      (this.selectedPerformers().length >= 2 && this.selectedPerformerMode() !== 'OR') ||
+      this.selectedFavorites() !== StudioPageComponent.DEFAULT_FAVORITES ||
+      this.includeChildStudios() ||
+      this.selectedTags().length > 0 ||
+      (this.selectedTags().length >= 2 && this.selectedTagMode() !== 'OR'),
+  );
 
   ngOnInit(): void {
     this.setupTagSearch();
@@ -414,6 +454,7 @@ export class StudioPageComponent implements OnInit, AfterViewInit, OnDestroy {
       }
 
       const changedByUrl = this.applyUrlFilterState(this.readUrlFilterState(queryParamMap));
+      this.normalizeRankedDirectionUrl(queryParamMap);
       if (!this.hasHydratedFilterState || studioChanged || changedByUrl) {
         const isInitialHydration = !this.hasHydratedFilterState;
         this.hasHydratedFilterState = true;
@@ -578,6 +619,9 @@ export class StudioPageComponent implements OnInit, AfterViewInit, OnDestroy {
 
       this.selectedSource.set(this.sceneSelection().source);
       this.sceneSort.set(nextValue);
+      if (nextValue === 'TRENDING') {
+        this.sceneSortDirection.set('DESC');
+      }
       this.syncUrlWithCurrentFilters(false);
       this.resetScenesAndReload();
     }
@@ -588,7 +632,7 @@ export class StudioPageComponent implements OnInit, AfterViewInit, OnDestroy {
       return;
     }
 
-    if (this.sceneSortDirection() === nextValue) {
+    if (this.sceneSelection().sort === 'TRENDING' || this.sceneSortDirection() === nextValue) {
       return;
     }
 
@@ -623,11 +667,82 @@ export class StudioPageComponent implements OnInit, AfterViewInit, OnDestroy {
       if (this.selectedFavorites() === nextValue) {
         return;
       }
+      if (!this.favoritesOptions().some((option) => option.value === nextValue)) {
+        return;
+      }
 
       this.selectedFavorites.set(nextValue);
       this.syncUrlWithCurrentFilters(false);
       this.resetScenesAndReload();
     }
+  }
+
+  protected favoritesLabel(): string {
+    return (
+      StudioPageComponent.FAVORITES_OPTIONS.find(
+        (entry) => entry.value === this.selectedFavorites(),
+      )?.label ?? this.selectedFavorites()
+    );
+  }
+
+  protected toggleFiltersPanel(): void {
+    this.filtersOpen.update((open) => !open);
+  }
+
+  protected closeFiltersPanel(): void {
+    if (!this.filtersOpen()) {
+      return;
+    }
+    this.filtersOpen.set(false);
+    this.filtersToggleRef?.nativeElement.focus();
+  }
+
+  protected hasActiveFilters(): boolean {
+    return (
+      this.selectedSource() !== 'ALL' ||
+      this.sceneSort() !== StudioPageComponent.DEFAULT_SCENE_SORT ||
+      this.sceneSortDirection() !== StudioPageComponent.DEFAULT_SCENE_DIRECTION ||
+      this.hasActiveRefinements()
+    );
+  }
+
+  protected resetView(): void {
+    if (!this.hasActiveFilters()) {
+      return;
+    }
+
+    this.selectedSource.set('ALL');
+    this.sceneSort.set(StudioPageComponent.DEFAULT_SCENE_SORT);
+    this.sceneSortDirection.set(StudioPageComponent.DEFAULT_SCENE_DIRECTION);
+    this.resetSecondaryFilters();
+    this.syncUrlWithCurrentFilters(false);
+    this.resetScenesAndReload();
+  }
+
+  /** Clear only the secondary criteria; the fixed studio and source/order/direction stay. */
+  protected clearRefinements(): void {
+    if (!this.hasActiveRefinements()) {
+      return;
+    }
+
+    this.resetSecondaryFilters();
+    this.syncUrlWithCurrentFilters(false);
+    this.resetScenesAndReload();
+  }
+
+  private resetSecondaryFilters(): void {
+    this.selectedFavorites.set(StudioPageComponent.DEFAULT_FAVORITES);
+    this.selectedPerformers.set([]);
+    this.selectedPerformerMode.set('OR');
+    this.selectedTags.set([]);
+    this.tagSelectedIdsModel.set([]);
+    this.selectedTagMode.set(StudioPageComponent.DEFAULT_TAG_MODE);
+    this.tagSearchTerm.set('');
+    this.tagOptions.set([]);
+    this.tagSelectOptions.set([]);
+    this.tagSearchError.set(null);
+    this.includeChildStudios.set(false);
+    this.tagSearchTerms.next('');
   }
 
   protected onTagFilterChanged(nextValue: string | null | undefined): void {
@@ -1125,9 +1240,11 @@ export class StudioPageComponent implements OnInit, AfterViewInit, OnDestroy {
 
     const directionParam = queryParamMap.get('dir');
     const direction: SortDirection =
-      directionParam === 'ASC' || directionParam === 'DESC'
-        ? directionParam
-        : StudioPageComponent.DEFAULT_SCENE_DIRECTION;
+      sort === 'TRENDING'
+        ? 'DESC'
+        : directionParam === 'ASC' || directionParam === 'DESC'
+          ? directionParam
+          : StudioPageComponent.DEFAULT_SCENE_DIRECTION;
 
     const favoritesParam = queryParamMap.get('fav');
     const favorites: FavoritesFilterOption =
@@ -1255,6 +1372,24 @@ export class StudioPageComponent implements OnInit, AfterViewInit, OnDestroy {
 
     this.rebuildTagSelectOptions(this.tagOptions());
     return true;
+  }
+
+  /**
+   * Ranked feeds only support one direction, so an incoming `dir` is misleading.
+   * Replace the entry without adding history or touching any other query key.
+   */
+  private normalizeRankedDirectionUrl(queryParamMap: import('@angular/router').ParamMap): void {
+    if (this.sceneSelection().sort !== 'TRENDING' || !queryParamMap.has('dir')) {
+      return;
+    }
+
+    void this.router.navigate([], {
+      relativeTo: this.route,
+      queryParams: { dir: null },
+      queryParamsHandling: 'merge',
+      replaceUrl: true,
+      scroll: 'manual',
+    });
   }
 
   private syncUrlWithCurrentFilters(replaceUrl: boolean): void {

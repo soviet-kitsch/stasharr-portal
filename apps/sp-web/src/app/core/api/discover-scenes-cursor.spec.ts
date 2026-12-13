@@ -329,7 +329,7 @@ describe('Scenes feed continuation contract', () => {
     return discoverService.getScenesFeed.mock.lastCall?.[12] as ScenesFeedContinuation | undefined;
   }
 
-  it('renders an honest estimated total, combined ranking hint and one coverage line with retry', async () => {
+  it('renders an honest estimated total, combined scope hint and one coverage line with retry', async () => {
     const coverage: SceneFeedCoverageEntry[] = [
       { source: 'TPDB', state: 'FAILED', reason: 'RATE_LIMITED', retryAfterMs: 0 },
       { source: 'FANSDB', state: 'EXCLUDED', reason: 'FILTER' },
@@ -350,8 +350,10 @@ describe('Scenes feed continuation contract', () => {
     const text = fixture.nativeElement.textContent as string;
     expect(text).toContain('About 50 scenes · estimated');
     expect(text).not.toContain('Total scenes: 0');
+    // Without a server matrix the unqualified All Sources scope is DATE, so
+    // the combined hint must describe supported orders, not a blended rank.
     expect(fixture.nativeElement.querySelector('.controls-note')?.textContent).toContain(
-      "Combined Trending interleaves each source's own ranking",
+      'Combined scenes use Release Date or Title across sources',
     );
 
     const status = fixture.nativeElement.querySelector(

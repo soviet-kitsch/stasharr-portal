@@ -5,7 +5,6 @@ import {
   discoverySelectionNotice,
   discoverySortChoices,
   discoverySourceChoices,
-  discoveryTrendingChoices,
   formatTotal,
   readDiscoverySurface,
   resolveDiscoverySelection,
@@ -172,6 +171,9 @@ export class PerformerPageComponent implements OnInit, AfterViewInit, OnDestroy 
   private hasHydratedFilterState = false;
   private destroyed = false;
 
+  @ViewChild('filtersToggle')
+  protected filtersToggleRef?: ElementRef<HTMLButtonElement>;
+
   @ViewChild('loadMoreSentinel')
   set loadMoreSentinel(elementRef: ElementRef<HTMLDivElement> | undefined) {
     const nextElement = elementRef?.nativeElement ?? null;
@@ -220,9 +222,6 @@ export class PerformerPageComponent implements OnInit, AfterViewInit, OnDestroy 
     const { source, sort } = this.sceneSelection();
     return discoveryFilterBounds(this.discovery().capabilities, 'PERFORMER_SCENES', source, sort);
   });
-  protected readonly trendingChoices = computed(() =>
-    discoveryTrendingChoices(this.discovery().capabilities, 'PERFORMER_SCENES'),
-  );
   protected readonly sceneSelectionNotice = computed(() => {
     const selection = this.sceneSelection();
     return discoverySelectionNotice(
@@ -295,6 +294,26 @@ export class PerformerPageComponent implements OnInit, AfterViewInit, OnDestroy 
         this.sceneSelection().source,
         PerformerPageComponent.SCENE_SORT_OPTIONS,
       ) ?? PerformerPageComponent.SCENE_SORT_OPTIONS,
+  );
+  protected readonly filtersOpen = signal(false);
+  /** Counts only the categories hidden inside the disclosure; favorite studios stays visible. */
+  protected readonly activeFilterCount = computed(
+    () => Number(this.selectedStudios().length > 0) + Number(this.selectedTags().length > 0),
+  );
+  protected readonly hasActiveRefinements = computed(
+    () =>
+      this.onlyFavoriteStudios() ||
+      this.selectedStudios().length > 0 ||
+      this.selectedTags().length > 0,
+  );
+  protected readonly hasActiveChips = computed(
+    () =>
+      this.sceneSelection().source !== 'ALL' ||
+      this.sceneSelection().sort !== PerformerPageComponent.DEFAULT_SORT ||
+      this.sceneSortDirection() !== PerformerPageComponent.DEFAULT_DIRECTION ||
+      this.onlyFavoriteStudios() ||
+      this.selectedStudios().length > 0 ||
+      this.selectedTags().length > 0,
   );
 
   protected readonly favoriteStudioSupported = computed(
@@ -372,6 +391,7 @@ export class PerformerPageComponent implements OnInit, AfterViewInit, OnDestroy 
       }
 
       const changedByUrl = this.applyUrlFilterState(this.readUrlFilterState(queryParamMap));
+      this.normalizeRankedDirectionUrl(queryParamMap);
       if (!this.hasHydratedFilterState || performerChanged || changedByUrl) {
         const isInitialHydration = !this.hasHydratedFilterState;
         this.hasHydratedFilterState = true;
@@ -565,6 +585,9 @@ export class PerformerPageComponent implements OnInit, AfterViewInit, OnDestroy 
 
       this.selectedSource.set(this.sceneSelection().source);
       this.sceneSort.set(nextValue);
+      if (nextValue === 'TRENDING') {
+        this.sceneSortDirection.set('DESC');
+      }
       this.syncUrlWithCurrentFilters(false);
       this.resetScenesAndReload();
     }
@@ -575,7 +598,7 @@ export class PerformerPageComponent implements OnInit, AfterViewInit, OnDestroy 
       return;
     }
 
-    if (this.sceneSortDirection() === nextValue) {
+    if (this.sceneSelection().sort === 'TRENDING' || this.sceneSortDirection() === nextValue) {
       return;
     }
 
@@ -608,6 +631,69 @@ export class PerformerPageComponent implements OnInit, AfterViewInit, OnDestroy 
     this.onlyFavoriteStudios.set(nextValue);
     this.syncUrlWithCurrentFilters(false);
     this.resetScenesAndReload();
+  }
+
+  protected toggleFiltersPanel(): void {
+    this.filtersOpen.update((open) => !open);
+  }
+
+  protected closeFiltersPanel(): void {
+    if (!this.filtersOpen()) {
+      return;
+    }
+    this.filtersOpen.set(false);
+    this.filtersToggleRef?.nativeElement.focus();
+  }
+
+  protected hasActiveFilters(): boolean {
+    return (
+      this.selectedSource() !== 'ALL' ||
+      this.sceneSort() !== PerformerPageComponent.DEFAULT_SORT ||
+      this.sceneSortDirection() !== PerformerPageComponent.DEFAULT_DIRECTION ||
+      this.hasActiveRefinements()
+    );
+  }
+
+  protected resetView(): void {
+    if (!this.hasActiveFilters()) {
+      return;
+    }
+
+    this.selectedSource.set('ALL');
+    this.sceneSort.set(PerformerPageComponent.DEFAULT_SORT);
+    this.sceneSortDirection.set(PerformerPageComponent.DEFAULT_DIRECTION);
+    this.resetSecondaryFilters();
+    this.syncUrlWithCurrentFilters(false);
+    this.resetScenesAndReload();
+  }
+
+  /** Clear only the secondary criteria; the source, order and direction stay. */
+  protected clearRefinements(): void {
+    if (!this.hasActiveRefinements()) {
+      return;
+    }
+
+    this.resetSecondaryFilters();
+    this.syncUrlWithCurrentFilters(false);
+    this.resetScenesAndReload();
+  }
+
+  private resetSecondaryFilters(): void {
+    this.onlyFavoriteStudios.set(false);
+    this.selectedStudios.set([]);
+    this.studioSelectedIds.set([]);
+    this.studioSearchTerm.set('');
+    this.studioOptions.set([]);
+    this.studioSearchError.set(null);
+    this.rebuildStudioSelectOptions();
+    this.selectedTags.set([]);
+    this.tagSelectedIds.set([]);
+    this.tagSearchTerm.set('');
+    this.tagOptions.set([]);
+    this.tagSelectOptions.set([]);
+    this.tagSearchError.set(null);
+    this.studioSearchTerms.next('');
+    this.tagSearchTerms.next('');
   }
 
   protected onStudioFilterChanged(nextValue: string | null | undefined): void {
@@ -1135,9 +1221,11 @@ export class PerformerPageComponent implements OnInit, AfterViewInit, OnDestroy 
         : PerformerPageComponent.DEFAULT_SORT;
     const directionParam = queryParamMap.get('dir');
     const direction: SortDirection =
-      directionParam === 'ASC' || directionParam === 'DESC'
-        ? directionParam
-        : PerformerPageComponent.DEFAULT_DIRECTION;
+      sort === 'TRENDING'
+        ? 'DESC'
+        : directionParam === 'ASC' || directionParam === 'DESC'
+          ? directionParam
+          : PerformerPageComponent.DEFAULT_DIRECTION;
 
     const onlyFavoriteStudiosParam = queryParamMap.get('favStudios');
     const onlyFavoriteStudios =
@@ -1232,6 +1320,24 @@ export class PerformerPageComponent implements OnInit, AfterViewInit, OnDestroy 
 
     this.rebuildTagSelectOptions(this.tagOptions());
     return true;
+  }
+
+  /**
+   * Ranked feeds only support one direction, so an incoming `dir` is misleading.
+   * Replace the entry without adding history or touching any other query key.
+   */
+  private normalizeRankedDirectionUrl(queryParamMap: import('@angular/router').ParamMap): void {
+    if (this.sceneSelection().sort !== 'TRENDING' || !queryParamMap.has('dir')) {
+      return;
+    }
+
+    void this.router.navigate([], {
+      relativeTo: this.route,
+      queryParams: { dir: null },
+      queryParamsHandling: 'merge',
+      replaceUrl: true,
+      scroll: 'manual',
+    });
   }
 
   private syncUrlWithCurrentFilters(replaceUrl: boolean): void {

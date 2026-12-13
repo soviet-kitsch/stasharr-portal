@@ -1,4 +1,4 @@
-import { Component, Input, OnChanges, OnDestroy, inject, signal } from '@angular/core';
+import { Component, Input, OnChanges, OnDestroy, ViewChild, inject, signal } from '@angular/core';
 import { HttpClient } from '@angular/common/http';
 import { DatePipe } from '@angular/common';
 import { Dialog } from 'primeng/dialog';
@@ -37,6 +37,7 @@ export interface StashAvailability {
       styleClass="app-review-dialog"
       [visible]="open()"
       (visibleChange)="close()"
+      (onHide)="dialogHidden()"
       [modal]="true"
       [closeOnEscape]="true"
       [blockScroll]="true"
@@ -101,10 +102,13 @@ export class StashAvailabilityComponent implements OnChanges, OnDestroy {
   protected readonly loading = signal(false);
   protected readonly result = signal<StashAvailability | null>(null);
   protected readonly error = signal<string | null>(null);
+  @ViewChild(Dialog) private dialog?: Dialog;
   private readonly http = inject(HttpClient);
   private request?: Subscription;
   private generation = 0;
   private returnFocus: HTMLElement | null = null;
+  private dialogRoot: HTMLElement | null = null;
+  private destroyed = false;
   show(trigger?: HTMLElement) {
     this.returnFocus =
       trigger ??
@@ -119,7 +123,10 @@ export class StashAvailabilityComponent implements OnChanges, OnDestroy {
     this.result.set(null);
   }
   ngOnDestroy() {
+    this.destroyed = true;
     this.request?.unsubscribe();
+    this.returnFocus = null;
+    this.dialogRoot = null;
   }
   protected close() {
     const wasOpen = this.open();
@@ -127,12 +134,29 @@ export class StashAvailabilityComponent implements OnChanges, OnDestroy {
     this.open.set(false);
     this.loading.set(false);
     this.request?.unsubscribe();
+    if (!wasOpen) return;
+    const active = typeof document !== 'undefined' ? document.activeElement : null;
+    this.dialogRoot =
+      this.dialog?.container() ??
+      (active && typeof HTMLElement !== 'undefined' && active instanceof HTMLElement
+        ? (active.closest('.p-dialog') as HTMLElement | null)
+        : null);
+  }
+  protected dialogHidden() {
+    if (this.destroyed) {
+      this.returnFocus = null;
+      this.dialogRoot = null;
+      return;
+    }
+    if (this.open()) return;
     const target = this.returnFocus;
+    const root = this.dialogRoot;
     this.returnFocus = null;
-    if (wasOpen && target?.isConnected)
-      setTimeout(() => {
-        if (target.isConnected) target.focus({ preventScroll: true });
-      }, 0);
+    this.dialogRoot = null;
+    if (!target?.isConnected) return;
+    const active = typeof document !== 'undefined' ? document.activeElement : null;
+    if (active && active !== document.body && active !== target && !root?.contains(active)) return;
+    target.focus({ preventScroll: true });
   }
   protected check() {
     if (!this.open() || this.loading()) return;

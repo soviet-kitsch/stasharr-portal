@@ -19,9 +19,11 @@ import {
   Component,
   DestroyRef,
   ElementRef,
+  Injector,
   OnDestroy,
   OnInit,
   ViewChild,
+  afterNextRender,
   computed,
   inject,
   signal,
@@ -35,6 +37,7 @@ import {
   debounceTime,
   distinctUntilChanged,
   finalize,
+  map,
   catchError,
   of,
   switchMap,
@@ -42,7 +45,6 @@ import {
   timer,
 } from 'rxjs';
 import { ButtonDirective } from 'primeng/button';
-import { InputText } from 'primeng/inputtext';
 import { Message } from 'primeng/message';
 import { ProgressSpinner } from 'primeng/progressspinner';
 import { Select } from 'primeng/select';
@@ -100,7 +102,6 @@ interface PerformersUrlState {
   imports: [
     RouterLink,
     FormsModule,
-    InputText,
     Message,
     ProgressSpinner,
     Select,
@@ -153,6 +154,8 @@ export class PerformersPageComponent implements OnInit, AfterViewInit, OnDestroy
   private readonly route = inject(ActivatedRoute);
   private readonly feedStateCache = inject(FeedStateCache);
   private readonly destroyRef = inject(DestroyRef);
+  private readonly host = inject(ElementRef) as ElementRef<HTMLElement>;
+  private readonly injector = inject(Injector);
   private readonly pagination = new FeedPaginationPolicy();
   private readonly discovery = readDiscoverySurface(this.route.snapshot?.data);
   private readonly feedReset = new Subject<void>();
@@ -176,7 +179,11 @@ export class PerformersPageComponent implements OnInit, AfterViewInit, OnDestroy
   private sentinelIntersecting = false;
   private feedVersion = 0;
   private hasHydratedFromUrl = false;
+  /** Last name term that already triggered a feed reload (null = unknown). */
+  private lastQueryReload: string | null = null;
   private destroyed = false;
+
+  @ViewChild('filtersToggle') private filtersToggleRef?: ElementRef<HTMLButtonElement>;
 
   @ViewChild('loadMoreSentinel')
   set loadMoreSentinel(elementRef: ElementRef<HTMLDivElement> | undefined) {
@@ -296,6 +303,28 @@ export class PerformersPageComponent implements OnInit, AfterViewInit, OnDestroy
   protected readonly favoriteInFlightById = signal<Record<string, boolean>>({});
   protected readonly sortOptions = PerformersPageComponent.SORT_OPTIONS;
   protected readonly genderOptions = PerformersPageComponent.GENDER_OPTIONS;
+  protected readonly filtersOpen = signal(false);
+  /** Studio and gender only stay inside the disclosure while at least one is usable. */
+  protected readonly secondaryFiltersAvailable = computed(
+    () => this.studioFilterAvailable() || this.genderFilterAvailable(),
+  );
+  /** Counts the folded categories that hold a value; favourites stays a visible control. */
+  protected readonly activeHiddenFilterCount = computed(
+    () =>
+      Number(this.studioFilterAvailable() && this.selectedStudioId() !== null) +
+      Number(
+        this.genderFilterAvailable() &&
+          this.selectedGender() !== PerformersPageComponent.DEFAULT_GENDER,
+      ),
+  );
+  protected readonly hasActiveRefinements = computed(
+    () =>
+      this.favoritesOnly() ||
+      this.selectedStudioId() !== null ||
+      this.selectedGender() !== PerformersPageComponent.DEFAULT_GENDER,
+  );
+  /** One supported order needs a static label, not a one-option picker. */
+  protected readonly sortPickerAvailable = computed(() => this.sourceSortOptions().length > 1);
 
   ngOnInit(): void {
     this.setupNameFilterDebounce();
@@ -430,6 +459,36 @@ export class PerformersPageComponent implements OnInit, AfterViewInit, OnDestroy
 
   protected removeNameFilter(): void {
     this.onNameFilterChanged('');
+  }
+
+  protected clearSourceFilter(trigger?: HTMLButtonElement): void {
+    this.focusAfterChipRemoval(trigger);
+    this.removeSourceFilter();
+  }
+
+  protected clearNameFilter(trigger?: HTMLButtonElement): void {
+    this.focusAfterChipRemoval(trigger);
+    this.removeNameFilter();
+  }
+
+  protected clearGenderFilter(trigger?: HTMLButtonElement): void {
+    this.focusAfterChipRemoval(trigger);
+    this.removeGenderFilter();
+  }
+
+  protected clearStudioFilter(trigger?: HTMLButtonElement): void {
+    this.focusAfterChipRemoval(trigger);
+    this.removeStudioFilter();
+  }
+
+  protected clearSortFilter(trigger?: HTMLButtonElement): void {
+    this.focusAfterChipRemoval(trigger);
+    this.removeSortFilter();
+  }
+
+  protected clearFavoritesFilter(trigger?: HTMLButtonElement): void {
+    this.focusAfterChipRemoval(trigger);
+    this.removeFavoritesFilter();
   }
 
   protected retryInitialLoad(): void {
@@ -626,16 +685,38 @@ export class PerformersPageComponent implements OnInit, AfterViewInit, OnDestroy
     if (!this.hasActiveFilters()) return;
     const effective = this.resolveFilters('ALL', PerformersPageComponent.DEFAULT_SORT);
     this.nameFilter.set('');
-    this.selectedGender.set(PerformersPageComponent.DEFAULT_GENDER);
     this.selectedSource.set(effective.source);
     this.selectedSort.set(effective.sort);
     this.selectedDirection.set(PerformersPageComponent.DEFAULT_DIRECTION);
+    this.resetSecondaryFilters();
+    this.syncUrlWithCurrentFilters(false);
+    this.resetFeedAndReload();
+  }
+
+  /** Clear only the folded filters and favourites; the name, source and order stay. */
+  protected clearRefinements(): void {
+    if (!this.hasActiveRefinements()) return;
+    this.resetSecondaryFilters();
+    this.syncUrlWithCurrentFilters(false);
+    this.resetFeedAndReload();
+  }
+
+  private resetSecondaryFilters(): void {
+    this.selectedGender.set(PerformersPageComponent.DEFAULT_GENDER);
     this.favoritesOnly.set(false);
     this.selectedStudio.set(null);
     this.selectedStudioId.set(null);
     this.onStudioFilterChanged('');
-    this.syncUrlWithCurrentFilters(false);
-    this.resetFeedAndReload();
+  }
+
+  protected toggleFiltersPanel(): void {
+    this.filtersOpen.update((open) => !open);
+  }
+
+  protected closeFiltersPanel(): void {
+    if (!this.filtersOpen()) return;
+    this.filtersOpen.set(false);
+    this.filtersToggleRef?.nativeElement.focus();
   }
 
   protected onStudioFilterChanged(value: string | null | undefined): void {
@@ -1046,10 +1127,12 @@ export class PerformersPageComponent implements OnInit, AfterViewInit, OnDestroy
     this.limited.set(saved.limited ?? false);
     this.hasMore.set(saved.hasMore);
     this.loadMorePaused.set(false);
+    this.lastQueryReload = this.nameFilter().trim();
     return true;
   }
 
   private resetFeedAndReload(): void {
+    this.lastQueryReload = this.nameFilter().trim();
     this.feedVersion += 1;
     this.pagination.reset();
     this.feedReset.next();
@@ -1074,12 +1157,46 @@ export class PerformersPageComponent implements OnInit, AfterViewInit, OnDestroy
 
   private setupNameFilterDebounce(): void {
     this.nameFilterSubscription = this.nameFilterTerms
-      .pipe(debounceTime(PerformersPageComponent.NAME_FILTER_DEBOUNCE_MS), distinctUntilChanged())
-      .subscribe((term) => {
-        if (term.trim() === this.nameFilter().trim()) {
-          this.resetFeedAndReload();
+      .pipe(
+        map((value) => value.trim()),
+        debounceTime(PerformersPageComponent.NAME_FILTER_DEBOUNCE_MS),
+      )
+      .subscribe((normalized) => {
+        // A reset or Back can replace the feed while a debounce is pending.
+        if (normalized !== this.nameFilter().trim() || normalized === this.lastQueryReload) {
+          return;
         }
+        this.resetFeedAndReload();
       });
+  }
+
+  private focusAfterChipRemoval(trigger: HTMLButtonElement | undefined): void {
+    if (!trigger) {
+      return;
+    }
+
+    const chips = Array.from(
+      this.host.nativeElement.querySelectorAll<HTMLButtonElement>('.filter-chip'),
+    );
+    const index = chips.indexOf(trigger);
+
+    afterNextRender(
+      () => {
+        const ownerDocument = trigger.ownerDocument;
+        const active = ownerDocument.activeElement;
+        if (active !== ownerDocument.body && active !== trigger) {
+          return;
+        }
+
+        const remaining =
+          this.host.nativeElement.querySelectorAll<HTMLButtonElement>('.filter-chip');
+        (
+          remaining[Math.min(Math.max(index, 0), remaining.length - 1)] ??
+          this.host.nativeElement.querySelector<HTMLElement>('#performers-query')
+        )?.focus();
+      },
+      { injector: this.injector },
+    );
   }
 
   private readStudioState(params: import('@angular/router').ParamMap): StudioChip | null {

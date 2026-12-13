@@ -4,67 +4,127 @@
       <h1>Acquisition</h1>
       <p class="app-page-lede">Track requests and resolve blockers.</p>
     </div>
-    <div class="app-action-row">
-      <app-stash-search-all (changed)="actionsFinished()" /><button
-        class="app-baseline-button"
-        [disabled]="loading()"
-        (click)="refresh()"
-      >
-        Refresh
-      </button>
-    </div>
+    <details class="queue-tools" (keydown.escape)="closeDisclosure($event)">
+      <summary class="app-baseline-button queue-tools-summary">
+        <i class="pi pi-cog" aria-hidden="true"></i> Queue tools
+      </summary>
+      <div class="queue-tools-panel">
+        <p class="queue-tools-copy">
+          Stash search checks every tracked acquisition across all pages, independent of the filters
+          and selection below.
+        </p>
+        <div class="queue-tools-actions">
+          <app-stash-search-all (changed)="actionsFinished()" />
+          <button
+            class="app-baseline-button"
+            type="button"
+            [disabled]="loading()"
+            (click)="refresh()"
+          >
+            Refresh
+          </button>
+        </div>
+        <p class="queue-tools-copy muted">
+          Refresh syncs the queue, then reloads the filtered list. Unapplied edits stay pending
+          until Apply.
+        </p>
+      </div>
+    </details>
   </header>
-  <nav class="stage-filters" aria-label="Acquisition stages">
-    @for (stage of stages; track stage.id) {
-      <button
-        class="app-baseline-button"
-        [class.active]="draftStage === stage.id"
-        [attr.aria-pressed]="draftStage === stage.id"
-        (click)="chooseStage(stage.id)"
-      >
-        {{ stage.label }} <strong>{{ count(stage.id) ?? '—' }}</strong>
-      </button>
-    }
-  </nav>
   <form class="filters" (ngSubmit)="apply()">
-    <label class="stage-field"
+    <label class="search-field" for="acquisition-search"
+      >Search scenes, studios or performers
+      <input
+        id="acquisition-search"
+        type="search"
+        name="q"
+        [ngModel]="draftQ"
+        (ngModelChange)="setDraftQ($event)"
+        maxlength="160"
+        placeholder="Search requests"
+    /></label>
+    <label class="stage-field" for="acquisition-stage"
       >Stage
-      <select name="stage" [(ngModel)]="draftStage">
+      <select
+        id="acquisition-stage"
+        name="stage"
+        [ngModel]="draftStage"
+        (ngModelChange)="setDraftStage($event)"
+      >
         @for (item of stages; track item.id) {
           <option [value]="item.id">{{ item.label }} ({{ count(item.id) ?? '—' }})</option>
         }
       </select></label
     >
-    <label class="status-field"
-      >Status
-      <select name="blocker" [(ngModel)]="draftBlocker">
-        <option value="">All statuses</option>
-        @for (item of blockers; track item.id) {
-          <option [value]="item.id">{{ item.label }} ({{ blockerCount(item.id) ?? '—' }})</option>
+    <button
+      type="button"
+      class="app-baseline-button attention-filter"
+      [class.is-on]="draftBlocker === 'NEEDS_ATTENTION'"
+      [attr.aria-pressed]="draftBlocker === 'NEEDS_ATTENTION'"
+      (click)="toggleAttentionFilter()"
+    >
+      Needs attention <strong>{{ blockerCount('NEEDS_ATTENTION') ?? '—' }}</strong>
+    </button>
+    <details class="secondary-filters" (keydown.escape)="closeDisclosure($event)">
+      <summary class="app-baseline-button secondary-filters-summary">
+        <i class="pi pi-filter" aria-hidden="true"></i> Filters
+        @if (secondaryFilterCount()) {
+          <strong>({{ secondaryFilterCount() }})</strong>
         }
-      </select></label
-    >
-    <label class="search-field"
-      >Search scenes, studios or performers
-      <input
-        type="search"
-        name="q"
-        [(ngModel)]="draftQ"
-        maxlength="160"
-        placeholder="Search requests"
-    /></label>
-    <label class="sort-field"
-      >Sort
-      <select name="sort" [(ngModel)]="draftSort">
-        <option value="ATTENTION">Needs attention first</option>
-        <option value="OLDEST">Oldest request</option>
-        <option value="ACTIVITY">Latest activity</option>
-      </select></label
-    >
-    <button class="app-baseline-button" type="submit">Apply</button>
-    <p class="filter-hint">
-      Filters apply together on Apply. Diagnostic attempts are labelled in Item History.
-    </p>
+      </summary>
+      <div class="secondary-filter-grid">
+        <label class="status-field"
+          >Status
+          <select name="blocker" [ngModel]="draftBlocker" (ngModelChange)="setDraftBlocker($event)">
+            <option value="">All statuses</option>
+            @for (item of blockers; track item.id) {
+              <option [value]="item.id">
+                {{ item.label }} ({{ blockerCount(item.id) ?? '—' }})
+              </option>
+            }
+          </select></label
+        >
+        <label class="sort-field"
+          >Sort
+          <select name="sort" [ngModel]="draftSort" (ngModelChange)="setDraftSort($event)">
+            <option value="ATTENTION">Needs attention first</option>
+            <option value="OLDEST">Oldest request</option>
+            <option value="ACTIVITY">Latest activity</option>
+          </select></label
+        >
+      </div>
+      <p class="filter-hint">
+        Filters apply together on Apply. Diagnostic attempts are labelled in Item History.
+      </p>
+    </details>
+    <button #applyButton class="app-baseline-button apply-button" type="submit">Apply</button>
+    @if (isDirty()) {
+      <div
+        class="draft-status"
+        role="status"
+        aria-live="polite"
+        aria-atomic="true"
+        data-testid="draft-status"
+      >
+        <span class="draft-status-copy">
+          <strong>Unapplied changes.</strong>
+          Results below still show {{ appliedScopeLabel() }}. Selection and batch actions are paused
+          while these changes are unapplied.
+        </span>
+        <button type="button" class="app-baseline-button small" (click)="discardDraft($event)">
+          Discard changes
+        </button>
+      </div>
+    }
+    <div class="active-summaries" role="group" aria-label="Active filters">
+      <span class="active-summaries-label">Active</span>
+      @for (summary of appliedSummaries(); track $index) {
+        <span class="summary-chip">{{ summary }}</span>
+      }
+    </div>
+    @if (statusGapNote(); as note) {
+      <p class="status-gap-note" role="note">{{ note }}</p>
+    }
   </form>
   @if (message()) {
     <p role="status">{{ message() }}</p>
@@ -82,36 +142,54 @@
       </button>
     </p>
   }
-  <div class="selection-bar">
-    <span
-      >{{ selected().length }} selected
-      @if (offPageCount() === 1) {
-        · 1 on another page
-      } @else if (offPageCount() > 1) {
-        · {{ offPageCount() }} on other pages
-      }</span
-    ><button
-      class="app-baseline-button small"
-      [disabled]="selecting() || loading() || !data()?.total"
-      (click)="selectAll()"
+  <div class="table-toolbar">
+    <button
+      type="button"
+      class="app-baseline-button select-toggle"
+      [attr.aria-expanded]="selectionMode()"
+      aria-controls="acquisition-selection-tools"
+      (click)="toggleSelectionMode()"
     >
-      {{ selectAllLabel() }}
+      <i class="pi pi-check-square" aria-hidden="true"></i>
+      {{ selectionMode() ? 'Done selecting' : 'Select requests' }}
     </button>
-    @if (selected().length) {
-      <button class="app-baseline-button small" (click)="clear()">Clear selection</button>
-    }
   </div>
-  @if (selectionChanged()) {
-    <p role="status" class="selection-warning">
-      The acquisition queue changed since these requests were selected. Review the selection before
-      acting.
-    </p>
+  @if (selectionMode()) {
+    <div id="acquisition-selection-tools" class="selection-tools">
+      <div class="selection-bar">
+        <span
+          >{{ selected().length }} selected
+          @if (offPageCount() === 1) {
+            · 1 on another page
+          } @else if (offPageCount() > 1) {
+            · {{ offPageCount() }} on other pages
+          }</span
+        ><button
+          class="app-baseline-button small"
+          [disabled]="selecting() || loading() || isDirty() || !data()?.total"
+          (click)="selectAll()"
+        >
+          {{ selectAllLabel() }}
+        </button>
+        @if (selected().length) {
+          <button class="app-baseline-button small" (click)="clear()">Clear selection</button>
+        }
+      </div>
+      @if (selectionChanged()) {
+        <p role="status" class="selection-warning">
+          The acquisition queue changed since these requests were selected. Review the selection
+          before acting.
+        </p>
+      }
+      @if (!isDirty()) {
+        <app-request-batch-actions
+          [scenes]="selected()"
+          [verifySelection]="verifySelection"
+          (finished)="actionsFinished()"
+        />
+      }
+    </div>
   }
-  <app-request-batch-actions
-    [scenes]="selected()"
-    [verifySelection]="verifySelection"
-    (finished)="actionsFinished()"
-  />
   <div class="table-wrap" [attr.aria-busy]="loading()">
     <table>
       <caption class="sr-only">
@@ -119,17 +197,19 @@
       </caption>
       <thead>
         <tr>
-          <th class="select">
-            <label class="checkbox-target">
-              <input
-                type="checkbox"
-                aria-label="Select this page"
-                [checked]="pageSelected()"
-                [disabled]="selecting() || loading()"
-                (change)="togglePage()"
-              />
-            </label>
-          </th>
+          @if (selectionMode()) {
+            <th class="select">
+              <label class="checkbox-target">
+                <input
+                  type="checkbox"
+                  aria-label="Select this page"
+                  [checked]="pageSelected()"
+                  [disabled]="selecting() || loading() || isDirty()"
+                  (change)="togglePage()"
+                />
+              </label>
+            </th>
+          }
           <th>Scene</th>
           <th class="stage">Stage</th>
           <th>Status</th>
@@ -139,18 +219,20 @@
       </thead>
       <tbody>
         @for (row of data()?.items ?? []; track row.id) {
-          <tr>
-            <td class="select">
-              <label class="checkbox-target">
-                <input
-                  type="checkbox"
-                  [attr.aria-label]="'Select ' + row.title"
-                  [checked]="selectedRow(row.id)"
-                  [disabled]="selecting() || loading()"
-                  (change)="toggle(row)"
-                />
-              </label>
-            </td>
+          <tr [class.has-bulk]="selectionMode()">
+            @if (selectionMode()) {
+              <td class="select">
+                <label class="checkbox-target">
+                  <input
+                    type="checkbox"
+                    [attr.aria-label]="'Select ' + row.title"
+                    [checked]="selectedRow(row.id)"
+                    [disabled]="selecting() || loading() || isDirty()"
+                    (change)="toggle(row)"
+                  />
+                </label>
+              </td>
+            }
             <td class="scene">
               <div class="scene-summary">
                 <a
@@ -181,7 +263,7 @@
                     [queryParams]="{ returnTo: routerUrl() }"
                     >{{ row.title }}</a
                   >
-                  <small>
+                  <small class="scene-meta">
                     @if (row.studioId) {
                       <a [routerLink]="['/studio', row.studioId]">{{ row.studio }}</a>
                     } @else {
@@ -191,6 +273,21 @@
                       · {{ row.performers.join(', ') }}
                     }
                   </small>
+                  @if (hasLongSceneMetadata(row)) {
+                    <details class="row-disclosure" (keydown.escape)="closeDisclosure($event)">
+                      <summary>More scene details</summary>
+                      <p class="row-disclosure-title">{{ row.title }}</p>
+                      <p>
+                        {{ row.studio }}
+                        @if (row.performers.length) {
+                          · {{ row.performers.join(', ') }}
+                        }
+                      </p>
+                      @if (row.diagnostics.detail) {
+                        <p>{{ row.diagnostics.detail }}</p>
+                      }
+                    </details>
+                  }
                 </div>
               </div>
             </td>
@@ -230,6 +327,11 @@
                   [searchEnabled]="row.status.state !== 'IMPORT_PENDING'"
                   [compact]="true"
                   [inspectionLead]="true"
+                  [acquisitionContext]="true"
+                  [staleObservations]="loadError() !== null"
+                  [stage]="row.status.state"
+                  [diagnosticCode]="row.diagnostics.code"
+                  [checkedAt]="row.checkedAt"
                   [whisparrViewUrl]="row.whisparrViewUrl"
                   [hydraAvailable]="!!data()?.hydraConfigured"
                   [importReviewAvailable]="row.status.state === 'IMPORT_PENDING'"
@@ -240,7 +342,7 @@
           </tr>
         } @empty {
           <tr>
-            <td colspan="6" class="empty-cell">
+            <td [attr.colspan]="selectionMode() ? 6 : 5" class="empty-cell">
               @if (loading()) {
                 Loading requests…
               } @else if (loadError()) {

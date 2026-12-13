@@ -17,9 +17,11 @@ import {
   computed,
   DestroyRef,
   ElementRef,
+  Injector,
   OnDestroy,
   OnInit,
   ViewChild,
+  afterNextRender,
   inject,
   signal,
 } from '@angular/core';
@@ -152,6 +154,8 @@ export class LibraryPageComponent implements OnInit, AfterViewInit, OnDestroy {
   private readonly router = inject(Router);
   private readonly route = inject(ActivatedRoute);
   private readonly destroyRef = inject(DestroyRef);
+  private readonly host = inject(ElementRef) as ElementRef<HTMLElement>;
+  private readonly injector = inject(Injector);
   private readonly pagination = new FeedPaginationPolicy();
   private readonly feedReset = new Subject<void>();
   private readonly feedMemory = injectFeedStateMemory<LibraryPageFeedState>(() => ({
@@ -178,6 +182,9 @@ export class LibraryPageComponent implements OnInit, AfterViewInit, OnDestroy {
   private destroyed = false;
   private filtersQuery: MediaQueryList | null = null;
   private filtersQueryListener: ((event: MediaQueryListEvent) => void) | null = null;
+
+  @ViewChild('favoritesToggle') private favoritesToggleRef?: ElementRef<HTMLButtonElement>;
+  @ViewChild('filtersToggle') private filtersToggleRef?: ElementRef<HTMLButtonElement>;
 
   @ViewChild('loadMoreSentinel')
   set loadMoreSentinel(elementRef: ElementRef<HTMLDivElement> | undefined) {
@@ -308,7 +315,14 @@ export class LibraryPageComponent implements OnInit, AfterViewInit, OnDestroy {
   ];
 
   protected readonly compactViewport = signal(false);
-  protected readonly secondaryFiltersExpanded = signal(false);
+  protected readonly filtersOpen = signal(false);
+  protected readonly favoritesOpen = signal(false);
+  protected readonly favoriteCategoryCount = computed(
+    () =>
+      Number(this.favoritePerformersOnly()) +
+      Number(this.favoriteStudiosOnly()) +
+      Number(this.favoriteTagsOnly()),
+  );
   /**
    * PrimeNG appends the studio/tag multiselect overlays to <body>. A bounded
    * width keeps a long option name inside the viewport at 320px, while the
@@ -366,11 +380,38 @@ export class LibraryPageComponent implements OnInit, AfterViewInit, OnDestroy {
   });
 
   protected toggleSecondaryFilters(): void {
-    this.secondaryFiltersExpanded.update((expanded) => !expanded);
+    this.filtersOpen.update((open) => !open);
+  }
+
+  protected closeSecondaryFilters(): void {
+    if (!this.filtersOpen()) {
+      return;
+    }
+
+    this.filtersOpen.set(false);
+    this.filtersToggleRef?.nativeElement.focus();
   }
 
   protected secondaryFiltersHidden(): boolean {
-    return this.compactViewport() && !this.secondaryFiltersExpanded();
+    return !this.filtersOpen();
+  }
+
+  protected toggleFavoritesPanel(): void {
+    this.favoritesOpen.update((open) => !open);
+  }
+
+  protected closeFavoritesPanel(): void {
+    if (!this.favoritesOpen()) {
+      return;
+    }
+
+    this.favoritesOpen.set(false);
+    this.favoritesToggleRef?.nativeElement.focus();
+  }
+
+  protected favoritesSummary(): string {
+    const count = this.favoriteCategoryCount();
+    return count === 0 ? 'Any favorites' : `${count} selected`;
   }
 
   /** Compact labels keep the sort select readable beside the direction toggle. */
@@ -531,6 +572,17 @@ export class LibraryPageComponent implements OnInit, AfterViewInit, OnDestroy {
     return this.activeFilterCount() > 0;
   }
 
+  protected hasActiveRefinements(): boolean {
+    return (
+      this.favoritePerformersOnly() ||
+      this.favoriteStudiosOnly() ||
+      this.favoriteTagsOnly() ||
+      this.selectedTagMode() !== LibraryPageComponent.DEFAULT_TAG_MODE ||
+      this.selectedTags().length > 0 ||
+      this.selectedStudios().length > 0
+    );
+  }
+
   protected resetFilters(): void {
     if (!this.hasActiveFilters()) {
       return;
@@ -539,10 +591,28 @@ export class LibraryPageComponent implements OnInit, AfterViewInit, OnDestroy {
     this.queryTerm.set('');
     this.selectedSort.set(LibraryPageComponent.DEFAULT_SORT);
     this.selectedDirection.set(LibraryPageComponent.DEFAULT_DIRECTION);
+    this.selectedSource.set('ALL');
+    this.resetSecondaryFilters();
+    this.queryTerms.next('');
+    this.syncUrlWithCurrentFilters(false);
+    this.resetFeedAndReload();
+  }
+
+  /** Clear only the secondary filters; the query, source and order stay. */
+  protected clearRefinements(): void {
+    if (!this.hasActiveRefinements()) {
+      return;
+    }
+
+    this.resetSecondaryFilters();
+    this.syncUrlWithCurrentFilters(false);
+    this.resetFeedAndReload();
+  }
+
+  private resetSecondaryFilters(): void {
     this.favoritePerformersOnly.set(false);
     this.favoriteStudiosOnly.set(false);
     this.favoriteTagsOnly.set(false);
-    this.selectedSource.set('ALL');
     this.selectedTagMode.set(LibraryPageComponent.DEFAULT_TAG_MODE);
     this.selectedTags.set([]);
     this.selectedTagIdsModel.set([]);
@@ -556,11 +626,8 @@ export class LibraryPageComponent implements OnInit, AfterViewInit, OnDestroy {
     this.studioOptions.set([]);
     this.studioSelectOptions.set([]);
     this.studioSearchError.set(null);
-    this.queryTerms.next('');
     this.tagSearchTerms.next('');
     this.studioSearchTerms.next('');
-    this.syncUrlWithCurrentFilters(false);
-    this.resetFeedAndReload();
   }
 
   protected activeFilterCount(): number {
@@ -574,15 +641,9 @@ export class LibraryPageComponent implements OnInit, AfterViewInit, OnDestroy {
     );
   }
 
-  /** Count for the collapsible secondary filters, which exclude the query field. */
+  /** Counts active hidden categories: studios and tags count once each. */
   protected secondaryFilterCount(): number {
-    return (
-      this.selectedStudios().length +
-      this.selectedTags().length +
-      (this.favoritePerformersOnly() ? 1 : 0) +
-      (this.favoriteStudiosOnly() ? 1 : 0) +
-      (this.favoriteTagsOnly() ? 1 : 0)
-    );
+    return Number(this.selectedStudios().length > 0) + Number(this.selectedTags().length > 0);
   }
 
   protected libraryStateLabel(): string {
@@ -595,7 +656,7 @@ export class LibraryPageComponent implements OnInit, AfterViewInit, OnDestroy {
   }
 
   protected libraryControlsNote(): string {
-    return 'Filters apply to indexed local scenes. Favorite overlay toggles use Stash favorites only.';
+    return 'Filters apply to indexed local scenes. Clear refinements keeps the query, source and order.';
   }
 
   protected emptyStateTitle(): string {
@@ -642,27 +703,33 @@ export class LibraryPageComponent implements OnInit, AfterViewInit, OnDestroy {
     return `Query: ${this.queryTerm().trim()}`;
   }
 
-  protected clearQueryFilter(): void {
+  protected clearQueryFilter(trigger?: HTMLButtonElement): void {
+    this.focusAfterChipRemoval(trigger);
     this.onQueryChanged('');
   }
 
-  protected clearStudioFilter(studioId: string): void {
+  protected clearStudioFilter(studioId: string, trigger?: HTMLButtonElement): void {
+    this.focusAfterChipRemoval(trigger);
     this.onStudioSelectionChanged(this.selectedStudioIds().filter((id) => id !== studioId));
   }
 
-  protected clearTagFilter(tagId: string): void {
+  protected clearTagFilter(tagId: string, trigger?: HTMLButtonElement): void {
+    this.focusAfterChipRemoval(trigger);
     this.onTagSelectionChanged(this.selectedTagIds().filter((id) => id !== tagId));
   }
 
-  protected clearFavoritePerformersFilter(): void {
+  protected clearFavoritePerformersFilter(trigger?: HTMLButtonElement): void {
+    this.focusAfterChipRemoval(trigger);
     this.onFavoritePerformersOnlyChanged(false);
   }
 
-  protected clearFavoriteStudiosFilter(): void {
+  protected clearFavoriteStudiosFilter(trigger?: HTMLButtonElement): void {
+    this.focusAfterChipRemoval(trigger);
     this.onFavoriteStudiosOnlyChanged(false);
   }
 
-  protected clearFavoriteTagsFilter(): void {
+  protected clearFavoriteTagsFilter(trigger?: HTMLButtonElement): void {
+    this.focusAfterChipRemoval(trigger);
     this.onFavoriteTagsOnlyChanged(false);
   }
 
@@ -823,6 +890,35 @@ export class LibraryPageComponent implements OnInit, AfterViewInit, OnDestroy {
       href: item.viewUrl,
       ariaLabel: `View ${item.title} in Stash`,
     };
+  }
+
+  private focusAfterChipRemoval(trigger: HTMLButtonElement | undefined): void {
+    if (!trigger) {
+      return;
+    }
+
+    const chips = Array.from(
+      this.host.nativeElement.querySelectorAll<HTMLButtonElement>('.filter-chip'),
+    );
+    const index = chips.indexOf(trigger);
+
+    afterNextRender(
+      () => {
+        const ownerDocument = trigger.ownerDocument;
+        const active = ownerDocument.activeElement;
+        if (active !== ownerDocument.body && active !== trigger) {
+          return;
+        }
+
+        const remaining =
+          this.host.nativeElement.querySelectorAll<HTMLButtonElement>('.filter-chip');
+        (
+          remaining[Math.min(Math.max(index, 0), remaining.length - 1)] ??
+          this.host.nativeElement.querySelector<HTMLElement>('#library-query')
+        )?.focus();
+      },
+      { injector: this.injector },
+    );
   }
 
   private formatDateTime(value: string | null): string {

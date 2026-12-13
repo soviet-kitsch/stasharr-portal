@@ -632,7 +632,7 @@ describe('StudioPageComponent', () => {
     expect(trigger.querySelector('.pi-star')).toBeTruthy();
   });
 
-  it('uses the primary TPDB ranked source and keeps Trending links scoped', async () => {
+  it('renders the primary TPDB ranked source through the visible Sort control without permanent links', async () => {
     const { fixture, discoverService } = await renderPage(
       { sort: 'TRENDING' },
       buildStudio(),
@@ -641,8 +641,144 @@ describe('StudioPageComponent', () => {
     expect(discoverService.getScenesFeed).toHaveBeenCalledTimes(1);
     expect(discoverService.getScenesFeed.mock.lastCall?.[2]).toBe('TRENDING');
     expect(discoverService.getScenesFeed.mock.lastCall?.[10]).toBe('TPDB');
-    expect(fixture.nativeElement.textContent).toContain('ThePornDB Trending');
-    expect(fixture.nativeElement.textContent).toContain('Trending ranks are per source.');
+    const root = fixture.nativeElement as HTMLElement;
+    expect(root.textContent).toContain('Trending ranks are per source.');
+    expect(root.textContent).toContain('Showing Trending for ThePornDB.');
+    expect(root.textContent).not.toContain('ThePornDB Trending');
+    expect(root.querySelector('#studio-scenes-sort')).toBeTruthy();
+    expect(root.querySelector('.sort-direction-toggle')).toBeNull();
+  });
+
+  it('keeps source, order, favorites and studio context visible while folding secondary filters and returning focus on Escape', async () => {
+    const { fixture, discoverService } = await renderPage(
+      {
+        performers: 'p-1,p-2',
+        performerMode: 'AND',
+        tags: 't-1,t-2',
+        mode: 'AND',
+        includeChildStudios: 'true',
+      },
+      buildStudio({
+        childStudios: [
+          {
+            id: 'child-1',
+            name: 'Child Studio',
+            imageUrl: null,
+            aliases: [],
+            deleted: false,
+            isFavorite: false,
+            createdAt: '2026-01-01',
+            updatedAt: '2026-03-01',
+          },
+        ],
+      }),
+    );
+    const root = fixture.nativeElement as HTMLElement;
+    const component = fixture.componentInstance as any;
+    const panel = root.querySelector<HTMLElement>('#studio-filters-panel')!;
+    const toggle = root.querySelector<HTMLButtonElement>('[data-testid="studio-filters-toggle"]')!;
+
+    expect(panel.hidden).toBe(true);
+    expect(toggle.textContent).toContain('Filters (3)');
+    expect(component.activeFilterCount()).toBe(3);
+    expect(root.querySelector('#studio-scenes-favorites')).toBeTruthy();
+    expect(root.querySelector('.studio-context')?.textContent).toContain(
+      'Scenes for Studio One and its child studios',
+    );
+    expect(panel.contains(root.querySelector('#studio-scenes-favorites'))).toBe(false);
+    expect(panel.contains(root.querySelector('.studio-network-toggle'))).toBe(true);
+    expect(panel.contains(toggle)).toBe(false);
+
+    const callsBeforeDisclosure = discoverService.getScenesFeed.mock.calls.length;
+    toggle.click();
+    fixture.detectChanges();
+    expect(panel.hidden).toBe(false);
+    expect(discoverService.getScenesFeed).toHaveBeenCalledTimes(callsBeforeDisclosure);
+
+    toggle.focus();
+    toggle.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }),
+    );
+    fixture.detectChanges();
+    expect(panel.hidden).toBe(true);
+    expect(document.activeElement).toBe(toggle);
+  });
+
+  it('clears refinements without losing the fixed studio, source and order, then resets the view defaults', async () => {
+    const { fixture, discoverService } = await renderPage(
+      {
+        source: 'ALL',
+        dir: 'ASC',
+        fav: 'STUDIO',
+        performers: 'p-1,p-2',
+        performerMode: 'AND',
+        tags: 't-1,t-2',
+        mode: 'AND',
+        includeChildStudios: 'true',
+      },
+      buildStudio({
+        childStudios: [
+          {
+            id: 'child-1',
+            name: 'Child Studio',
+            imageUrl: null,
+            aliases: [],
+            deleted: false,
+            isFavorite: false,
+            createdAt: '2026-01-01',
+            updatedAt: '2026-03-01',
+          },
+        ],
+      }),
+    );
+    const component = fixture.componentInstance as any;
+    const callsBefore = discoverService.getScenesFeed.mock.calls.length;
+
+    component.clearRefinements();
+    expect(component.selectedSource()).toBe('ALL');
+    expect(component.sceneSort()).toBe('DATE');
+    expect(component.sceneSortDirection()).toBe('ASC');
+    expect(component.selectedFavorites()).toBe('NONE');
+    expect(component.selectedPerformers()).toEqual([]);
+    expect(component.selectedPerformerMode()).toBe('OR');
+    expect(component.selectedTags()).toEqual([]);
+    expect(component.selectedTagMode()).toBe('OR');
+    expect(component.includeChildStudios()).toBe(false);
+    expect(discoverService.getScenesFeed).toHaveBeenCalledTimes(callsBefore + 1);
+    expect(discoverService.getScenesFeed.mock.lastCall?.[7]).toEqual(['studio-1']);
+
+    component.selectedSource.set('TPDB');
+    component.sceneSort.set('TRENDING');
+    component.sceneSortDirection.set('ASC');
+    component.resetView();
+    expect(component.selectedSource()).toBe('ALL');
+    expect(component.sceneSort()).toBe('DATE');
+    expect(component.sceneSortDirection()).toBe('DESC');
+    expect(component.selectedFavorites()).toBe('NONE');
+    expect(component.includeChildStudios()).toBe(false);
+    expect(discoverService.getScenesFeed).toHaveBeenCalledTimes(callsBefore + 2);
+    expect(discoverService.getScenesFeed.mock.lastCall?.[7]).toEqual(['studio-1']);
+  });
+
+  it('omits unsupported and one-choice selectors from the primary row', async () => {
+    const data = structuredClone(readyDiscoveryData) as any;
+    const capabilities = data[Object.keys(data)[0]].capabilities;
+    const tpdbDate = capabilities.surfaces.STUDIO_SCENES.choices.find(
+      (choice: { source: string; sort: string }) =>
+        choice.source === 'TPDB' && choice.sort === 'DATE',
+    );
+    tpdbDate.filters.favorites = [];
+    tpdbDate.filters.tagModes = ['OR'];
+    const { fixture } = await renderPage(
+      { source: 'TPDB', sort: 'DATE', tags: 'tpdb:one,tpdb:two' },
+      buildStudio(),
+      data,
+    );
+    const root = fixture.nativeElement as HTMLElement;
+
+    expect(root.querySelector('#studio-scenes-favorites')).toBeNull();
+    expect(root.querySelector('#studio-scenes-tag-mode')).toBeNull();
+    expect(root.querySelector('.studio-network-toggle')).toBeNull();
   });
 
   it('keeps over-limit studio deep links blocked until the filter scope is valid', async () => {
@@ -742,5 +878,56 @@ describe('StudioPageComponent', () => {
     expect(discoverService.getScenesFeed).toHaveBeenCalledTimes(3);
     expect(discoverService.getScenesFeed.mock.lastCall?.[0]).toBe(1);
     expect(discoverService.getScenesFeed.mock.lastCall?.[12]).toBeUndefined();
+  });
+
+  it('replaces a misleading ranked ASC URL in place with one DESC request', async () => {
+    const { fixture, discoverService, navigateSpy, queryParamMap$ } = await renderPage(
+      {
+        sort: 'TRENDING',
+        dir: 'ASC',
+        source: 'TPDB',
+        tags: 'tpdb:one',
+        returnTo: '/studios',
+      },
+      buildStudio(),
+      readyDiscoveryData,
+    );
+
+    expect(navigateSpy).toHaveBeenCalledTimes(1);
+    expect(navigateSpy).toHaveBeenCalledWith(
+      [],
+      expect.objectContaining({
+        queryParams: { dir: null },
+        queryParamsHandling: 'merge',
+        replaceUrl: true,
+      }),
+    );
+    expect(discoverService.getScenesFeed).toHaveBeenCalledTimes(1);
+    expect(discoverService.getScenesFeed.mock.lastCall?.[2]).toBe('TRENDING');
+    expect(discoverService.getScenesFeed.mock.lastCall?.[3]).toBe('DESC');
+
+    // The replaceUrl echo no longer carries `dir`; it must not add history or a request.
+    queryParamMap$.next(
+      convertToParamMap({
+        sort: 'TRENDING',
+        source: 'TPDB',
+        tags: 'tpdb:one',
+        returnTo: '/studios',
+      }),
+    );
+    fixture.detectChanges();
+    expect(navigateSpy).toHaveBeenCalledTimes(1);
+    expect(discoverService.getScenesFeed).toHaveBeenCalledTimes(1);
+  });
+
+  it('preserves an ordinary ASC direction without rewriting the URL', async () => {
+    const { discoverService, navigateSpy } = await renderPage(
+      { sort: 'DATE', dir: 'ASC', returnTo: '/studios' },
+      buildStudio(),
+      readyDiscoveryData,
+    );
+
+    expect(navigateSpy).not.toHaveBeenCalled();
+    expect(discoverService.getScenesFeed.mock.lastCall?.[3]).toBe('ASC');
   });
 });

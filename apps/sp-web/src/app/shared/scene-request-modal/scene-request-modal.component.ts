@@ -5,11 +5,14 @@ import {
   Input,
   OnChanges,
   OnDestroy,
+  OnInit,
   Output,
+  ViewChild,
   computed,
   inject,
   signal,
 } from '@angular/core';
+import { ActivatedRoute } from '@angular/router';
 import { FormControl, FormGroup, ReactiveFormsModule, Validators } from '@angular/forms';
 import { finalize } from 'rxjs';
 import { Subscription } from 'rxjs';
@@ -26,6 +29,24 @@ import {
   SubmitSceneRequestPayload,
   ResumeSceneRequestPayload,
 } from '../../core/api/discover.types';
+import { RequestDiagnosticsComponent } from '../request-diagnostics/request-diagnostics.component';
+import {
+  SceneRequestConfirmation,
+  SceneRequestConfirmationHandoff,
+} from './scene-request-confirmation-handoff';
+
+const NEW_REQUEST_OUTCOME = 'REQUEST_CREATED';
+const REVIEW_OUTCOMES = new Set(['NEEDS_IDENTIFICATION', 'UPSTREAM_BLOCKED', 'IMPORT_PENDING']);
+// Only outcomes whose API path upserts the local request row for the returned
+// scene identity are safe to follow with the read-only inspection.
+const TRACKED_EXISTING_OUTCOMES = new Set([
+  'ALREADY_AVAILABLE',
+  'ENTRY_REUSED',
+  'ALREADY_QUEUED',
+  'ALREADY_SEARCHING',
+  'SEARCH_STARTED',
+  ...REVIEW_OUTCOMES,
+]);
 
 type StringSelectOption = {
   label: string;
@@ -49,17 +70,21 @@ type NumberSelectOption = {
     Select,
     ToggleSwitch,
     MultiSelect,
+    RequestDiagnosticsComponent,
   ],
   templateUrl: './scene-request-modal.component.html',
   styleUrl: './scene-request-modal.component.scss',
 })
-export class SceneRequestModalComponent implements OnChanges, OnDestroy {
+export class SceneRequestModalComponent implements OnChanges, OnInit, OnDestroy {
   private readonly discoverService = inject(DiscoverService);
   private readonly notifications = inject(AppNotificationsService);
+  private readonly confirmationHandoff = inject(SceneRequestConfirmationHandoff);
+  private readonly route = inject(ActivatedRoute, { optional: true });
   private loadedForSceneId: string | null = null;
   private loadedScope: string | null = null;
   private loadingSceneId: string | null = null;
   private optionsLoadSub: Subscription | null = null;
+  private inspectionScrollTop: number | null = null;
 
   @Input() open = false;
   @Input() sceneId: string | null = null;
@@ -73,12 +98,18 @@ export class SceneRequestModalComponent implements OnChanges, OnDestroy {
 
   @Output() closed = new EventEmitter<void>();
   @Output() submitted = new EventEmitter<string>();
+  @ViewChild('viewRequestDiagnostics')
+  private viewRequestDiagnostics?: RequestDiagnosticsComponent;
 
   protected readonly requestOptionsLoading = signal(false);
   protected readonly requestOptionsError = signal<string | null>(null);
   protected readonly requestOptions = signal<SceneRequestOptions | null>(null);
   protected readonly requestSubmitLoading = signal(false);
   protected readonly requestSubmitError = signal<string | null>(null);
+  protected readonly confirmation = signal<SceneRequestConfirmation | null>(null);
+  protected readonly viewRequestTarget = signal<{ sceneId: string; sceneTitle: string } | null>(
+    null,
+  );
 
   protected readonly dialogBreakpoints = {
     '960px': '94vw',
@@ -135,15 +166,25 @@ export class SceneRequestModalComponent implements OnChanges, OnDestroy {
     tags: new FormControl<number[]>([], { nonNullable: true }),
   });
 
+  ngOnInit(): void {
+    this.consumeHandedOffConfirmation();
+  }
+
   ngOnChanges(): void {
     if (!this.open) {
       this.loadedForSceneId = null;
       this.cancelOptionsLoad();
       this.requestOptionsLoading.set(false);
       this.requestSubmitLoading.set(false);
+      this.consumeHandedOffConfirmation();
+      this.clearConfirmationForCurrentContext();
       return;
     }
 
+    // A fresh request flow replaces any feedback from an earlier submission and
+    // discards a handoff that was never consumed by a same-view remount.
+    this.confirmationHandoff.clear();
+    this.confirmation.set(null);
     this.requestSubmitError.set(null);
 
     const nextSceneId = this.sceneId?.trim() ?? '';
@@ -165,6 +206,10 @@ export class SceneRequestModalComponent implements OnChanges, OnDestroy {
 
   ngOnDestroy(): void {
     this.cancelOptionsLoad();
+    const current = this.confirmation();
+    if (current && current.sceneId === (this.sceneId?.trim() ?? '')) {
+      this.confirmationHandoff.handOff(this.routeSnapshot(), current);
+    }
   }
 
   protected defaultSourceLabel(source: string | undefined): string {
@@ -246,6 +291,7 @@ export class SceneRequestModalComponent implements OnChanges, OnDestroy {
       this.submissionBody = body;
       this.submissionKey = newOperationKey();
     }
+    const submittedTitle = this.sceneTitle?.trim() ?? '';
     this.requestSubmitLoading.set(true);
     this.requestSubmitError.set(null);
 
@@ -263,23 +309,57 @@ export class SceneRequestModalComponent implements OnChanges, OnDestroy {
       .subscribe({
         next: (response) => {
           this.submissionBody = '';
+          const outcome = response.outcome ?? '';
+          const reviewOutcome = REVIEW_OUTCOMES.has(outcome);
           const summary =
             response.message ??
             (response.alreadyExists
               ? 'Scene already present; no duplicate request sent'
               : 'Scene request submitted to Whisparr');
-          if (
-            ['NEEDS_IDENTIFICATION', 'UPSTREAM_BLOCKED', 'IMPORT_PENDING'].includes(
-              response.outcome ?? '',
-            )
-          ) {
-            this.notifications.info(
-              summary,
-              'Review the existing file or queue entry on Acquisition.',
-            );
-          } else this.notifications.success(summary, 'Track progress on Acquisition.');
-          this.submitted.emit(currentSceneId);
-          this.closed.emit();
+          const reviewDetail = 'Review the existing file or queue entry on Acquisition.';
+          const progressDetail = 'Track progress on Acquisition.';
+          // The response identity must be stable and match what was submitted.
+          // Both a newly created entry and the API-guaranteed tracked existing
+          // outcomes (upserted local request row) can be followed read-only.
+          const responseStashId =
+            typeof response.stashId === 'string' ? response.stashId.trim() : '';
+          const identityMatches =
+            responseStashId !== '' &&
+            responseStashId === currentSceneId &&
+            this.sceneId?.trim() === currentSceneId;
+          const trackedNewRequest =
+            response.accepted === true &&
+            response.alreadyExists === false &&
+            outcome === NEW_REQUEST_OUTCOME &&
+            identityMatches;
+          // The Acquisition re-request flow keeps its established feedback; only
+          // the regular request flow follows an existing tracked identity.
+          const trackedExistingRequest =
+            !this.rerequest &&
+            response.accepted === true &&
+            response.alreadyExists === true &&
+            TRACKED_EXISTING_OUTCOMES.has(outcome) &&
+            identityMatches;
+
+          if (trackedNewRequest || trackedExistingRequest) {
+            this.viewRequestTarget.set({ sceneId: currentSceneId, sceneTitle: submittedTitle });
+            this.confirmation.set({
+              sceneId: currentSceneId,
+              sceneTitle: submittedTitle,
+              message: summary,
+              detail: reviewOutcome ? reviewDetail : progressDetail,
+            });
+          } else if (reviewOutcome) {
+            // Untracked or mismatched review outcome: keep the informational toast.
+            this.notifications.info(summary, reviewDetail);
+          } else {
+            // Informational fallback: no reliable tracked identity to open.
+            this.notifications.success(summary, progressDetail);
+          }
+          if (this.sceneId?.trim() === currentSceneId) {
+            this.submitted.emit(currentSceneId);
+            this.closed.emit();
+          }
         },
         error: (error) => {
           if (error.error?.actionState === 'FAILED' || (error.status && error.status !== 409))
@@ -298,6 +378,64 @@ export class SceneRequestModalComponent implements OnChanges, OnDestroy {
           );
         },
       });
+  }
+
+  protected openConfirmationDetails(trigger?: HTMLElement): void {
+    this.inspectionScrollTop = this.currentScrollTop();
+    this.viewRequestDiagnostics?.show(trigger);
+    if (trigger) {
+      trigger.addEventListener('focus', this.restoreInspectionScroll, { once: true });
+    }
+  }
+
+  protected dismissConfirmation(): void {
+    this.confirmation.set(null);
+  }
+
+  private restoreInspectionScroll = (): void => {
+    const saved = this.inspectionScrollTop;
+    this.inspectionScrollTop = null;
+    if (saved === null || typeof window === 'undefined' || this.currentScrollTop() === saved) {
+      return;
+    }
+    // The read-only dialog returns focus here after it closes. Only correct a
+    // close that moved the document, so later reader scrolling is untouched.
+    window.scrollTo(0, saved);
+  };
+
+  private currentScrollTop(): number | null {
+    if (typeof window === 'undefined') {
+      return null;
+    }
+    const scroller = document.scrollingElement ?? document.documentElement;
+    return Math.round(scroller?.scrollTop ?? 0);
+  }
+
+  private consumeHandedOffConfirmation(): void {
+    if (this.confirmation() || this.rerequest) {
+      return;
+    }
+    const currentSceneId = this.sceneId?.trim() ?? '';
+    if (!currentSceneId) {
+      return;
+    }
+    const handedOff = this.confirmationHandoff.take(this.routeSnapshot(), currentSceneId);
+    if (!handedOff) {
+      return;
+    }
+    this.confirmation.set(handedOff);
+    this.viewRequestTarget.set({ sceneId: handedOff.sceneId, sceneTitle: handedOff.sceneTitle });
+  }
+
+  private routeSnapshot(): unknown {
+    return this.route?.snapshot ?? null;
+  }
+
+  private clearConfirmationForCurrentContext(): void {
+    const current = this.confirmation();
+    if (current && current.sceneId !== (this.sceneId?.trim() ?? '')) {
+      this.confirmation.set(null);
+    }
   }
 
   private optionsScope(): 'single' | 'batch' | 'resume' {

@@ -1,9 +1,8 @@
 <main class="app-page-shell app-page-shell--wide">
-  <header class="app-page-header__copy">
+  <header class="page-head">
     <h1>Library</h1>
-    <p class="app-page-lede">Browse scenes already indexed from your local Stash library.</p>
     @if (!loading() && !error()) {
-      <p class="state app-page-meta">{{ libraryStateLabel() }}</p>
+      <p class="state">{{ libraryStateLabel() }}</p>
     }
   </header>
 
@@ -25,36 +24,7 @@
   }
 
   <section class="controls-shell app-section-panel app-control-shell" aria-label="Library controls">
-    <div class="controls-header app-control-shell__header">
-      <span class="controls-title app-control-title">Local Library</span>
-      <div class="controls-actions app-action-row">
-        @if (compactViewport()) {
-          <button
-            type="button"
-            class="filters-toggle"
-            aria-controls="library-secondary-filters"
-            [attr.aria-expanded]="!secondaryFiltersHidden()"
-            (click)="toggleSecondaryFilters()"
-          >
-            Filters
-            @if (secondaryFilterCount() > 0) {
-              <span class="filters-count"> ({{ secondaryFilterCount() }})</span>
-            }
-          </button>
-        }
-        <button
-          type="button"
-          class="reset-filters-button"
-          [disabled]="!hasActiveFilters()"
-          title="Clear filters and return to the default local library view"
-          (click)="resetFilters()"
-        >
-          Clear Filters
-        </button>
-      </div>
-    </div>
-
-    <div class="controls-row controls-primary app-control-grid">
+    <div class="control-row">
       <label class="control-field control-field--source app-control-field">
         <span class="app-control-label">Source</span>
         <p-select
@@ -69,8 +39,21 @@
         />
       </label>
 
+      <label class="control-field control-field--query app-control-field">
+        <span class="app-control-label">Search</span>
+        <input
+          id="library-query"
+          class="app-control-input"
+          type="search"
+          inputmode="search"
+          [ngModel]="queryTerm()"
+          (ngModelChange)="onQueryChanged($event)"
+          placeholder="Search titles, descriptions, or studios"
+        />
+      </label>
+
       <div class="control-field control-field--sort app-control-field">
-        <span class="app-control-label">Sort By</span>
+        <span class="app-control-label">Order</span>
         <div class="sort-with-direction app-control-inline">
           <p-select
             inputId="library-sort"
@@ -94,153 +77,63 @@
         </div>
       </div>
 
-      <label class="control-field control-field--query app-control-field">
-        <span class="app-control-label">Text Query</span>
-        <input
-          class="app-control-input"
-          type="search"
-          inputmode="search"
-          [ngModel]="queryTerm()"
-          (ngModelChange)="onQueryChanged($event)"
-          placeholder="Search titles, descriptions, or studios"
-        />
-      </label>
+      <div class="control-field control-field--favorites app-control-field">
+        <span class="app-control-label" id="library-favorites-label">Stash Favorites</span>
+        <button
+          #favoritesToggle
+          type="button"
+          class="favorites-toggle"
+          data-testid="library-favorites-toggle"
+          aria-controls="library-favorites-panel"
+          [attr.aria-expanded]="favoritesOpen()"
+          [attr.aria-label]="
+            'Stash favorites, ' + favoriteCategoryCount() + ' of 3 categories selected'
+          "
+          (click)="toggleFavoritesPanel()"
+          (keydown.escape)="closeFavoritesPanel()"
+        >
+          <span class="favorites-toggle-label">{{ favoritesSummary() }}</span>
+          <i class="pi pi-angle-down" [class.open]="favoritesOpen()" aria-hidden="true"></i>
+        </button>
+      </div>
+
+      <button
+        #filtersToggle
+        type="button"
+        class="filters-toggle"
+        data-testid="library-filters-toggle"
+        aria-controls="library-secondary-filters"
+        [attr.aria-expanded]="filtersOpen()"
+        (click)="toggleSecondaryFilters()"
+        (keydown.escape)="closeSecondaryFilters()"
+      >
+        <span>Filters ({{ secondaryFilterCount() }})</span>
+        <i class="pi pi-angle-down" [class.open]="filtersOpen()" aria-hidden="true"></i>
+      </button>
     </div>
 
-    @if (hasNarrowingFilters()) {
-      <div class="active-filters" data-testid="library-active-filters">
-        <span class="active-filters-label">Active filters</span>
-        <div class="active-filters-list">
-          @if (queryTerm().trim().length > 0) {
-            <button type="button" class="filter-chip" (click)="clearQueryFilter()">
-              {{ queryFilterLabel() }}
-              <i class="pi pi-times" aria-hidden="true"></i>
-            </button>
-          }
-
-          @for (studio of selectedStudios(); track studio.id) {
-            <button type="button" class="filter-chip" (click)="clearStudioFilter(studio.id)">
-              Studio: {{ studio.label }}
-              <i class="pi pi-times" aria-hidden="true"></i>
-            </button>
-          }
-
-          @for (tag of selectedTags(); track tag.id) {
-            <button type="button" class="filter-chip" (click)="clearTagFilter(tag.id)">
-              Tag: {{ tag.name }}
-              <i class="pi pi-times" aria-hidden="true"></i>
-            </button>
-          }
-
-          @if (favoritePerformersOnly()) {
-            <button type="button" class="filter-chip" (click)="clearFavoritePerformersFilter()">
-              Favorite performers
-              <i class="pi pi-times" aria-hidden="true"></i>
-            </button>
-          }
-
-          @if (favoriteStudiosOnly()) {
-            <button type="button" class="filter-chip" (click)="clearFavoriteStudiosFilter()">
-              Favorite studios
-              <i class="pi pi-times" aria-hidden="true"></i>
-            </button>
-          }
-
-          @if (favoriteTagsOnly()) {
-            <button type="button" class="filter-chip" (click)="clearFavoriteTagsFilter()">
-              Favorite tags
-              <i class="pi pi-times" aria-hidden="true"></i>
-            </button>
-          }
+    @if (favoritesOpen()) {
+      <div
+        id="library-favorites-panel"
+        class="favorites-panel"
+        data-testid="library-favorites-panel"
+        role="group"
+        aria-labelledby="library-favorites-heading"
+        (keydown.escape)="closeFavoritesPanel()"
+        (document:keydown.escape)="closeFavoritesPanel()"
+      >
+        <div class="favorites-panel-head">
+          <span class="eyebrow" id="library-favorites-heading">Stash Favorites</span>
+          <span class="favorites-selected">{{ favoriteCategoryCount() }} of 3 selected</span>
+          <button type="button" class="secondary-link small" (click)="closeFavoritesPanel()">
+            Done
+          </button>
         </div>
-      </div>
-    }
-
-    <div
-      id="library-secondary-filters"
-      class="controls-secondary app-control-grid"
-      [attr.hidden]="secondaryFiltersHidden() ? '' : null"
-    >
-      <label class="control-field control-field--studio app-control-field">
-        <span class="app-control-label">Studio Filter</span>
-        <p-multiselect
-          inputId="library-studios"
-          [ngModel]="studioSelectedIdsModel()"
-          (ngModelChange)="onStudioSelectionChanged($event)"
-          (onFilter)="onStudioFilterChanged($event.filter)"
-          (onPanelHide)="onStudioFilterPanelHide()"
-          [filter]="true"
-          [filterValue]="studioSearchTerm()"
-          filterPlaceHolder="Search local studios"
-          [loading]="studioSearchLoading()"
-          [options]="studioSelectOptions()"
-          optionLabel="label"
-          optionValue="value"
-          [showToggleAll]="false"
-          display="chip"
-          [emptyMessage]="studioSelectEmptyMessage()"
-          [emptyFilterMessage]="studioSelectEmptyMessage()"
-          [resetFilterOnHide]="true"
-          [appendTo]="'body'"
-          [panelStyle]="libraryOverlayPanelStyle"
-          panelStyleClass="app-overlay-panel library-overlay-panel"
-          placeholder="Choose local studios"
-          scrollHeight="16rem"
-        >
-          <ng-template #item let-option>
-            <span class="library-overlay-option">{{ option.label }}</span>
-          </ng-template>
-        </p-multiselect>
-      </label>
-
-      <label class="control-field control-field--tag app-control-field">
-        <span class="app-control-label">Tag Filter</span>
-        <div class="tag-input-row app-control-inline">
-          <p-multiselect
-            inputId="library-tags"
-            [ngModel]="selectedTagIdsModel()"
-            (ngModelChange)="onTagSelectionChanged($event)"
-            (onFilter)="onTagFilterChanged($event.filter)"
-            (onPanelHide)="onTagFilterPanelHide()"
-            [filter]="true"
-            [filterValue]="tagSearchTerm()"
-            filterPlaceHolder="Search local tags"
-            [loading]="tagSearchLoading()"
-            [options]="tagSelectOptions()"
-            optionLabel="label"
-            optionValue="value"
-            [showToggleAll]="false"
-            display="chip"
-            [emptyMessage]="tagSelectEmptyMessage()"
-            [emptyFilterMessage]="tagSelectEmptyMessage()"
-            [resetFilterOnHide]="true"
-            [appendTo]="'body'"
-            [panelStyle]="libraryOverlayPanelStyle"
-            panelStyleClass="app-overlay-panel library-overlay-panel"
-            placeholder="Select matching tags"
-            scrollHeight="16rem"
-          >
-            <ng-template #item let-option>
-              <span class="library-overlay-option">{{ option.label }}</span>
-            </ng-template>
-          </p-multiselect>
-          <p-select
-            class="tag-mode-select"
-            inputId="library-tag-mode"
-            [ngModel]="selectedTagMode()"
-            (ngModelChange)="onTagMatchModeChanged($event)"
-            [options]="tagMatchOptions"
-            optionLabel="label"
-            optionValue="value"
-            [appendTo]="'body'"
-            panelStyleClass="app-overlay-panel"
-          />
-        </div>
-      </label>
-
-      <div class="control-field control-field--favorites app-control-field">
-        <span class="app-control-label">Local Favorite Overlays</span>
-        <div class="local-favorites-toggles">
+        <p class="favorites-note">
+          Independent Stash favorites filters. All selected categories must match: a scene must be a
+          favorite in every category you enable.
+        </p>
+        <div class="favorites-options">
           <button
             type="button"
             class="filter-toggle"
@@ -270,9 +163,208 @@
           </button>
         </div>
       </div>
+    }
+
+    <div
+      id="library-secondary-filters"
+      class="filters-panel"
+      data-testid="library-filters-panel"
+      role="group"
+      aria-label="Secondary library filters"
+      [attr.hidden]="secondaryFiltersHidden() ? '' : null"
+      (keydown.escape)="closeSecondaryFilters()"
+    >
+      <div class="filters-panel-head">
+        <button
+          type="button"
+          class="clear-refinements-button"
+          data-testid="library-clear-refinements"
+          [disabled]="!hasActiveRefinements()"
+          title="Clear performers, studios, tags and favorites; keep the query, source and order"
+          (click)="clearRefinements()"
+        >
+          Clear refinements
+        </button>
+        <button
+          type="button"
+          class="reset-filters-button"
+          data-testid="library-reset-view"
+          [disabled]="!hasActiveFilters()"
+          title="Reset the query, source, order and refinements to the default library view"
+          (click)="resetFilters()"
+        >
+          Reset view
+        </button>
+      </div>
+
+      <p class="controls-note app-control-note">{{ libraryControlsNote() }}</p>
+
+      <div class="filters-row">
+        <label class="control-field control-field--studio app-control-field">
+          <span class="app-control-label">Studio Filter</span>
+          <p-multiselect
+            inputId="library-studios"
+            [ngModel]="studioSelectedIdsModel()"
+            (ngModelChange)="onStudioSelectionChanged($event)"
+            (onFilter)="onStudioFilterChanged($event.filter)"
+            (onPanelHide)="onStudioFilterPanelHide()"
+            [filter]="true"
+            [filterValue]="studioSearchTerm()"
+            filterPlaceHolder="Search local studios"
+            [loading]="studioSearchLoading()"
+            [options]="studioSelectOptions()"
+            optionLabel="label"
+            optionValue="value"
+            [showToggleAll]="false"
+            display="chip"
+            [emptyMessage]="studioSelectEmptyMessage()"
+            [emptyFilterMessage]="studioSelectEmptyMessage()"
+            [resetFilterOnHide]="true"
+            [appendTo]="'body'"
+            [panelStyle]="libraryOverlayPanelStyle"
+            panelStyleClass="app-overlay-panel library-overlay-panel"
+            placeholder="Choose local studios"
+            scrollHeight="16rem"
+          >
+            <ng-template #item let-option>
+              <span class="library-overlay-option">{{ option.label }}</span>
+            </ng-template>
+          </p-multiselect>
+        </label>
+
+        <label class="control-field control-field--tag app-control-field">
+          <span class="app-control-label">Tag Filter</span>
+          <div class="tag-input-row app-control-inline">
+            <p-multiselect
+              inputId="library-tags"
+              [ngModel]="selectedTagIdsModel()"
+              (ngModelChange)="onTagSelectionChanged($event)"
+              (onFilter)="onTagFilterChanged($event.filter)"
+              (onPanelHide)="onTagFilterPanelHide()"
+              [filter]="true"
+              [filterValue]="tagSearchTerm()"
+              filterPlaceHolder="Search local tags"
+              [loading]="tagSearchLoading()"
+              [options]="tagSelectOptions()"
+              optionLabel="label"
+              optionValue="value"
+              [showToggleAll]="false"
+              display="chip"
+              [emptyMessage]="tagSelectEmptyMessage()"
+              [emptyFilterMessage]="tagSelectEmptyMessage()"
+              [resetFilterOnHide]="true"
+              [appendTo]="'body'"
+              [panelStyle]="libraryOverlayPanelStyle"
+              panelStyleClass="app-overlay-panel library-overlay-panel"
+              placeholder="Select matching tags"
+              scrollHeight="16rem"
+            >
+              <ng-template #item let-option>
+                <span class="library-overlay-option">{{ option.label }}</span>
+              </ng-template>
+            </p-multiselect>
+            @if (selectedTags().length >= 2) {
+              <p-select
+                class="tag-mode-select"
+                inputId="library-tag-mode"
+                [ngModel]="selectedTagMode()"
+                (ngModelChange)="onTagMatchModeChanged($event)"
+                [options]="tagMatchOptions"
+                optionLabel="label"
+                optionValue="value"
+                [appendTo]="'body'"
+                panelStyleClass="app-overlay-panel"
+              />
+            }
+          </div>
+        </label>
+      </div>
     </div>
 
-    <p class="controls-note app-control-note">{{ libraryControlsNote() }}</p>
+    @if (hasNarrowingFilters()) {
+      <div class="active-filters" data-testid="library-active-filters">
+        <span class="active-filters-label">Active filters</span>
+        <div class="active-filters-list">
+          @if (queryTerm().trim().length > 0) {
+            <button
+              #chipButton
+              type="button"
+              class="filter-chip"
+              [attr.aria-label]="'Remove query filter: ' + queryTerm().trim()"
+              (click)="clearQueryFilter(chipButton)"
+            >
+              {{ queryFilterLabel() }}
+              <i class="pi pi-times" aria-hidden="true"></i>
+            </button>
+          }
+
+          @for (studio of selectedStudios(); track studio.id) {
+            <button
+              #chipButton
+              type="button"
+              class="filter-chip"
+              [attr.aria-label]="'Remove studio filter: ' + studio.label"
+              (click)="clearStudioFilter(studio.id, chipButton)"
+            >
+              Studio: {{ studio.label }}
+              <i class="pi pi-times" aria-hidden="true"></i>
+            </button>
+          }
+
+          @for (tag of selectedTags(); track tag.id) {
+            <button
+              #chipButton
+              type="button"
+              class="filter-chip"
+              [attr.aria-label]="'Remove tag filter: ' + tag.name"
+              (click)="clearTagFilter(tag.id, chipButton)"
+            >
+              Tag: {{ tag.name }}
+              <i class="pi pi-times" aria-hidden="true"></i>
+            </button>
+          }
+
+          @if (favoritePerformersOnly()) {
+            <button
+              #chipButton
+              type="button"
+              class="filter-chip"
+              aria-label="Remove favorite performers filter"
+              (click)="clearFavoritePerformersFilter(chipButton)"
+            >
+              Favorite performers
+              <i class="pi pi-times" aria-hidden="true"></i>
+            </button>
+          }
+
+          @if (favoriteStudiosOnly()) {
+            <button
+              #chipButton
+              type="button"
+              class="filter-chip"
+              aria-label="Remove favorite studios filter"
+              (click)="clearFavoriteStudiosFilter(chipButton)"
+            >
+              Favorite studios
+              <i class="pi pi-times" aria-hidden="true"></i>
+            </button>
+          }
+
+          @if (favoriteTagsOnly()) {
+            <button
+              #chipButton
+              type="button"
+              class="filter-chip"
+              aria-label="Remove favorite tags filter"
+              (click)="clearFavoriteTagsFilter(chipButton)"
+            >
+              Favorite tags
+              <i class="pi pi-times" aria-hidden="true"></i>
+            </button>
+          }
+        </div>
+      </div>
+    }
   </section>
 
   @if (loading()) {

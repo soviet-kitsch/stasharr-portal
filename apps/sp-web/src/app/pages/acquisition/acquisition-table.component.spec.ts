@@ -72,6 +72,14 @@ function buttonByText(root: ParentNode, label: string): HTMLButtonElement | null
   );
 }
 
+/** Open the accessible Select affordance that reveals the bulk-selection chrome. */
+function enterSelection(fixture: any): void {
+  const toggle = buttonByText(fixture.nativeElement, 'Select requests');
+  expect(toggle).toBeTruthy();
+  toggle!.click();
+  fixture.detectChanges();
+}
+
 describe('acquisition table', () => {
   let http: HttpTestingController;
   let params: BehaviorSubject<ReturnType<typeof convertToParamMap>>;
@@ -117,6 +125,27 @@ describe('acquisition table', () => {
       target: item.getAttribute('target'),
       rel: item.getAttribute('rel'),
     }));
+  }
+  async function openAction(fixture: any, label: string) {
+    const direct = fixture.nativeElement.querySelector(
+      `[aria-label="${label}"]`,
+    ) as HTMLElement | null;
+    if (direct) {
+      direct.click();
+      fixture.detectChanges();
+      await fixture.whenStable();
+      return;
+    }
+    fixture.nativeElement.querySelector('[aria-label="More request actions"]').click();
+    fixture.detectChanges();
+    await fixture.whenStable();
+    const link = Array.from(
+      document.querySelectorAll<HTMLElement>('.app-request-overflow a.p-menu-item-link'),
+    ).find((item) => item.textContent?.trim() === label);
+    if (!link) throw new Error('Missing menu action: ' + label);
+    link.click();
+    fixture.detectChanges();
+    await fixture.whenStable();
   }
   it('shows a compact short status without fetching each scene or native history', () => {
     const { fixture } = setup();
@@ -243,6 +272,7 @@ describe('acquisition table', () => {
   });
   it('wraps every selection checkbox in a touch target label', () => {
     const { fixture } = setup();
+    enterSelection(fixture);
     const targets = Array.from(
       fixture.nativeElement.querySelectorAll('label.checkbox-target'),
     ) as HTMLLabelElement[];
@@ -256,7 +286,7 @@ describe('acquisition table', () => {
     );
     fixture.destroy();
   });
-  it('promotes labelled read-only controls first and keeps every eligible action in the More menu', async () => {
+  it('pins only Item History when no next inspection is supported and keeps every other action in More', async () => {
     const { fixture } = setup();
     const tableElement: HTMLElement = fixture.nativeElement;
     const inline = () =>
@@ -265,66 +295,84 @@ describe('acquisition table', () => {
           '.request-actions .responsive-actions > button',
         ),
       ).map((button) => button.getAttribute('aria-label'));
-    expect(inline()).toEqual(['Item History', 'Check Stash availability', 'More request actions']);
+    expect(inline()).toEqual(['Item History', 'More request actions']);
     const labelled = Array.from(
       tableElement.querySelectorAll<HTMLButtonElement>(
         '.responsive-actions > button.app-baseline-button:not(.app-icon-button)',
       ),
     ).map((button) => button.textContent?.trim());
-    expect(labelled).toEqual(['Item History', 'Check Stash availability']);
+    expect(labelled).toEqual(['Item History']);
     expect(
       fixture.nativeElement.querySelector('[aria-label="Item History"] .pi-history'),
-    ).not.toBeNull();
-    expect(
-      fixture.nativeElement.querySelector(
-        '[aria-label="Check Stash availability"] .pi-check-circle',
-      ),
     ).not.toBeNull();
     expect(fixture.nativeElement.querySelector('.row-actions details')).toBeNull();
     const menu = await openMenu(fixture);
     expect(menu.map((item) => item.label)).toEqual([
+      'Check Stash availability',
       'Re-request',
       'Search again',
       'Search Hydra',
       'Request details',
       'Delete request',
     ]);
-    expect(menu[0].icon).toContain('pi-cloud-download');
-    expect(menu[0].icon).not.toContain('pi-replay');
-    expect(menu[1].icon).toContain('pi-search');
-    expect(menu[2].icon).toContain('pi-globe');
-    expect(menu[3].icon).toContain('pi-cog');
-    expect(menu[4].icon).toContain('pi-trash');
+    expect(menu[0].icon).toContain('pi-check-circle');
+    expect(menu[1].icon).toContain('pi-cloud-download');
+    expect(menu[1].icon).not.toContain('pi-replay');
+    expect(menu[2].icon).toContain('pi-search');
+    expect(menu[3].icon).toContain('pi-globe');
+    expect(menu[4].icon).toContain('pi-cog');
+    expect(menu[5].icon).toContain('pi-trash');
     http.expectNone((r) => r.method === 'POST');
     fixture.destroy();
   });
-  it('swaps the menu search entry for match review on imports and keeps the Whisparr link', async () => {
+  it('promotes Review Stash match for a corroborated confirmed file and keeps demoted actions in More', async () => {
     const { fixture, component } = setup();
     component.data.set(
       response([
         {
-          ...row('imported'),
+          ...row('match'),
           status: { state: 'IMPORT_PENDING' },
+          reconciliation: {
+            condition: 'WAITING_FOR_STASH_MATCH',
+            label: 'Waiting for Stash match',
+            message: 'Whisparr reports an imported file, but Stash has no matching catalog link.',
+            needsAttention: true,
+            checkedAt: '2026-12-12T11:00:00.000Z',
+          },
+          diagnostics: {
+            code: 'WAITING_FOR_STASH_MATCH',
+            label: 'Waiting for Stash match',
+            detail: 'Whisparr reports an imported file, but Stash has no matching catalog link.',
+          },
+          checkedAt: '2026-12-12T11:00:00.000Z',
           whisparrViewUrl: 'http://user.example/whisparr/movie/7',
         },
       ]),
     );
     fixture.detectChanges();
-    expect(fixture.nativeElement.querySelector('[aria-label="Item History"]')).not.toBeNull();
-    expect(
-      fixture.nativeElement.querySelector('[aria-label="Check Stash availability"]'),
-    ).not.toBeNull();
-    expect(fixture.nativeElement.querySelector('[aria-label="Search again"]')).toBeNull();
+    const inline = Array.from(
+      (fixture.nativeElement as HTMLElement).querySelectorAll<HTMLButtonElement>(
+        '.request-actions .responsive-actions > button',
+      ),
+    ).map((item) => item.getAttribute('aria-label'));
+    expect(inline).toEqual(['Item History', 'Review Stash match', 'More request actions']);
+    const labelled = Array.from(
+      (fixture.nativeElement as HTMLElement).querySelectorAll<HTMLButtonElement>(
+        '.responsive-actions > button.app-baseline-button:not(.app-icon-button)',
+      ),
+    ).map((item) => item.textContent?.trim());
+    expect(labelled).toEqual(['Item History', 'Review Stash match']);
+    expect(buttonByText(fixture.nativeElement, 'Search again')).toBeNull();
     const menu = await openMenu(fixture);
     expect(menu.map((item) => item.label)).toEqual([
+      'Check Stash availability',
       'Re-request',
-      'Review Stash match',
       'Search Hydra',
       'Open in Whisparr',
       'Request details',
       'Delete request',
     ]);
-    expect(menu[1].icon).toContain('pi-database');
+    expect(menu[0].icon).toContain('pi-check-circle');
     const whisparr = menu.find((item) => item.label === 'Open in Whisparr')!;
     expect(whisparr.href).toBe('http://user.example/whisparr/movie/7');
     expect(whisparr.target).toBe('_blank');
@@ -332,7 +380,223 @@ describe('acquisition table', () => {
     http.expectNone((r) => r.method === 'POST');
     fixture.destroy();
   });
-  it('keeps the draft query out of two polls, paging and select all until Apply commits it once', async () => {
+  it('pins Open in Whisparr for a current active download without promoting search or review', async () => {
+    const { fixture, component } = setup();
+    component.data.set(
+      response([
+        {
+          ...row('downloading'),
+          status: { state: 'DOWNLOADING' },
+          reconciliation: {
+            condition: 'DOWNLOADING',
+            label: 'Downloading',
+            message: 'Whisparr reports an active download.',
+            needsAttention: false,
+            checkedAt: '2026-12-12T11:00:00.000Z',
+          },
+          diagnostics: {
+            code: 'DOWNLOADING',
+            label: 'Downloading',
+            detail: 'Whisparr reports an active download.',
+          },
+          checkedAt: '2026-12-12T11:00:00.000Z',
+          whisparrViewUrl: 'http://user.example/whisparr/movie/9',
+        },
+      ]),
+    );
+    fixture.detectChanges();
+    const inlineButtons = Array.from(
+      (fixture.nativeElement as HTMLElement).querySelectorAll<HTMLButtonElement>(
+        '.request-actions .responsive-actions > button',
+      ),
+    ).map((item) => item.getAttribute('aria-label'));
+    expect(inlineButtons).toEqual(['Item History', 'More request actions']);
+    const link = fixture.nativeElement.querySelector(
+      '.responsive-actions > a[aria-label="Open in Whisparr"]',
+    ) as HTMLAnchorElement;
+    expect(link).not.toBeNull();
+    expect(link.textContent?.trim()).toBe('Open in Whisparr');
+    expect(link.getAttribute('href')).toBe('http://user.example/whisparr/movie/9');
+    expect(link.getAttribute('target')).toBe('_blank');
+    const menu = await openMenu(fixture);
+    expect(menu.map((item) => item.label)).toEqual([
+      'Check Stash availability',
+      'Re-request',
+      'Search Hydra',
+      'Request details',
+      'Delete request',
+    ]);
+    expect(menu.map((item) => item.label)).not.toContain('Open in Whisparr');
+    http.expectNone((r) => r.method === 'POST');
+    fixture.destroy();
+  });
+  it('keeps History only when an actionable import has no Whisparr link', async () => {
+    const { fixture, component } = setup();
+    component.data.set(
+      response([
+        {
+          ...row('no-link'),
+          status: { state: 'IMPORT_PENDING' },
+          reconciliation: {
+            condition: 'WHISPARR_IMPORT_PENDING',
+            label: 'Whisparr import pending',
+            message: 'The download is awaiting import in Whisparr.',
+            needsAttention: false,
+            checkedAt: '2026-12-12T11:00:00.000Z',
+          },
+          diagnostics: {
+            code: 'WHISPARR_IMPORT_PENDING',
+            label: 'Awaiting import',
+            detail: 'The download is awaiting import in Whisparr.',
+          },
+          checkedAt: '2026-12-12T11:00:00.000Z',
+          whisparrViewUrl: null,
+        },
+      ]),
+    );
+    fixture.detectChanges();
+    const inline = Array.from(
+      (fixture.nativeElement as HTMLElement).querySelectorAll<HTMLButtonElement>(
+        '.request-actions .responsive-actions > button',
+      ),
+    ).map((item) => item.getAttribute('aria-label'));
+    expect(inline).toEqual(['Item History', 'More request actions']);
+    expect(fixture.nativeElement.querySelector('a[aria-label="Open in Whisparr"]')).toBeNull();
+    const menu = await openMenu(fixture);
+    expect(menu.map((item) => item.label)).toEqual([
+      'Check Stash availability',
+      'Re-request',
+      'Review Stash match',
+      'Search Hydra',
+      'Request details',
+      'Delete request',
+    ]);
+    http.expectNone((r) => r.method === 'POST');
+    fixture.destroy();
+  });
+  it('keeps History only for stale evidence even when the condition and link look actionable', async () => {
+    const { fixture, component } = setup();
+    component.data.set(
+      response([
+        {
+          ...row('stale'),
+          status: { state: 'DOWNLOADING' },
+          reconciliation: {
+            condition: 'DOWNLOADING',
+            label: 'Downloading',
+            message: 'Whisparr reports an active download.',
+            needsAttention: false,
+            checkedAt: '2026-12-12T11:00:00.000Z',
+          },
+          diagnostics: {
+            code: 'STATUS_UNAVAILABLE',
+            label: 'Downloading · history stale',
+            detail: 'Whisparr reports an active download.',
+          },
+          checkedAt: '2026-12-12T11:00:00.000Z',
+          whisparrViewUrl: 'http://user.example/whisparr/movie/9',
+        },
+      ]),
+    );
+    fixture.detectChanges();
+    const inline = Array.from(
+      (fixture.nativeElement as HTMLElement).querySelectorAll<HTMLButtonElement>(
+        '.request-actions .responsive-actions > button',
+      ),
+    ).map((item) => item.getAttribute('aria-label'));
+    expect(inline).toEqual(['Item History', 'More request actions']);
+    expect(fixture.nativeElement.querySelector('a[aria-label="Open in Whisparr"]')).toBeNull();
+    const menu = await openMenu(fixture);
+    expect(menu.map((item) => item.label)).toEqual([
+      'Check Stash availability',
+      'Re-request',
+      'Search Hydra',
+      'Open in Whisparr',
+      'Request details',
+      'Delete request',
+    ]);
+    http.expectNone((r) => r.method === 'POST');
+    fixture.destroy();
+  });
+  it('keeps History only for current rejected results and conflicting import evidence', async () => {
+    const { fixture, component } = setup();
+    const rejected = {
+      ...row('rejected'),
+      status: { state: 'REQUESTED' },
+      reconciliation: {
+        condition: 'WAITING_FOR_RELEASE',
+        label: 'Waiting for release',
+        message: 'Whisparr has the entry, with no active download or imported file.',
+        needsAttention: false,
+        checkedAt: '2026-12-12T11:00:00.000Z',
+      },
+      diagnostics: {
+        code: 'ALL_REJECTED',
+        label: 'All candidates rejected',
+        detail: 'Diagnostic search: 6 candidates. Size limit.',
+      },
+      checkedAt: '2026-12-12T11:00:00.000Z',
+      whisparrViewUrl: 'http://user.example/whisparr/movie/11',
+    };
+    component.data.set(response([rejected]));
+    fixture.detectChanges();
+    let inline = Array.from(
+      (fixture.nativeElement as HTMLElement).querySelectorAll<HTMLButtonElement>(
+        '.request-actions .responsive-actions > button',
+      ),
+    ).map((item) => item.getAttribute('aria-label'));
+    expect(inline).toEqual(['Item History', 'More request actions']);
+    let menu = await openMenu(fixture);
+    expect(menu.map((item) => item.label)).toEqual([
+      'Check Stash availability',
+      'Re-request',
+      'Search again',
+      'Search Hydra',
+      'Open in Whisparr',
+      'Request details',
+      'Delete request',
+    ]);
+    fixture.nativeElement.querySelector('[aria-label="More request actions"]').click();
+    fixture.detectChanges();
+    await fixture.whenStable();
+    component.data.set(
+      response([
+        {
+          ...rejected,
+          status: { state: 'REQUESTED' },
+          reconciliation: {
+            ...rejected.reconciliation,
+            condition: 'WAITING_FOR_STASH_MATCH',
+            label: 'Waiting for Stash match',
+          },
+          diagnostics: {
+            code: 'WAITING_FOR_STASH_MATCH',
+            label: 'Waiting for Stash match',
+            detail: 'Whisparr reports an imported file, but Stash has no matching catalog link.',
+          },
+        },
+      ]),
+    );
+    fixture.detectChanges();
+    inline = Array.from(
+      (fixture.nativeElement as HTMLElement).querySelectorAll<HTMLButtonElement>(
+        '.request-actions .responsive-actions > button',
+      ),
+    ).map((item) => item.getAttribute('aria-label'));
+    expect(inline).toEqual(['Item History', 'More request actions']);
+    menu = await openMenu(fixture);
+    expect(menu.map((item) => item.label)).toEqual([
+      'Check Stash availability',
+      'Re-request',
+      'Search Hydra',
+      'Open in Whisparr',
+      'Request details',
+      'Delete request',
+    ]);
+    http.expectNone((r) => r.method === 'POST');
+    fixture.destroy();
+  });
+  it('keeps the draft query out of polls and paging, refuses selection while dirty, and selects with the committed query after Apply', async () => {
     vi.useFakeTimers();
     const { fixture, component } = setup();
     const router = TestBed.inject(Router);
@@ -363,12 +627,9 @@ describe('acquisition table', () => {
     const secondPage = http.expectOne((r) => r.params.get('page') === '2');
     expect(secondPage.request.params.get('q')).toBe('');
     secondPage.flush(response([row('two')], false, 2, 2));
-    const selecting = component.selectAll();
-    const all = http.expectOne((r) => r.params.get('perPage') === '50');
-    expect(all.request.params.get('q')).toBe('');
-    all.flush(response([row('one'), row('two')], false, 1, 2));
-    await selecting;
-    expect(component.selected()).toHaveLength(2);
+    await component.selectAll();
+    http.expectNone((r) => r.params.get('perPage') === '50');
+    expect(component.selected()).toEqual([]);
     component.apply();
     const applied = http.expectOne(
       (r) => r.params.get('q') === 'neon' && r.params.get('page') === '1',
@@ -378,6 +639,12 @@ describe('acquisition table', () => {
     expect(component.selected()).toEqual([]);
     expect(component.page).toBe(1);
     expect(component.draftQ).toBe('neon');
+    const selecting = component.selectAll();
+    const all = http.expectOne((r) => r.params.get('perPage') === '50');
+    expect(all.request.params.get('q')).toBe('neon');
+    all.flush(response([row('neon')]));
+    await selecting;
+    expect(component.selected().map((item: any) => item.id)).toEqual(['neon']);
     fixture.destroy();
     vi.useRealTimers();
   });
@@ -464,6 +731,7 @@ describe('acquisition table', () => {
   it('keeps selection across pages, discloses off-page rows and flags a changed snapshot without dropping it', async () => {
     vi.useFakeTimers();
     const { fixture, component } = setup();
+    enterSelection(fixture);
     component.toggle(row('one'));
     fixture.detectChanges();
     params.next(convertToParamMap({ page: '2' }));
@@ -525,6 +793,7 @@ describe('acquisition table', () => {
   it('sends no batch action when a confirmed deletion selection changed after preview', async () => {
     const { fixture } = setup();
     const component = fixture.componentInstance as any;
+    enterSelection(fixture);
     component.toggle(row('one'));
     fixture.detectChanges();
     await fixture.whenStable();
@@ -592,12 +861,10 @@ describe('acquisition table', () => {
     fixture.detectChanges();
     await vi.advanceTimersByTimeAsync(0);
     expect(document.activeElement).toBe(history);
-    const stash = fixture.nativeElement.querySelector(
-      '[aria-label="Check Stash availability"]',
+    const more = fixture.nativeElement.querySelector(
+      '[aria-label="More request actions"]',
     ) as HTMLButtonElement;
-    stash.click();
-    fixture.detectChanges();
-    await fixture.whenStable();
+    await openAction(fixture, 'Check Stash availability');
     http.expectOne('/api/acquisition/scenes/one/stash-availability').flush({
       state: 'NOT_FOUND',
       summary: 'No matched file.',
@@ -610,6 +877,10 @@ describe('acquisition table', () => {
     await fixture.whenStable();
     expect(document.querySelectorAll('[role="dialog"]')).toHaveLength(1);
     http.expectNone((request) => request.method !== 'GET');
+    buttonByText(document, 'Close')!.click();
+    fixture.detectChanges();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(document.activeElement).toBe(more);
     fixture.destroy();
     vi.useRealTimers();
   });
@@ -799,6 +1070,154 @@ describe('acquisition table', () => {
     fixture.destroy();
     vi.useRealTimers();
   });
+  it('demotes every promoted inspection while retained rows are stale and restores the latest evidence after a confirmed retry', async () => {
+    vi.useFakeTimers();
+    const { fixture, component } = setup();
+    const promoted = {
+      ...row('promoted'),
+      status: { state: 'DOWNLOADING' },
+      reconciliation: {
+        condition: 'DOWNLOADING',
+        label: 'Downloading',
+        message: 'Whisparr reports an active download.',
+        needsAttention: false,
+        checkedAt: '2026-12-12T11:00:00.000Z',
+      },
+      diagnostics: {
+        code: 'DOWNLOADING',
+        label: 'Downloading',
+        detail: 'Whisparr reports an active download.',
+      },
+      checkedAt: '2026-12-12T11:00:00.000Z',
+      whisparrViewUrl: 'http://user.example/whisparr/movie/9',
+    };
+    component.data.set(response([promoted]));
+    fixture.detectChanges();
+    const inline = () =>
+      Array.from(
+        (fixture.nativeElement as HTMLElement).querySelectorAll<HTMLElement>(
+          '.request-actions .responsive-actions > button, .request-actions .responsive-actions > a',
+        ),
+      ).map((item) => item.getAttribute('aria-label'));
+    expect(inline()).toEqual(['Item History', 'Open in Whisparr', 'More request actions']);
+
+    await vi.advanceTimersByTimeAsync(15_000);
+    http
+      .expectOne((r) => r.url === '/api/acquisition/table')
+      .flush('offline', { status: 503, statusText: 'Offline' });
+    fixture.detectChanges();
+    expect(component.data()!.items.map((item: any) => item.id)).toEqual(['promoted']);
+    expect(fixture.nativeElement.textContent).toContain('Previous observations are retained');
+    expect(inline()).toEqual(['Item History', 'More request actions']);
+    expect(fixture.nativeElement.querySelector('a[aria-label="Open in Whisparr"]')).toBeNull();
+    const menu = await openMenu(fixture);
+    expect(menu.map((item) => item.label)).toEqual([
+      'Check Stash availability',
+      'Re-request',
+      'Search Hydra',
+      'Open in Whisparr',
+      'Request details',
+      'Delete request',
+    ]);
+    expect(menu.filter((item) => item.label === 'Open in Whisparr')).toHaveLength(1);
+
+    buttonByText(fixture.nativeElement, 'Retry')!.click();
+    fixture.detectChanges();
+    const pending = http.expectOne((r) => r.url === '/api/acquisition/table');
+    expect((buttonByText(fixture.nativeElement, 'Retry') as HTMLButtonElement).disabled).toBe(true);
+    expect(fixture.nativeElement.textContent).toContain('Previous observations are retained');
+    expect(inline()).toEqual(['Item History', 'More request actions']);
+    pending.flush('offline', { status: 503, statusText: 'Offline' });
+    fixture.detectChanges();
+    expect(inline()).toEqual(['Item History', 'More request actions']);
+
+    buttonByText(fixture.nativeElement, 'Retry')!.click();
+    fixture.detectChanges();
+    http
+      .expectOne((r) => r.url === '/api/acquisition/table')
+      .flush(
+        response([
+          {
+            ...promoted,
+            status: { state: 'IMPORT_PENDING' },
+            reconciliation: {
+              condition: 'WAITING_FOR_STASH_MATCH',
+              label: 'Waiting for Stash match',
+              message: 'Whisparr reports an imported file, but Stash has no matching catalog link.',
+              needsAttention: true,
+              checkedAt: '2026-12-12T11:30:00.000Z',
+            },
+            diagnostics: {
+              code: 'WAITING_FOR_STASH_MATCH',
+              label: 'Waiting for Stash match',
+              detail: 'Whisparr reports an imported file, but Stash has no matching catalog link.',
+            },
+            checkedAt: '2026-12-12T11:30:00.000Z',
+            whisparrViewUrl: null,
+          },
+        ]),
+      );
+    fixture.detectChanges();
+    expect(fixture.nativeElement.textContent).not.toContain('Previous observations are retained');
+    expect(inline()).toEqual(['Item History', 'Review Stash match', 'More request actions']);
+    http.expectNone((r) => r.method !== 'GET');
+    fixture.destroy();
+    vi.useRealTimers();
+  });
+  it('moves the pinned Review Stash match into More exactly once while retained rows are stale', async () => {
+    vi.useFakeTimers();
+    const { fixture, component } = setup();
+    component.data.set(
+      response([
+        {
+          ...row('match'),
+          status: { state: 'IMPORT_PENDING' },
+          reconciliation: {
+            condition: 'WAITING_FOR_STASH_MATCH',
+            label: 'Waiting for Stash match',
+            message: 'Whisparr reports an imported file, but Stash has no matching catalog link.',
+            needsAttention: true,
+            checkedAt: '2026-12-12T11:00:00.000Z',
+          },
+          diagnostics: {
+            code: 'WAITING_FOR_STASH_MATCH',
+            label: 'Waiting for Stash match',
+            detail: 'Whisparr reports an imported file, but Stash has no matching catalog link.',
+          },
+          checkedAt: '2026-12-12T11:00:00.000Z',
+          whisparrViewUrl: null,
+        },
+      ]),
+    );
+    fixture.detectChanges();
+    const inline = () =>
+      Array.from(
+        (fixture.nativeElement as HTMLElement).querySelectorAll<HTMLElement>(
+          '.request-actions .responsive-actions > button, .request-actions .responsive-actions > a',
+        ),
+      ).map((item) => item.getAttribute('aria-label'));
+    expect(inline()).toEqual(['Item History', 'Review Stash match', 'More request actions']);
+
+    await vi.advanceTimersByTimeAsync(15_000);
+    http
+      .expectOne((r) => r.url === '/api/acquisition/table')
+      .flush('offline', { status: 503, statusText: 'Offline' });
+    fixture.detectChanges();
+    expect(inline()).toEqual(['Item History', 'More request actions']);
+    const menu = await openMenu(fixture);
+    expect(menu.map((item) => item.label)).toEqual([
+      'Check Stash availability',
+      'Re-request',
+      'Review Stash match',
+      'Search Hydra',
+      'Request details',
+      'Delete request',
+    ]);
+    expect(menu.filter((item) => item.label === 'Review Stash match')).toHaveLength(1);
+    http.expectNone((r) => r.method !== 'GET');
+    fixture.destroy();
+    vi.useRealTimers();
+  });
   it('refuses to confirm ids that are not the exact unique current selection', async () => {
     const { fixture, component } = setup();
     component.toggle(row('one'));
@@ -868,6 +1287,374 @@ describe('acquisition table', () => {
     http.expectOne((r) => r.params.get('lifecycle') === 'FAILED').flush(response([]));
     scopedRequest.flush(response([row('one')]));
     expect((await scoped).ok).toBe(false);
+    fixture.destroy();
+  });
+  it('marks unapplied draft edits, pauses selection while polls keep the committed scope, and discards without requests', async () => {
+    vi.useFakeTimers();
+    const { fixture, component } = setup();
+    const router = TestBed.inject(Router);
+    const navigate = vi.spyOn(router, 'navigate').mockResolvedValue(true);
+    enterSelection(fixture);
+    component.toggle(row('one'));
+    fixture.detectChanges();
+    expect(component.selected()).toHaveLength(1);
+
+    fixture.debugElement
+      .query(By.css('select[name="blocker"]'))
+      .injector.get(NgModel)
+      .viewToModelUpdate('NO_CANDIDATES');
+    fixture.detectChanges();
+    expect(component.isDirty()).toBe(true);
+    const status: HTMLElement = fixture.nativeElement.querySelector('[data-testid="draft-status"]');
+    expect(status.textContent).toContain('Unapplied changes');
+    expect(status.textContent).toContain('All tracked');
+    expect(status.textContent).toContain('Discard changes');
+    expect(fixture.nativeElement.querySelector('.batch-actions')).toBeNull();
+    expect(
+      (fixture.nativeElement.querySelector('thead input[type="checkbox"]') as HTMLInputElement)
+        .disabled,
+    ).toBe(true);
+    expect(
+      (fixture.nativeElement.querySelector('tbody input[type="checkbox"]') as HTMLInputElement)
+        .disabled,
+    ).toBe(true);
+    expect(buttonByText(fixture.nativeElement, 'Select all matching (1)')?.disabled).toBe(true);
+    component.toggle(row('two'));
+    component.togglePage();
+    expect(component.selected().map((item: any) => item.id)).toEqual(['one']);
+    expect(navigate).not.toHaveBeenCalled();
+    http.expectNone((r) => r.url === '/api/acquisition/table');
+
+    await vi.advanceTimersByTimeAsync(15_000);
+    http
+      .expectOne(
+        (r) =>
+          r.url === '/api/acquisition/table' &&
+          r.params.get('q') === '' &&
+          r.params.get('blocker') === null,
+      )
+      .flush(response([row('one')]));
+    fixture.detectChanges();
+    expect(component.draftBlocker).toBe('NO_CANDIDATES');
+    expect(component.isDirty()).toBe(true);
+    expect(component.selected().map((item: any) => item.id)).toEqual(['one']);
+
+    buttonByText(fixture.nativeElement, 'Discard changes')!.click();
+    fixture.detectChanges();
+    expect(component.isDirty()).toBe(false);
+    expect(component.draftBlocker).toBe('');
+    expect(component.selected().map((item: any) => item.id)).toEqual(['one']);
+    expect(fixture.nativeElement.querySelector('[data-testid="draft-status"]')).toBeNull();
+    expect(
+      (fixture.nativeElement.querySelector('tbody input[type="checkbox"]') as HTMLInputElement)
+        .disabled,
+    ).toBe(false);
+    expect(navigate).not.toHaveBeenCalled();
+    http.expectNone((r) => r.url === '/api/acquisition/table');
+    fixture.destroy();
+    vi.useRealTimers();
+  });
+  it('drops a late select-all response when the draft changes mid-selection and allows a clean retry', async () => {
+    const { fixture, component } = setup();
+    component.toggle(row('previous'));
+
+    const pending = component.selectAll();
+    const late = http.expectOne((r) => r.params.get('perPage') === '50');
+    fixture.debugElement
+      .query(By.css('select[name="blocker"]'))
+      .injector.get(NgModel)
+      .viewToModelUpdate('NO_CANDIDATES');
+    fixture.detectChanges();
+    expect(component.isDirty()).toBe(true);
+    await component.selectAll();
+    http.expectNone((r) => r.params.get('perPage') === '50');
+
+    late.flush(response([row('late')]));
+    await pending;
+    expect(component.selected().map((item: any) => item.id)).toEqual(['previous']);
+    expect(component.message()).toBe('');
+
+    component.discardDraft();
+    const retry = component.selectAll();
+    const clean = http.expectOne((r) => r.params.get('perPage') === '50');
+    expect(clean.request.params.get('blocker')).toBeNull();
+    clean.flush(response([row('clean')]));
+    await retry;
+    expect(component.selected().map((item: any) => item.id)).toEqual(['clean']);
+    fixture.destroy();
+  });
+  it('preserves the selection on an unchanged Apply and clears it only when the committed scope changes', () => {
+    const { fixture, component } = setup();
+    const router = TestBed.inject(Router);
+    vi.spyOn(router, 'navigate').mockResolvedValue(true);
+    component.toggle(row('one'));
+    component.apply();
+    http
+      .expectOne(
+        (r) =>
+          r.url === '/api/acquisition/table' &&
+          r.params.get('page') === '1' &&
+          r.params.get('blocker') === null,
+      )
+      .flush(response([row('one')]));
+    expect(component.selected().map((item: any) => item.id)).toEqual(['one']);
+
+    component.setDraftBlocker('NO_CANDIDATES');
+    component.apply();
+    http
+      .expectOne(
+        (r) => r.url === '/api/acquisition/table' && r.params.get('blocker') === 'NO_CANDIDATES',
+      )
+      .flush(response([]));
+    expect(component.selected()).toEqual([]);
+    fixture.destroy();
+  });
+  it('keeps the header compact and puts the global Stash check behind explicit Queue tools copy', () => {
+    const { fixture } = setup();
+    const header = fixture.nativeElement.querySelector('header.app-page-header') as HTMLElement;
+    const tools = header.querySelector('details.queue-tools') as HTMLDetailsElement;
+    expect(tools).not.toBeNull();
+    expect(tools.open).toBe(false);
+    expect(tools.querySelector('.queue-tools-copy')?.textContent).toContain(
+      'every tracked acquisition across all pages',
+    );
+    expect(tools.querySelector('.queue-tools-copy')?.textContent).toContain(
+      'independent of the filters and selection',
+    );
+    expect(tools.querySelector('.queue-tools-copy.muted')?.textContent).toContain(
+      'Refresh syncs the queue, then reloads the filtered list.',
+    );
+    expect(tools.querySelector('.queue-tools-copy.muted')?.textContent).toContain(
+      'Unapplied edits stay pending',
+    );
+    const stashTrigger = tools.querySelector(
+      'app-stash-search-all button',
+    ) as HTMLButtonElement | null;
+    expect(stashTrigger?.textContent?.trim()).toContain('Search Stash for all');
+    expect(tools.querySelector('app-stash-search-all p-dialog')).not.toBeNull();
+    expect(buttonByText(tools, 'Refresh')).not.toBeNull();
+    fixture.destroy();
+  });
+  it('renders one Stage select and keeps secondary filters plus Apply outside the collapsed disclosure', () => {
+    const { fixture } = setup();
+    expect(fixture.nativeElement.querySelectorAll('select[name="stage"]')).toHaveLength(1);
+    expect(fixture.nativeElement.querySelector('.stage-filters')).toBeNull();
+    expect(fixture.nativeElement.querySelector('nav[aria-label="Acquisition stages"]')).toBeNull();
+    const details = fixture.nativeElement.querySelector(
+      'details.secondary-filters',
+    ) as HTMLDetailsElement;
+    expect(details.open).toBe(false);
+    expect(details.querySelector('select[name="blocker"]')).not.toBeNull();
+    expect(details.querySelector('select[name="sort"]')).not.toBeNull();
+    expect(buttonByText(fixture.nativeElement, 'Apply')?.closest('details')).toBeNull();
+    expect(fixture.nativeElement.querySelector('#acquisition-search')).not.toBeNull();
+    fixture.destroy();
+  });
+  it('toggles the visible Needs attention blocker count without requesting until Apply', () => {
+    const { fixture, component } = setup();
+    const router = TestBed.inject(Router);
+    const navigate = vi.spyOn(router, 'navigate').mockResolvedValue(true);
+    const base = component.data();
+    component.data.set({
+      ...base,
+      blockerCounts: { ...base.blockerCounts, NEEDS_ATTENTION: 3 },
+    });
+    fixture.detectChanges();
+    const attention = fixture.nativeElement.querySelector('.attention-filter') as HTMLButtonElement;
+    expect(attention.textContent).toContain('Needs attention');
+    expect(attention.textContent).toContain('3');
+    expect(attention.getAttribute('aria-pressed')).toBe('false');
+    attention.click();
+    fixture.detectChanges();
+    expect(component.draftBlocker).toBe('NEEDS_ATTENTION');
+    expect(attention.getAttribute('aria-pressed')).toBe('true');
+    expect(component.isDirty()).toBe(true);
+    expect(fixture.nativeElement.querySelector('[data-testid="draft-status"]')).not.toBeNull();
+    expect(fixture.nativeElement.textContent).toContain('Unapplied changes');
+    expect(navigate).not.toHaveBeenCalled();
+    http.expectNone((r) => r.url === '/api/acquisition/table');
+
+    component.apply();
+    expect(navigate).toHaveBeenCalledTimes(1);
+    const applied = http.expectOne(
+      (r) => r.params.get('blocker') === 'NEEDS_ATTENTION' && r.params.get('page') === '1',
+    );
+    applied.flush(response([row('one')]));
+    fixture.detectChanges();
+    expect(
+      fixture.debugElement.query(By.css('select[name="sort"]')).injector.get(NgModel).model,
+    ).toBe('ATTENTION');
+    const tableElement: HTMLElement = fixture.nativeElement;
+    const chips = Array.from(tableElement.querySelectorAll<HTMLElement>('.summary-chip')).map(
+      (chip) => chip.textContent?.trim(),
+    );
+    expect(chips).toEqual(['All tracked', 'Needs attention']);
+    fixture.destroy();
+  });
+  it('states incomplete status counts from the existing blocker evidence', () => {
+    const { fixture, component } = setup();
+    const base = component.data();
+    component.data.set({
+      ...base,
+      blockerCounts: { ...base.blockerCounts, STATUS_UNAVAILABLE: 2 },
+    });
+    fixture.detectChanges();
+    const note = fixture.nativeElement.querySelector('.status-gap-note') as HTMLElement;
+    expect(note.textContent).toContain('2 requests have no current status');
+    expect(note.textContent).toContain('may be incomplete');
+    component.data.set(base);
+    fixture.detectChanges();
+    expect(fixture.nativeElement.querySelector('.status-gap-note')).toBeNull();
+    fixture.destroy();
+  });
+  it('hides bulk chrome until the accessible Select affordance and keeps page and matching selection distinct', () => {
+    const { fixture, component } = setup();
+    expect(fixture.nativeElement.querySelector('[aria-label="Item History"]')).not.toBeNull();
+    expect(fixture.nativeElement.querySelector('.checkbox-target')).toBeNull();
+    expect(fixture.nativeElement.querySelector('.selection-bar')).toBeNull();
+    expect(fixture.nativeElement.querySelector('.batch-actions')).toBeNull();
+    const toggle = buttonByText(fixture.nativeElement, 'Select requests')!;
+    expect(toggle.getAttribute('aria-expanded')).toBe('false');
+    toggle.click();
+    fixture.detectChanges();
+    expect(toggle.getAttribute('aria-expanded')).toBe('true');
+    expect(fixture.nativeElement.querySelectorAll('.checkbox-target')).toHaveLength(2);
+    expect(fixture.nativeElement.querySelector('.selection-bar')).not.toBeNull();
+    expect(
+      fixture.nativeElement
+        .querySelector('thead input[type="checkbox"]')
+        ?.getAttribute('aria-label'),
+    ).toBe('Select this page');
+    expect(
+      fixture.nativeElement
+        .querySelector('tbody input[type="checkbox"]')
+        ?.getAttribute('aria-label'),
+    ).toBe('Select Example one');
+    expect(buttonByText(fixture.nativeElement, 'Select all matching (1)')).not.toBeNull();
+    expect(fixture.nativeElement.querySelector('.batch-actions')).toBeNull();
+    (
+      fixture.nativeElement.querySelector('tbody input[type="checkbox"]') as HTMLInputElement
+    ).click();
+    fixture.detectChanges();
+    expect(component.selected()).toHaveLength(1);
+    expect(fixture.nativeElement.querySelector('.batch-actions')).not.toBeNull();
+    http.expectNone((r) => r.url === '/api/acquisition/table');
+    buttonByText(fixture.nativeElement, 'Done selecting')!.click();
+    fixture.detectChanges();
+    expect(toggle.getAttribute('aria-expanded')).toBe('false');
+    expect(fixture.nativeElement.querySelector('.selection-bar')).toBeNull();
+    expect(component.selected()).toHaveLength(1);
+    fixture.destroy();
+  });
+  it('closes Queue tools and Filters on Escape and returns focus to their summaries', () => {
+    const { fixture } = setup();
+    const tools = fixture.nativeElement.querySelector('details.queue-tools') as HTMLDetailsElement;
+    const toolsSummary = tools.querySelector('summary') as HTMLElement;
+    tools.open = true;
+    fixture.detectChanges();
+    toolsSummary.focus();
+    tools.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    fixture.detectChanges();
+    expect(tools.open).toBe(false);
+    expect(document.activeElement).toBe(toolsSummary);
+
+    const filters = fixture.nativeElement.querySelector(
+      'details.secondary-filters',
+    ) as HTMLDetailsElement;
+    const filtersSummary = filters.querySelector('summary') as HTMLElement;
+    filters.open = true;
+    fixture.detectChanges();
+    filtersSummary.focus();
+    filters.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    fixture.detectChanges();
+    expect(filters.open).toBe(false);
+    expect(document.activeElement).toBe(filtersSummary);
+    fixture.destroy();
+  });
+  it('keeps a hidden dirty state visible with Discard outside the collapsed Filters disclosure', () => {
+    const { fixture, component } = setup();
+    const router = TestBed.inject(Router);
+    const navigate = vi.spyOn(router, 'navigate').mockResolvedValue(true);
+    const filters = fixture.nativeElement.querySelector(
+      'details.secondary-filters',
+    ) as HTMLDetailsElement;
+    filters.open = true;
+    fixture.detectChanges();
+    fixture.debugElement
+      .query(By.css('select[name="blocker"]'))
+      .injector.get(NgModel)
+      .viewToModelUpdate('NO_CANDIDATES');
+    fixture.detectChanges();
+    filters.open = false;
+    fixture.detectChanges();
+    expect(component.isDirty()).toBe(true);
+    expect(component.draftBlocker).toBe('NO_CANDIDATES');
+    const status = fixture.nativeElement.querySelector(
+      '[data-testid="draft-status"]',
+    ) as HTMLElement;
+    expect(status).not.toBeNull();
+    expect(status.closest('details')).toBeNull();
+    const discard = buttonByText(status, 'Discard changes');
+    expect(discard).not.toBeNull();
+    discard!.click();
+    fixture.detectChanges();
+    expect(component.isDirty()).toBe(false);
+    expect(component.draftBlocker).toBe('');
+    expect(navigate).not.toHaveBeenCalled();
+    http.expectNone((r) => r.url === '/api/acquisition/table');
+    fixture.destroy();
+  });
+  it('summarizes only applied scope across route-driven scope states', () => {
+    const { fixture, component } = setup();
+    const tableElement: HTMLElement = fixture.nativeElement;
+    const chips = () =>
+      Array.from(tableElement.querySelectorAll<HTMLElement>('.summary-chip')).map((chip) =>
+        chip.textContent?.trim(),
+      );
+    expect(chips()).toEqual(['All tracked']);
+    params.next(
+      convertToParamMap({
+        lifecycle: 'FAILED',
+        blocker: 'ALL_REJECTED',
+        q: 'neon',
+        sort: 'OLDEST',
+      }),
+    );
+    http.expectOne((r) => r.params.get('lifecycle') === 'FAILED').flush(response([row('failed')]));
+    fixture.detectChanges();
+    expect(chips()).toEqual(['Failed', 'Rejected', 'Search “neon”', 'Oldest request']);
+    expect(component.draftBlocker).toBe('ALL_REJECTED');
+    fixture.debugElement
+      .query(By.css('select[name="blocker"]'))
+      .injector.get(NgModel)
+      .viewToModelUpdate('NO_CANDIDATES');
+    fixture.detectChanges();
+    expect(component.draftBlocker).toBe('NO_CANDIDATES');
+    expect(chips()).toEqual(['Failed', 'Rejected', 'Search “neon”', 'Oldest request']);
+    fixture.destroy();
+  });
+  it('clamps long mobile metadata but keeps the full values in an accessible disclosure', () => {
+    const { fixture, component } = setup();
+    expect(fixture.nativeElement.querySelector('.row-disclosure')).toBeNull();
+    const longTitle = 'Midnight Archive: A Three-Part Studio Feature '.repeat(3).trim();
+    const longStudio = 'Northline Studio International '.repeat(3).trim();
+    component.data.set(
+      response([
+        {
+          ...row('long'),
+          title: longTitle,
+          studio: longStudio,
+          performers: ['One', 'Two', 'Three', 'Four'],
+        },
+      ]),
+    );
+    fixture.detectChanges();
+    const disclosure = fixture.nativeElement.querySelector('.row-disclosure') as HTMLElement;
+    expect(disclosure).not.toBeNull();
+    expect(disclosure.querySelector('summary')?.textContent).toContain('More scene details');
+    expect(disclosure.textContent).toContain(longTitle);
+    expect(disclosure.textContent).toContain(longStudio);
+    expect(disclosure.textContent).toContain('One, Two, Three, Four');
     fixture.destroy();
   });
 });

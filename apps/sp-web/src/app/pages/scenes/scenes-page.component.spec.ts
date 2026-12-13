@@ -189,13 +189,55 @@ describe('ScenesPageComponent', () => {
     return { fixture, discoverService, navigateSpy, runtimeHealthService, queryParamMap$ };
   }
 
-  it('initializes the canonical scenes discovery view with TRENDING sort', async () => {
+  it('initializes the canonical scenes discovery view with the supported DATE sort', async () => {
     const { fixture, discoverService, navigateSpy, runtimeHealthService } = await renderPage();
     const resetButton = fixture.nativeElement.querySelector(
       '.reset-filters-button',
     ) as HTMLButtonElement | null;
     const pageText = fixture.nativeElement.textContent ?? '';
+    const component = fixture.componentInstance as any;
 
+    // Discovery options are absent, so the legacy contract has no server-owned
+    // rank for All Sources. Release Date is the only supported default.
+    expect(component.selectedSort()).toBe('DATE');
+    expect(discoverService.getScenesFeed).toHaveBeenCalledWith(
+      1,
+      24,
+      'DATE',
+      'DESC',
+      [],
+      'OR',
+      undefined,
+      [],
+      [],
+      'OR',
+      'ALL',
+    );
+    expect(
+      discoverService.getScenesFeed.mock.calls.filter(
+        (call) => call[2] === 'TRENDING' && call[10] === 'ALL',
+      ),
+    ).toEqual([]);
+    expect(navigateSpy).not.toHaveBeenCalled();
+    expect(resetButton?.disabled).toBe(true);
+    expect(pageText).not.toContain('Already In Library');
+    expect(pageText).not.toContain('Missing From Library');
+    expect(pageText).not.toContain('Favorite Tags');
+    expect(runtimeHealthService.ensureStarted).toHaveBeenCalledTimes(1);
+  });
+
+  it('enters ranked Trending highest-first from a legacy dir=ASC URL with one request and a normalized URL', async () => {
+    const { fixture, discoverService, navigateSpy } = await renderPage({
+      source: 'TPDB',
+      sort: 'TRENDING',
+      dir: 'ASC',
+    });
+    const component = fixture.componentInstance as any;
+
+    expect(component.selectedSort()).toBe('TRENDING');
+    expect(component.selectedDirection()).toBe('DESC');
+    expect(fixture.nativeElement.querySelector('[data-testid="scenes-sort-direction"]')).toBeNull();
+    expect(discoverService.getScenesFeed).toHaveBeenCalledTimes(1);
     expect(discoverService.getScenesFeed).toHaveBeenCalledWith(
       1,
       24,
@@ -207,14 +249,17 @@ describe('ScenesPageComponent', () => {
       [],
       [],
       'OR',
-      'ALL',
+      'TPDB',
     );
-    expect(navigateSpy).not.toHaveBeenCalled();
-    expect(resetButton?.disabled).toBe(true);
-    expect(pageText).not.toContain('Already In Library');
-    expect(pageText).not.toContain('Missing From Library');
-    expect(pageText).not.toContain('Favorite Tags');
-    expect(runtimeHealthService.ensureStarted).toHaveBeenCalledTimes(1);
+    expect(navigateSpy).toHaveBeenCalledTimes(1);
+    expect(navigateSpy).toHaveBeenCalledWith([], {
+      relativeTo: expect.anything(),
+      // The legacy contract treats Trending as the default sort, so the URL
+      // keeps only the source and drops the meaningless direction.
+      queryParams: expect.objectContaining({ source: 'TPDB', sort: null, dir: null }),
+      queryParamsHandling: 'merge',
+      replaceUrl: true,
+    });
   });
 
   it('renders discovery results through the shared scene card and forwards request actions', async () => {
@@ -238,7 +283,7 @@ describe('ScenesPageComponent', () => {
     });
   });
 
-  it('clears active filters back to the default trending discovery state', async () => {
+  it('clears active filters back to the default discovery state', async () => {
     const { fixture, discoverService, navigateSpy } = await renderPage({
       sort: 'DATE',
       dir: 'ASC',
@@ -264,7 +309,7 @@ describe('ScenesPageComponent', () => {
     expect(discoverService.getScenesFeed).toHaveBeenLastCalledWith(
       1,
       24,
-      'TRENDING',
+      'DATE',
       'DESC',
       [],
       'OR',
@@ -274,6 +319,11 @@ describe('ScenesPageComponent', () => {
       'OR',
       'ALL',
     );
+    expect(
+      discoverService.getScenesFeed.mock.calls.filter(
+        (call) => call[2] === 'TRENDING' && call[10] === 'ALL',
+      ),
+    ).toEqual([]);
     expect(navigateSpy).toHaveBeenCalledWith([], {
       relativeTo: expect.anything(),
       queryParams: {
@@ -311,7 +361,7 @@ describe('ScenesPageComponent', () => {
     expect(discoverService.getScenesFeed).toHaveBeenCalledWith(
       1,
       24,
-      'TRENDING',
+      'DATE',
       'DESC',
       [],
       'OR',
@@ -400,7 +450,7 @@ describe('ScenesPageComponent', () => {
     expect(discoverService.getScenesFeed).toHaveBeenLastCalledWith(
       1,
       24,
-      'TRENDING',
+      'DATE',
       'DESC',
       [],
       'OR',
@@ -410,6 +460,11 @@ describe('ScenesPageComponent', () => {
       'OR',
       'ALL',
     );
+    expect(
+      discoverService.getScenesFeed.mock.calls.filter(
+        (call) => call[2] === 'TRENDING' && call[10] === 'ALL',
+      ),
+    ).toEqual([]);
   });
 
   it('roundtrips labels with commas, clears performers, and restores a browser Back filter', async () => {
@@ -486,10 +541,12 @@ describe('ScenesPageComponent', () => {
     await fixture.whenStable();
     fixture.detectChanges();
 
+    // The unqualified All Sources default is DATE without a server matrix, so
+    // the supported held order carries across the source change.
     expect(discoverService.getScenesFeed).toHaveBeenLastCalledWith(
       1,
       24,
-      'TRENDING',
+      'DATE',
       'DESC',
       [],
       'OR',
@@ -642,21 +699,30 @@ describe('ScenesPageComponent', () => {
     expect(staleRender.fixture.nativeElement.querySelectorAll('app-scene-card')).toHaveLength(1);
   });
 
-  it('orders Source, Sort and the Filters disclosure ahead of the secondary filter panel', async () => {
+  it('orders Source, Sort, the visible Favorites chooser and the Filters disclosure ahead of the panel', async () => {
     const { fixture } = await renderPage();
     const controls = fixture.nativeElement.querySelector('.controls-shell') as HTMLElement;
     const source = controls.querySelector('#scenes-source') as HTMLElement | null;
     const sort = controls.querySelector('#scenes-sort') as HTMLElement | null;
+    const favorites = controls.querySelector('#scenes-favorites') as HTMLElement | null;
     const toggle = controls.querySelector('.filters-toggle') as HTMLButtonElement | null;
     const panel = controls.querySelector('#scenes-filters-panel') as HTMLElement | null;
 
     expect(source).not.toBeNull();
     expect(sort).not.toBeNull();
+    expect(favorites).not.toBeNull();
     expect(toggle).not.toBeNull();
     expect(panel).not.toBeNull();
     expect(source!.compareDocumentPosition(sort!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect(sort!.compareDocumentPosition(toggle!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(
+      sort!.compareDocumentPosition(favorites!) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(
+      favorites!.compareDocumentPosition(toggle!) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
     expect(toggle!.compareDocumentPosition(panel!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    // Favorites stays outside the folded panel.
+    expect(panel!.contains(favorites)).toBe(false);
 
     expect(toggle!.textContent).toContain('Filters (0)');
     expect(toggle!.getAttribute('aria-expanded')).toBe('false');

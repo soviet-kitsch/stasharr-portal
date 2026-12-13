@@ -190,3 +190,36 @@
     </div>
   </div>
 </p-dialog>
+
+@if (confirmation(); as confirmation) {
+  <section class="request-confirmation" aria-label="Request submitted">
+    <div class="request-confirmation-copy" role="status" aria-live="polite">
+      <strong>{{ confirmation.message }}</strong>
+      <p>{{ confirmation.detail }}</p>
+    </div>
+    <div class="request-confirmation-actions">
+      <button
+        type="button"
+        class="app-baseline-button request-confirmation-button"
+        (click)="openConfirmationDetails($any($event.currentTarget))"
+      >
+        View request
+      </button>
+      <button
+        type="button"
+        class="app-baseline-button request-confirmation-button request-confirmation-dismiss"
+        (click)="dismissConfirmation()"
+      >
+        Dismiss
+      </button>
+    </div>
+  </section>
+}
+
+<app-request-diagnostics
+  #viewRequestDiagnostics
+  [inspectionOnly]="true"
+  [showTrigger]="false"
+  [sceneId]="viewRequestTarget()?.sceneId ?? ''"
+  [sceneTitle]="viewRequestTarget()?.sceneTitle ?? ''"
+/>

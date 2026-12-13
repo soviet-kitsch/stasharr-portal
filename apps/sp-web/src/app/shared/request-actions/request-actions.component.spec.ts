@@ -82,6 +82,23 @@ describe('request action controls', () => {
     fixture.detectChanges();
     return fixture;
   }
+  function triage() {
+    const fixture = TestBed.createComponent(RequestActionsComponent);
+    fixture.componentRef.setInput('sceneId', 'scene-1');
+    fixture.componentRef.setInput('sceneTitle', 'Example');
+    fixture.componentRef.setInput('inspectionLead', true);
+    fixture.componentRef.setInput('acquisitionContext', true);
+    fixture.componentRef.setInput('compact', true);
+    fixture.detectChanges();
+    return fixture;
+  }
+  function inlineLabels(fixture: { nativeElement: HTMLElement }): string[] {
+    return Array.from(
+      fixture.nativeElement.querySelectorAll<HTMLElement>(
+        '.responsive-actions > button, .responsive-actions > a',
+      ),
+    ).map((item) => item.getAttribute('aria-label') ?? '');
+  }
 
   it('checks Stash availability for a scene with no tracked request or Whisparr URL', async () => {
     const fixture = single();
@@ -615,6 +632,212 @@ describe('request action controls', () => {
     fixture.detectChanges();
     await fixture.whenStable();
     expect(component.completed()).toBe(true);
+    fixture.destroy();
+  });
+  it('promotes Open in Whisparr beside History for a current upstream download', () => {
+    const fixture = triage();
+    fixture.componentRef.setInput('stage', 'DOWNLOADING');
+    fixture.componentRef.setInput('condition', 'DOWNLOADING');
+    fixture.componentRef.setInput('diagnosticCode', 'DOWNLOADING');
+    fixture.componentRef.setInput('checkedAt', '2026-12-12T11:00:00.000Z');
+    fixture.componentRef.setInput('whisparrViewUrl', 'http://user.example/whisparr/movie/9');
+    fixture.detectChanges();
+    expect(inlineLabels(fixture)).toEqual([
+      'Item History',
+      'Open in Whisparr',
+      'More request actions',
+    ]);
+    const link = fixture.nativeElement.querySelector(
+      'a[aria-label="Open in Whisparr"]',
+    ) as HTMLAnchorElement;
+    expect(link.textContent?.trim()).toBe('Open in Whisparr');
+    expect(link.getAttribute('href')).toBe('http://user.example/whisparr/movie/9');
+    expect(link.getAttribute('target')).toBe('_blank');
+    expect(link.getAttribute('rel')).toContain('noopener');
+    http.expectNone(() => true);
+    fixture.destroy();
+  });
+  it('promotes Review Stash match only for corroborated fresh import evidence and opens the guarded review', async () => {
+    const fixture = triage();
+    fixture.componentRef.setInput('stage', 'IMPORT_PENDING');
+    fixture.componentRef.setInput('condition', 'WAITING_FOR_STASH_MATCH');
+    fixture.componentRef.setInput('diagnosticCode', 'WAITING_FOR_STASH_MATCH');
+    fixture.componentRef.setInput('checkedAt', '2026-12-12T11:00:00.000Z');
+    fixture.componentRef.setInput('importReviewAvailable', true);
+    fixture.detectChanges();
+    expect(inlineLabels(fixture)).toEqual([
+      'Item History',
+      'Review Stash match',
+      'More request actions',
+    ]);
+    (
+      fixture.nativeElement.querySelector('[aria-label="Review Stash match"]') as HTMLButtonElement
+    ).click();
+    fixture.detectChanges();
+    await fixture.whenStable();
+    http.expectOne('/api/acquisition/scenes/scene-1/match-review').flush({
+      sceneId: 'scene-1',
+      checkedAt: '2026-12-12T11:00:00Z',
+      snapshotAt: null,
+      condition: 'WAITING_FOR_STASH_MATCH',
+      summary: 'Whisparr has the file and Stash has no linked copy.',
+      whisparr: {
+        state: 'AVAILABLE',
+        hasFile: true,
+        filePath: '/library/one.mp4',
+        fileSize: 10,
+        viewUrl: null,
+      },
+      stash: { state: 'MISSING', viewUrl: null, candidatesTruncated: false },
+      candidates: [],
+      nextSteps: ['Link the existing file in Stash.'],
+      limitations: ['This panel changes no file.'],
+    });
+    fixture.detectChanges();
+    await fixture.whenStable();
+    expect(document.querySelector('.app-review-dialog')?.textContent).toContain(
+      'Whisparr has the file',
+    );
+    http.expectNone((request) => request.method === 'POST');
+    fixture.destroy();
+  });
+  it('pins Check Stash availability only for corroborated import evidence without match-review eligibility', async () => {
+    const fixture = triage();
+    fixture.componentRef.setInput('stage', 'IMPORT_PENDING');
+    fixture.componentRef.setInput('condition', 'WAITING_FOR_STASH_MATCH');
+    fixture.componentRef.setInput('diagnosticCode', 'WAITING_FOR_STASH_MATCH');
+    fixture.componentRef.setInput('checkedAt', '2026-12-12T11:00:00.000Z');
+    fixture.componentRef.setInput('importReviewAvailable', false);
+    fixture.detectChanges();
+    expect(inlineLabels(fixture)).toEqual([
+      'Item History',
+      'Check Stash availability',
+      'More request actions',
+    ]);
+    const trigger = fixture.nativeElement.querySelector(
+      '[aria-label="Check Stash availability"]',
+    ) as HTMLButtonElement;
+    trigger.click();
+    fixture.detectChanges();
+    await fixture.whenStable();
+    http.expectOne('/api/acquisition/scenes/scene-1/stash-availability').flush({
+      state: 'NOT_FOUND',
+      summary: 'No matched file.',
+      checkedAt: '2026-12-12T11:00:00Z',
+      matches: [],
+      libraryUrl: null,
+      limitation: 'Identify imported files in Stash.',
+    });
+    fixture.detectChanges();
+    await fixture.whenStable();
+    expect(document.querySelector('.app-review-dialog')?.textContent).toContain('No match found');
+    http.expectNone((request) => request.method !== 'GET');
+    button(fixture, 'Close').click();
+    fixture.detectChanges();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(document.activeElement).toBe(trigger);
+    fixture.destroy();
+  });
+  it('keeps History only for stale evidence even when the condition and link look actionable', () => {
+    const fixture = triage();
+    fixture.componentRef.setInput('stage', 'DOWNLOADING');
+    fixture.componentRef.setInput('condition', 'DOWNLOADING');
+    fixture.componentRef.setInput('diagnosticCode', 'STATUS_UNAVAILABLE');
+    fixture.componentRef.setInput('checkedAt', '2026-12-12T11:00:00.000Z');
+    fixture.componentRef.setInput('whisparrViewUrl', 'http://user.example/whisparr/movie/9');
+    fixture.detectChanges();
+    expect(inlineLabels(fixture)).toEqual(['Item History', 'More request actions']);
+    expect(fixture.nativeElement.querySelector('a[aria-label="Open in Whisparr"]')).toBeNull();
+    fixture.componentRef.setInput('stage', 'IMPORT_PENDING');
+    fixture.componentRef.setInput('condition', 'WAITING_FOR_STASH_MATCH');
+    fixture.componentRef.setInput('diagnosticCode', 'STATUS_UNAVAILABLE');
+    fixture.componentRef.setInput('importReviewAvailable', true);
+    fixture.detectChanges();
+    expect(inlineLabels(fixture)).toEqual(['Item History', 'More request actions']);
+    expect(fixture.nativeElement.querySelector('[aria-label="Review Stash match"]')).toBeNull();
+    http.expectNone(() => true);
+    fixture.destroy();
+  });
+  it('keeps History only for rejected, incomplete, conflicting and unverified evidence', () => {
+    const fixture = triage();
+    fixture.componentRef.setInput('stage', 'REQUESTED');
+    fixture.componentRef.setInput('condition', 'WAITING_FOR_RELEASE');
+    fixture.componentRef.setInput('diagnosticCode', 'INCOMPLETE');
+    fixture.componentRef.setInput('checkedAt', '2026-12-12T11:00:00.000Z');
+    fixture.componentRef.setInput('whisparrViewUrl', 'http://user.example/whisparr/movie/11');
+    fixture.detectChanges();
+    expect(inlineLabels(fixture)).toEqual(['Item History', 'More request actions']);
+    fixture.componentRef.setInput('diagnosticCode', 'ALL_REJECTED');
+    fixture.detectChanges();
+    expect(inlineLabels(fixture)).toEqual(['Item History', 'More request actions']);
+    fixture.componentRef.setInput('condition', 'WAITING_FOR_STASH_MATCH');
+    fixture.componentRef.setInput('diagnosticCode', 'WAITING_FOR_STASH_MATCH');
+    fixture.componentRef.setInput('importReviewAvailable', true);
+    fixture.detectChanges();
+    expect(inlineLabels(fixture)).toEqual(['Item History', 'More request actions']);
+    fixture.componentRef.setInput('stage', 'IMPORT_PENDING');
+    fixture.componentRef.setInput('checkedAt', null);
+    fixture.detectChanges();
+    expect(inlineLabels(fixture)).toEqual(['Item History', 'More request actions']);
+    http.expectNone(() => true);
+    fixture.destroy();
+  });
+  it('demotes every promoted inspection while retained observations are stale and restores it on recovery', () => {
+    const fixture = triage();
+    fixture.componentRef.setInput('stage', 'DOWNLOADING');
+    fixture.componentRef.setInput('condition', 'DOWNLOADING');
+    fixture.componentRef.setInput('diagnosticCode', 'DOWNLOADING');
+    fixture.componentRef.setInput('checkedAt', '2026-12-12T11:00:00.000Z');
+    fixture.componentRef.setInput('whisparrViewUrl', 'http://user.example/whisparr/movie/9');
+    fixture.detectChanges();
+    expect(inlineLabels(fixture)).toEqual([
+      'Item History',
+      'Open in Whisparr',
+      'More request actions',
+    ]);
+    fixture.componentRef.setInput('staleObservations', true);
+    fixture.detectChanges();
+    expect(inlineLabels(fixture)).toEqual(['Item History', 'More request actions']);
+    expect(fixture.nativeElement.querySelector('a[aria-label="Open in Whisparr"]')).toBeNull();
+    fixture.componentRef.setInput('stage', 'IMPORT_PENDING');
+    fixture.componentRef.setInput('condition', 'WAITING_FOR_STASH_MATCH');
+    fixture.componentRef.setInput('diagnosticCode', 'WAITING_FOR_STASH_MATCH');
+    fixture.componentRef.setInput('importReviewAvailable', true);
+    fixture.detectChanges();
+    expect(inlineLabels(fixture)).toEqual(['Item History', 'More request actions']);
+    expect(fixture.nativeElement.querySelector('[aria-label="Review Stash match"]')).toBeNull();
+    fixture.componentRef.setInput('staleObservations', false);
+    fixture.detectChanges();
+    expect(inlineLabels(fixture)).toEqual([
+      'Item History',
+      'Review Stash match',
+      'More request actions',
+    ]);
+    http.expectNone(() => true);
+    fixture.destroy();
+  });
+  it('preserves the non-Acquisition History and Check Stash pinning for the scene page', () => {
+    const fixture = TestBed.createComponent(RequestActionsComponent);
+    fixture.componentRef.setInput('sceneId', 'scene-1');
+    fixture.componentRef.setInput('sceneTitle', 'Example');
+    fixture.componentRef.setInput('inspectionLead', true);
+    fixture.componentRef.setInput('compact', true);
+    fixture.detectChanges();
+    expect(inlineLabels(fixture)).toEqual([
+      'Item History',
+      'Check Stash availability',
+      'More request actions',
+    ]);
+    fixture.componentRef.setInput('stage', 'DOWNLOADING');
+    fixture.componentRef.setInput('diagnosticCode', 'STATUS_UNAVAILABLE');
+    fixture.componentRef.setInput('checkedAt', null);
+    fixture.detectChanges();
+    expect(inlineLabels(fixture)).toEqual([
+      'Item History',
+      'Check Stash availability',
+      'More request actions',
+    ]);
+    http.expectNone(() => true);
     fixture.destroy();
   });
 });

@@ -1,7 +1,7 @@
 <main>
-  <header>
-    <h1 #browseHeading tabindex="-1">Studios</h1>
-    @if (!feedUnavailable() && page() > 0 && !loading() && !error()) {
+  <header class="page-head">
+    <h1>Studios</h1>
+    @if (!feedUnavailable() && !scopeNotice() && page() > 0 && !loading() && !error()) {
       <p class="state">
         Total studios: {{ totalLabel() }}
         @if (limited()) {
@@ -28,11 +28,25 @@
       }
     </p>
   }
+  @if (scopeNotice(); as notice) {
+    <p class="discovery-notice" role="status">
+      {{ notice.message }}
+      @if (notice.actionLabel && notice.actionQueryParams) {
+        <a
+          class="discovery-notice-link"
+          [routerLink]="[]"
+          [queryParams]="notice.actionQueryParams"
+          queryParamsHandling="merge"
+          >{{ notice.actionLabel }}</a
+        >
+      }
+    </p>
+  }
 
-  <section class="controls-shell" aria-label="Studios controls">
-    <div class="controls-row">
-      <label class="control-field app-control-field">
-        <span>Source</span>
+  <section class="controls-shell app-control-shell" aria-label="Studios controls">
+    <div class="control-row">
+      <label class="control-field app-control-field control-field--source">
+        <span class="app-control-label">Source</span>
         <p-select
           inputId="studios-source"
           [ngModel]="selectedSource()"
@@ -45,33 +59,42 @@
         />
       </label>
 
-      <label class="control-field">
-        <span>Filter Studio Name</span>
+      <label class="control-field app-control-field control-field--search">
+        <span class="app-control-label">Search</span>
         <input
-          pInputText
-          type="text"
+          id="studios-query"
+          class="app-control-input"
+          type="search"
+          inputmode="search"
           [ngModel]="nameFilter()"
           placeholder="Search studio name"
           (ngModelChange)="onNameFilterChanged($event)"
         />
       </label>
 
-      <div class="control-field">
-        <span>Sort By</span>
+      <div class="control-field app-control-field control-field--order">
+        <span class="app-control-label">Order</span>
         <div class="sort-with-direction">
-          <p-select
-            inputId="studios-sort"
-            [ngModel]="selectedSort()"
-            (ngModelChange)="onSortChanged($event)"
-            [options]="studioSortOptions()"
-            optionLabel="label"
-            optionValue="value"
-            [appendTo]="'body'"
-            panelStyleClass="app-overlay-panel"
-          />
+          @if (sortPickerAvailable()) {
+            <p-select
+              inputId="studios-sort"
+              [ngModel]="selectedSort()"
+              (ngModelChange)="onSortChanged($event)"
+              [options]="studioSortOptions()"
+              optionLabel="label"
+              optionValue="value"
+              [appendTo]="'body'"
+              panelStyleClass="app-overlay-panel"
+            />
+          } @else {
+            <span class="sort-static" [attr.aria-label]="'Order: ' + sortLabel()">{{
+              sortLabel()
+            }}</span>
+          }
           <button
             type="button"
-            class="sort-direction-toggle"
+            class="sort-direction-toggle app-sort-direction-toggle"
+            data-testid="studios-sort-direction"
             [attr.aria-label]="sortDirectionToggleLabel()"
             [attr.title]="sortDirectionToggleLabel()"
             (click)="toggleSortDirection()"
@@ -81,76 +104,101 @@
         </div>
       </div>
 
-      <label class="control-field favorites-field">
-        <span>Favorites Only</span>
-        <div class="favorites-toggle-row">
+      @if (favoritesFilterAvailable()) {
+        <div class="control-field app-control-field favorites-field">
+          <label class="app-control-label" for="studios-favorites-only">Favorites only</label>
           <p-toggleswitch
             inputId="studios-favorites-only"
             [ngModel]="favoritesOnly()"
             (ngModelChange)="onFavoritesOnlyChanged($event)"
           />
-          <label class="favorites-toggle-label" for="studios-favorites-only">
-            Show favorites only
-          </label>
         </div>
-      </label>
+      }
     </div>
-    @if (
-      nameFilter().trim() ||
-      selectedSort() !== 'NAME' ||
-      selectedDirection() !== 'ASC' ||
-      favoritesOnly() ||
-      selectedSource() !== defaultSourceValue()
-    ) {
-      <div class="active-scope" aria-label="Active studio filters">
-        @if (selectedSource() !== defaultSourceValue()) {
-          <button
-            type="button"
-            class="scope-chip"
-            [attr.aria-label]="'Remove source filter ' + sourceLabel()"
-            (click)="removeSourceFilter(); browseHeading.focus()"
-          >
-            <span class="scope-chip-label">Source · {{ sourceLabel() }}</span>
-            <i class="pi pi-times" aria-hidden="true"></i>
-          </button>
-        }
-        @if (nameFilter().trim()) {
-          <button
-            type="button"
-            class="scope-chip"
-            [attr.aria-label]="'Remove name filter ' + nameFilter().trim()"
-            (click)="removeNameFilter(); browseHeading.focus()"
-          >
-            <span class="scope-chip-label"
-              >{{ sourceLabel() }} · Name · {{ nameFilter().trim() }}</span
+
+    <div class="controls-actions">
+      <button
+        type="button"
+        class="clear-refinements-button"
+        data-testid="studios-clear-refinements"
+        [disabled]="!hasActiveRefinements()"
+        title="Turn favorites off; keep the name, source and order"
+        (click)="clearRefinements()"
+      >
+        Clear refinements
+      </button>
+      <button
+        type="button"
+        class="reset-filters-button"
+        data-testid="studios-reset-view"
+        [disabled]="!hasActiveFilters()"
+        title="Reset the name, source, order and refinements to the default studio view"
+        (click)="resetFilters()"
+      >
+        Reset view
+      </button>
+      <p class="controls-note app-control-note">
+        Clear refinements keeps the name, source and order.
+      </p>
+    </div>
+
+    @if (hasActiveFilters()) {
+      <div
+        class="active-filters"
+        data-testid="studios-active-filters"
+        aria-label="Active studio filters"
+      >
+        <span class="active-filters-label">Active filters</span>
+        <div class="active-filters-list">
+          @if (selectedSource() !== defaultSourceValue()) {
+            <button
+              #chipButton
+              type="button"
+              class="filter-chip"
+              [attr.aria-label]="'Remove source filter ' + sourceLabel()"
+              (click)="clearSourceFilter(chipButton)"
             >
-            <i class="pi pi-times" aria-hidden="true"></i>
-          </button>
-        }
-        @if (selectedSort() !== 'NAME' || selectedDirection() !== 'ASC') {
-          <button
-            type="button"
-            class="scope-chip"
-            [attr.aria-label]="'Remove sort ' + sortLabel()"
-            (click)="removeSortFilter(); browseHeading.focus()"
-          >
-            <span class="scope-chip-label"
-              >{{ sourceLabel() }} · Sort · {{ sortLabel() }} {{ selectedDirection() }}</span
+              Source · {{ sourceLabel() }}
+              <i class="pi pi-times" aria-hidden="true"></i>
+            </button>
+          }
+          @if (nameFilter().trim()) {
+            <button
+              #chipButton
+              type="button"
+              class="filter-chip"
+              [attr.aria-label]="'Remove name filter ' + nameFilter().trim()"
+              (click)="clearNameFilter(chipButton)"
             >
-            <i class="pi pi-times" aria-hidden="true"></i>
-          </button>
-        }
-        @if (favoritesOnly()) {
-          <button
-            type="button"
-            class="scope-chip"
-            aria-label="Remove favorites only filter"
-            (click)="removeFavoritesFilter(); browseHeading.focus()"
-          >
-            <span class="scope-chip-label">{{ sourceLabel() }} · Favorites</span>
-            <i class="pi pi-times" aria-hidden="true"></i>
-          </button>
-        }
+              Name · {{ nameFilter().trim() }}
+              <i class="pi pi-times" aria-hidden="true"></i>
+            </button>
+          }
+          @if (selectedSort() !== 'NAME' || selectedDirection() !== 'ASC') {
+            <button
+              #chipButton
+              type="button"
+              class="filter-chip"
+              [attr.aria-label]="'Remove sort ' + sortLabel()"
+              (click)="clearSortFilter(chipButton)"
+            >
+              Sort · {{ sortLabel() }} {{ selectedDirection() }}
+              <i class="pi pi-times" aria-hidden="true"></i>
+            </button>
+          }
+          @if (favoritesOnly()) {
+            <button
+              #chipButton
+              type="button"
+              class="filter-chip"
+              aria-label="Remove favorites only filter"
+              (click)="clearFavoritesFilter(chipButton)"
+            >
+              Favorites only
+              <i class="pi pi-times" aria-hidden="true"></i>
+            </button>
+          }
+        </div>
       </div>
     }
   </section>
@@ -167,7 +215,7 @@
   } @else if (error()) {
     <p-message severity="error" styleClass="app-page-message">{{ error() }}</p-message>
     <button pButton type="button" class="retry-button" (click)="retryInitialLoad()">Retry</button>
-  } @else if (!feedUnavailable() && !hasItems() && !loadMorePaused()) {
+  } @else if (!feedUnavailable() && !scopeNotice() && !hasItems() && !loadMorePaused()) {
     <p class="state">No studios are available for the current filters.</p>
   } @else {
     <section class="studio-grid">
@@ -232,7 +280,7 @@
     </section>
   }
 
-  @if (!feedUnavailable() && !loading() && !error()) {
+  @if (!feedUnavailable() && !scopeNotice() && !loading() && !error()) {
     <div #loadMoreSentinel class="load-sentinel"></div>
 
     @if (loadingMore()) {

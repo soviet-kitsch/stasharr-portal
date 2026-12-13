@@ -217,8 +217,14 @@ describe('LibraryPageComponent', () => {
   it('loads the default local-library view from the dedicated library API', async () => {
     const { fixture, libraryService, navigateSpy, runtimeHealthService } = await renderPage();
     const resetButton = fixture.nativeElement.querySelector(
-      '.controls-header .reset-filters-button',
+      '[data-testid="library-reset-view"]',
     ) as HTMLButtonElement | null;
+    const clearButton = fixture.nativeElement.querySelector(
+      '[data-testid="library-clear-refinements"]',
+    ) as HTMLButtonElement | null;
+    const filtersPanel = fixture.nativeElement.querySelector(
+      '[data-testid="library-filters-panel"]',
+    ) as HTMLElement | null;
 
     expect(runtimeHealthService.ensureStarted).toHaveBeenCalledTimes(1);
     expect(libraryService.getScenesFeed).toHaveBeenCalledWith(1, 24, {
@@ -234,6 +240,14 @@ describe('LibraryPageComponent', () => {
     });
     expect(navigateSpy).not.toHaveBeenCalled();
     expect(resetButton?.disabled).toBe(true);
+    expect(clearButton?.disabled).toBe(true);
+    expect(
+      fixture.nativeElement.querySelector('[data-testid="library-favorites-toggle"]')?.textContent,
+    ).toContain('Any favorites');
+    expect(filtersPanel?.hasAttribute('hidden')).toBe(true);
+    expect(filtersPanel?.contains(fixture.nativeElement.querySelector('#library-studios'))).toBe(
+      true,
+    );
   });
 
   it('clears active local-library filters back to the default indexed library view', async () => {
@@ -250,7 +264,7 @@ describe('LibraryPageComponent', () => {
       },
     });
     const resetButton = fixture.nativeElement.querySelector(
-      '.controls-header .reset-filters-button',
+      '[data-testid="library-reset-view"]',
     ) as HTMLButtonElement | null;
 
     expect(resetButton).toBeTruthy();
@@ -301,7 +315,7 @@ describe('LibraryPageComponent', () => {
       initialQueryParams: { query: 'archive' },
     });
     const resetButton = fixture.nativeElement.querySelector(
-      '.controls-header .reset-filters-button',
+      '[data-testid="library-reset-view"]',
     ) as HTMLButtonElement | null;
 
     expect(libraryService.getScenesFeed).toHaveBeenCalledTimes(1);
@@ -415,22 +429,31 @@ describe('LibraryPageComponent', () => {
     ).toContain('Clear filters');
   });
 
-  it('uses the compact scenes-style shell while preserving local-library controls', async () => {
+  it('uses the compact scenes-style shell with the primary toolbar above the fold', async () => {
     const { fixture } = await renderPage({
       feedResponse: buildFeedResponse([buildScene({ description: null })]),
     });
 
     expect(fixture.nativeElement.querySelector('.summary-shell')).toBeNull();
     expect(fixture.nativeElement.querySelector('.results-shell')).toBeNull();
+    expect(fixture.nativeElement.querySelector('.app-page-lede')).toBeNull();
     expect(fixture.nativeElement.querySelector('header .state')?.textContent).toContain(
       '1 local scene / Release newest',
     );
     expect(fixture.nativeElement.querySelector('.controls-note')?.textContent).toContain(
       'Filters apply to indexed local scenes',
     );
-    expect(fixture.nativeElement.querySelector('.controls-row input[type="search"]')).toBeTruthy();
+
+    const controlRow = fixture.nativeElement.querySelector('.control-row') as HTMLElement | null;
+    expect(controlRow?.querySelector('#library-query')).toBeTruthy();
+    expect(controlRow?.querySelector('#library-source')).toBeTruthy();
+    expect(controlRow?.querySelector('#library-sort')).toBeTruthy();
+    expect(controlRow?.querySelector('.sort-direction-toggle')).toBeTruthy();
+    expect(controlRow?.querySelector('[data-testid="library-favorites-toggle"]')).toBeTruthy();
+    expect(controlRow?.querySelector('[data-testid="library-filters-toggle"]')).toBeTruthy();
     expect(fixture.nativeElement.querySelectorAll('p-multiselect')).toHaveLength(2);
-    expect(fixture.nativeElement.querySelectorAll('p-select')).toHaveLength(3);
+    // Source and Order only; tag match mode appears once two tags are held.
+    expect(fixture.nativeElement.querySelectorAll('p-select')).toHaveLength(2);
     expect(fixture.nativeElement.querySelector('.grid')).toBeTruthy();
   });
 
@@ -693,7 +716,7 @@ describe('LibraryPageComponent', () => {
     expect(libraryService.getScenesFeed).toHaveBeenCalledTimes(2);
   });
 
-  it('collapses secondary filters on compact viewports while keeping filter recovery visible', async () => {
+  it('counts hidden categories, not values, and only offers tag match mode for two or more tags', async () => {
     vi.stubGlobal(
       'matchMedia',
       vi.fn((query: string) => ({
@@ -707,31 +730,45 @@ describe('LibraryPageComponent', () => {
         dispatchEvent: vi.fn(),
       })),
     );
-    const { fixture } = await renderPage({
-      initialQueryParams: { query: 'archive', studios: 'studio-1', studioNames: 'Archive' },
+    const { fixture, libraryService } = await renderPage({
+      initialQueryParams: {
+        query: 'archive',
+        tags: 'tag-1,tag-2',
+        tagNames: 'Tag One,Tag Two',
+        mode: 'AND',
+      },
     });
 
     const toggle = fixture.nativeElement.querySelector(
-      '.filters-toggle',
+      '[data-testid="library-filters-toggle"]',
     ) as HTMLButtonElement | null;
     const secondary = fixture.nativeElement.querySelector(
-      '#library-secondary-filters',
+      '[data-testid="library-filters-panel"]',
     ) as HTMLElement | null;
+    const favoritesToggle = fixture.nativeElement.querySelector(
+      '[data-testid="library-favorites-toggle"]',
+    ) as HTMLButtonElement | null;
+    const clearButton = fixture.nativeElement.querySelector(
+      '[data-testid="library-clear-refinements"]',
+    ) as HTMLButtonElement | null;
     const resetButton = fixture.nativeElement.querySelector(
-      '.controls-header .reset-filters-button',
+      '[data-testid="library-reset-view"]',
     ) as HTMLButtonElement | null;
 
     expect(toggle).toBeTruthy();
     expect(toggle?.getAttribute('aria-expanded')).toBe('false');
     expect(toggle?.getAttribute('aria-controls')).toBe('library-secondary-filters');
-    expect(toggle?.textContent).toContain('Filters');
-    expect(toggle?.textContent).toContain('(1)');
+    expect(toggle?.textContent).toContain('Filters (1)');
     expect(secondary?.hasAttribute('hidden')).toBe(true);
     expect(fixture.nativeElement.querySelectorAll('p-multiselect')).toHaveLength(2);
+    expect(fixture.nativeElement.querySelector('#library-tag-mode')).toBeTruthy();
+    expect(favoritesToggle).toBeTruthy();
+    expect(secondary?.contains(favoritesToggle)).toBe(false);
+    expect(clearButton?.disabled).toBe(false);
     expect(resetButton?.disabled).toBe(false);
     expect(
       fixture.nativeElement.querySelector('[data-testid="library-active-filters"]')?.textContent,
-    ).toContain('Query: archive');
+    ).toContain('Tag: Tag One');
 
     toggle?.click();
     fixture.detectChanges();
@@ -743,6 +780,30 @@ describe('LibraryPageComponent', () => {
         .sortOptionsForViewport()
         .map((option: { value: string; label: string }) => option.label),
     ).toEqual(['Release', 'Updated', 'Added', 'Title']);
+
+    // Removing one of two tags keeps the single hidden tag category counted,
+    // and the AND/OR mode selector disappears below two tags.
+    const tagChip = Array.from(fixture.nativeElement.querySelectorAll('.filter-chip')).find(
+      (chip) => (chip as HTMLElement).textContent?.includes('Tag: Tag One'),
+    ) as HTMLButtonElement | undefined;
+    tagChip?.focus();
+    expect(document.activeElement).toBe(tagChip);
+    tagChip?.click();
+    fixture.detectChanges();
+    await fixture.whenStable();
+
+    expect(toggle?.textContent).toContain('Filters (1)');
+    expect(fixture.nativeElement.querySelector('#library-tag-mode')).toBeNull();
+    expect(libraryService.getScenesFeed).toHaveBeenLastCalledWith(
+      1,
+      24,
+      expect.objectContaining({ tagIds: ['tag-2'], tagMode: 'AND', query: 'archive' }),
+    );
+    expect(document.activeElement).toBe(
+      Array.from(fixture.nativeElement.querySelectorAll('.filter-chip')).find((chip) =>
+        (chip as HTMLElement).textContent?.includes('Tag: Tag Two'),
+      ),
+    );
   });
 
   it('bounds the body-appended studio and tag overlays and wraps extreme option labels', async () => {
@@ -846,5 +907,247 @@ describe('LibraryPageComponent', () => {
     expect(
       fixture.nativeElement.querySelector('[data-testid="library-group-linked"]'),
     ).toBeTruthy();
+  });
+
+  it('opens Stash favorites without selecting all or changing the feed, then toggles categories independently', async () => {
+    const { fixture, libraryService, navigateSpy } = await renderPage();
+    const favoritesToggle = fixture.nativeElement.querySelector(
+      '[data-testid="library-favorites-toggle"]',
+    ) as HTMLButtonElement;
+
+    expect(favoritesToggle.textContent).toContain('Any favorites');
+    expect(favoritesToggle.getAttribute('aria-expanded')).toBe('false');
+    expect(
+      fixture.nativeElement.querySelector('[data-testid="library-favorites-panel"]'),
+    ).toBeNull();
+    expect(libraryService.getScenesFeed).toHaveBeenCalledTimes(1);
+    expect(navigateSpy).not.toHaveBeenCalled();
+
+    favoritesToggle.click();
+    fixture.detectChanges();
+
+    const panel = fixture.nativeElement.querySelector(
+      '[data-testid="library-favorites-panel"]',
+    ) as HTMLElement;
+    const toggles = Array.from(panel.querySelectorAll('.filter-toggle')) as HTMLButtonElement[];
+
+    expect(panel.textContent).toContain('All selected categories must match');
+    expect(panel.textContent).toContain('0 of 3 selected');
+    expect(toggles).toHaveLength(3);
+    expect(toggles.every((toggle) => toggle.getAttribute('aria-pressed') === 'false')).toBe(true);
+    // Opening the control is inert: no implicit select-all, reload or navigation.
+    expect(libraryService.getScenesFeed).toHaveBeenCalledTimes(1);
+    expect(navigateSpy).not.toHaveBeenCalled();
+
+    const calls = libraryService.getScenesFeed.mock.calls as unknown as Array<
+      [number, number, Record<string, unknown>]
+    >;
+
+    toggles[0].click();
+    fixture.detectChanges();
+
+    expect(toggles[0].getAttribute('aria-pressed')).toBe('true');
+    expect(favoritesToggle.textContent).toContain('1 selected');
+    expect(calls.at(-1)?.[2]).toEqual(
+      expect.objectContaining({
+        favoritePerformersOnly: true,
+        favoriteStudiosOnly: false,
+        favoriteTagsOnly: false,
+      }),
+    );
+    expect(navigateSpy).toHaveBeenCalledWith(
+      [],
+      expect.objectContaining({
+        queryParams: expect.objectContaining({
+          favoritePerformersOnly: '1',
+          favoriteStudiosOnly: null,
+          favoriteTagsOnly: null,
+        }),
+      }),
+    );
+
+    toggles[1].click();
+    fixture.detectChanges();
+
+    expect(favoritesToggle.textContent).toContain('2 selected');
+    expect(calls.at(-1)?.[2]).toEqual(
+      expect.objectContaining({
+        favoritePerformersOnly: true,
+        favoriteStudiosOnly: true,
+        favoriteTagsOnly: false,
+      }),
+    );
+
+    toggles[0].click();
+    fixture.detectChanges();
+
+    expect(favoritesToggle.textContent).toContain('1 selected');
+    expect(calls.at(-1)?.[2]).toEqual(
+      expect.objectContaining({
+        favoritePerformersOnly: false,
+        favoriteStudiosOnly: true,
+        favoriteTagsOnly: false,
+      }),
+    );
+    expect(libraryService.getScenesFeed).toHaveBeenCalledTimes(4);
+  });
+
+  it('clears refinements without losing the query, source and order, then Reset view restores the defaults', async () => {
+    const { fixture, libraryService, navigateSpy } = await renderPage({
+      initialQueryParams: {
+        query: 'archive',
+        source: 'STASHDB',
+        sort: 'TITLE',
+        dir: 'ASC',
+        favoritePerformersOnly: '1',
+        tags: 'tag-1',
+        tagNames: 'Tag One',
+        studios: 'studio-1',
+        studioNames: 'Archive',
+      },
+    });
+    const clearButton = fixture.nativeElement.querySelector(
+      '[data-testid="library-clear-refinements"]',
+    ) as HTMLButtonElement;
+    const resetButton = fixture.nativeElement.querySelector(
+      '[data-testid="library-reset-view"]',
+    ) as HTMLButtonElement;
+
+    expect(clearButton.disabled).toBe(false);
+    expect(resetButton.disabled).toBe(false);
+
+    const calls = libraryService.getScenesFeed.mock.calls as unknown as Array<
+      [number, number, Record<string, unknown>]
+    >;
+    const callsBeforeClear = calls.length;
+
+    clearButton.click();
+    fixture.detectChanges();
+    await fixture.whenStable();
+
+    expect(calls.length).toBe(callsBeforeClear + 1);
+    expect(calls.at(-1)?.[0]).toBe(1);
+    expect(calls.at(-1)?.[2]).toEqual(
+      expect.objectContaining({
+        query: 'archive',
+        source: 'STASHDB',
+        sort: 'TITLE',
+        direction: 'ASC',
+        tagIds: [],
+        studioIds: [],
+        tagMode: 'OR',
+        favoritePerformersOnly: false,
+        favoriteStudiosOnly: false,
+        favoriteTagsOnly: false,
+      }),
+    );
+    expect(navigateSpy).toHaveBeenCalledWith(
+      [],
+      expect.objectContaining({
+        queryParams: expect.objectContaining({
+          query: 'archive',
+          source: 'STASHDB',
+          sort: 'TITLE',
+          dir: 'ASC',
+          tags: null,
+          studios: null,
+          favoritePerformersOnly: null,
+        }),
+      }),
+    );
+    expect(
+      fixture.nativeElement.querySelector('[data-testid="library-active-filters"]')?.textContent,
+    ).toContain('Query: archive');
+
+    const callsBeforeReset = calls.length;
+    resetButton.click();
+    fixture.detectChanges();
+    await fixture.whenStable();
+
+    expect(calls.length).toBe(callsBeforeReset + 1);
+    expect(calls.at(-1)?.[2]).toEqual({
+      query: undefined,
+      sort: 'RELEASE_DATE',
+      direction: 'DESC',
+      tagIds: [],
+      tagMode: 'OR',
+      studioIds: [],
+      favoritePerformersOnly: false,
+      favoriteStudiosOnly: false,
+      favoriteTagsOnly: false,
+    });
+  });
+
+  it('keeps one first-page request per change while a query debounce is pending', async () => {
+    const { fixture, libraryService } = await renderPage({
+      initialQueryParams: { tags: 'tag-1', tagNames: 'Tag One' },
+    });
+    const component = fixture.componentInstance as any;
+
+    component.onQueryChanged('fresh');
+    component.clearRefinements();
+    fixture.detectChanges();
+    await new Promise((resolve) => setTimeout(resolve, 320));
+    fixture.detectChanges();
+
+    const calls = libraryService.getScenesFeed.mock.calls as unknown as Array<
+      [number, number, { query?: string; tagIds?: string[] }]
+    >;
+    const freshPageRequests = calls.filter(
+      ([page, , params]) => page === 1 && params.query === 'fresh',
+    );
+
+    expect(freshPageRequests).toHaveLength(1);
+    expect(calls.at(-1)?.[2]).toEqual(expect.objectContaining({ query: 'fresh', tagIds: [] }));
+    expect((fixture.nativeElement.querySelector('#library-query') as HTMLInputElement).value).toBe(
+      'fresh',
+    );
+  });
+
+  it('closes both disclosures on Escape and returns focus to their triggers', async () => {
+    const { fixture } = await renderPage({
+      initialQueryParams: { tags: 'tag-1,tag-2', tagNames: 'Tag One,Tag Two' },
+    });
+    const favoritesToggle = fixture.nativeElement.querySelector(
+      '[data-testid="library-favorites-toggle"]',
+    ) as HTMLButtonElement;
+    const filtersToggle = fixture.nativeElement.querySelector(
+      '[data-testid="library-filters-toggle"]',
+    ) as HTMLButtonElement;
+
+    favoritesToggle.click();
+    fixture.detectChanges();
+    const favoriteOption = fixture.nativeElement.querySelector(
+      '[data-testid="library-favorites-panel"] .filter-toggle',
+    ) as HTMLButtonElement;
+    favoriteOption.focus();
+    favoriteOption.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    fixture.detectChanges();
+
+    expect(
+      fixture.nativeElement.querySelector('[data-testid="library-favorites-panel"]'),
+    ).toBeNull();
+    expect(favoritesToggle.getAttribute('aria-expanded')).toBe('false');
+    expect(document.activeElement).toBe(favoritesToggle);
+
+    filtersToggle.click();
+    fixture.detectChanges();
+    expect(
+      fixture.nativeElement
+        .querySelector('[data-testid="library-filters-panel"]')
+        ?.hasAttribute('hidden'),
+    ).toBe(false);
+
+    filtersToggle.focus();
+    filtersToggle.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    fixture.detectChanges();
+
+    expect(
+      fixture.nativeElement
+        .querySelector('[data-testid="library-filters-panel"]')
+        ?.hasAttribute('hidden'),
+    ).toBe(true);
+    expect(filtersToggle.getAttribute('aria-expanded')).toBe('false');
+    expect(document.activeElement).toBe(filtersToggle);
   });
 });

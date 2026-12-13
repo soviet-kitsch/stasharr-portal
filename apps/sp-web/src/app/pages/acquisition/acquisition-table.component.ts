@@ -1,4 +1,4 @@
-import { Component, OnDestroy, OnInit, inject, signal } from '@angular/core';
+import { Component, ElementRef, OnDestroy, OnInit, ViewChild, inject, signal } from '@angular/core';
 import { DatePipe } from '@angular/common';
 import { FormsModule } from '@angular/forms';
 import { HttpClient, HttpParams } from '@angular/common/http';
@@ -82,6 +82,8 @@ export class AcquisitionTableComponent implements OnInit, OnDestroy {
     this.failedThumbnails.update((failed) => new Set([...failed, image]));
   }
   protected readonly selected = signal<Row[]>([]);
+  /** Bulk selection chrome stays hidden until the user opens this affordance. */
+  protected readonly selectionMode = signal(false);
   protected readonly stages = [
     { id: 'ANY', label: 'All tracked' },
     { id: 'REQUESTED', label: 'Requested' },
@@ -112,6 +114,9 @@ export class AcquisitionTableComponent implements OnInit, OnDestroy {
   private selectionGeneration = 0;
   private verificationGeneration = 0;
   private selectionRevision = 0;
+  /** Increments on every draft edit so in-flight work can reject a superseded draft. */
+  private draftRevision = 0;
+  @ViewChild('applyButton') private applyButton?: ElementRef<HTMLButtonElement>;
   private selectionSnapshot: string | null = null;
   private verifiedVersion: string | null = null;
   private verifiedTotal: number | null = null;
@@ -213,6 +218,105 @@ export class AcquisitionTableComponent implements OnInit, OnDestroy {
       sort: SORTS.includes(this.draftSort) ? this.draftSort : 'ATTENTION',
     };
   }
+  /** True when the controls no longer describe the scope that produced the rows. */
+  protected isDirty(): boolean {
+    return !!this.committed && !this.sameScope(this.committed, this.draftScope());
+  }
+  /** The applied filters, so pending edits never look like the active selection. */
+  protected appliedScopeLabel(): string {
+    const scope = this.committed;
+    if (!scope) return 'the current filters';
+    const parts = [this.label(scope.stage)];
+    if (scope.blocker) parts.push(this.blockerLabel(scope.blocker));
+    if (scope.q) parts.push(`search “${scope.q}”`);
+    if (scope.sort !== 'ATTENTION') parts.push(this.sortLabel(scope.sort));
+    return parts.join(' · ');
+  }
+  /** Compact applied-scope chips that never include unapplied draft values. */
+  protected appliedSummaries(): string[] {
+    const scope = this.committed;
+    if (!scope) return [];
+    const parts = [this.label(scope.stage)];
+    if (scope.blocker) parts.push(this.blockerLabel(scope.blocker));
+    if (scope.q) parts.push(`Search “${scope.q}”`);
+    if (scope.sort !== 'ATTENTION') parts.push(this.sortLabel(scope.sort));
+    return parts;
+  }
+  /** Secondary controls still show their pending values, even while collapsed. */
+  protected secondaryFilterCount(): number {
+    return (this.draftBlocker ? 1 : 0) + (this.draftSort !== 'ATTENTION' ? 1 : 0);
+  }
+  protected toggleAttentionFilter(): void {
+    this.setDraftBlocker(this.draftBlocker === 'NEEDS_ATTENTION' ? '' : 'NEEDS_ATTENTION');
+  }
+  /** Honest note when current diagnostics are unavailable for part of the scope. */
+  protected statusGapNote(): string | null {
+    const gap = this.blockerCount('STATUS_UNAVAILABLE');
+    if (!gap) return null;
+    return `${gap} ${gap === 1 ? 'request has' : 'requests have'} no current status. Attention and status counts may be incomplete.`;
+  }
+  protected toggleSelectionMode(): void {
+    this.selectionMode.update((open) => !open);
+  }
+  /** Native disclosures close on Escape and hand focus back to their summary. */
+  protected closeDisclosure(event: Event): void {
+    const details = event.currentTarget as HTMLDetailsElement | null;
+    if (!details?.open) return;
+    details.open = false;
+    details.querySelector('summary')?.focus();
+    event.preventDefault();
+    event.stopPropagation();
+  }
+  /** Long mobile metadata is clamped visually; the disclosure keeps every value reachable. */
+  protected hasLongSceneMetadata(row: Row): boolean {
+    return (
+      row.title.length > 70 ||
+      (row.studio?.length ?? 0) > 32 ||
+      row.performers.join(', ').length > 48 ||
+      (row.diagnostics?.detail?.length ?? 0) > 110
+    );
+  }
+  private blockerLabel(id: string): string {
+    return this.blockers.find((blocker) => blocker.id === id)?.label ?? id;
+  }
+  private sortLabel(sort: string): string {
+    return sort === 'OLDEST'
+      ? 'Oldest request'
+      : sort === 'ACTIVITY'
+        ? 'Latest activity'
+        : 'Needs attention first';
+  }
+  protected setDraftStage(value: string): void {
+    if (value === this.draftStage) return;
+    this.draftStage = value;
+    this.draftRevision++;
+  }
+  protected setDraftQ(value: string): void {
+    const next = value ?? '';
+    if (next === this.draftQ) return;
+    this.draftQ = next;
+    this.draftRevision++;
+  }
+  protected setDraftBlocker(value: string): void {
+    const next = value ?? '';
+    if (next === this.draftBlocker) return;
+    this.draftBlocker = next;
+    this.draftRevision++;
+  }
+  protected setDraftSort(value: string): void {
+    if (value === this.draftSort) return;
+    this.draftSort = value;
+    this.draftRevision++;
+  }
+  /** Revert the controls to the applied scope. Never requests, navigates or drops selection. */
+  protected discardDraft(event?: Event): void {
+    if (!this.committed || !this.isDirty()) return;
+    this.draftRevision++;
+    this.syncDraft(this.committed);
+    if (!event || (event instanceof MouseEvent && event.detail === 0)) {
+      this.applyButton?.nativeElement.focus();
+    }
+  }
   private params(scope: Scope, page: number, perPage: number) {
     const params = new HttpParams()
       .set('page', page)
@@ -269,9 +373,6 @@ export class AcquisitionTableComponent implements OnInit, OnDestroy {
       this.invalidateRows();
     }
     this.navigate(1);
-  }
-  protected chooseStage(id: string) {
-    this.draftStage = id;
   }
   protected navigate(page: number) {
     const scope = this.committed;
@@ -354,6 +455,7 @@ export class AcquisitionTableComponent implements OnInit, OnDestroy {
     return this.selected().filter((row) => !visible.has(row.id)).length;
   }
   protected toggle(row: Row) {
+    if (this.isDirty()) return;
     this.selected.update((rows) =>
       rows.some((r) => r.id === row.id) ? rows.filter((r) => r.id !== row.id) : [...rows, row],
     );
@@ -376,6 +478,7 @@ export class AcquisitionTableComponent implements OnInit, OnDestroy {
     );
   }
   protected togglePage() {
+    if (this.isDirty()) return;
     const rows = this.data()?.items ?? [];
     const remove = this.pageSelected();
     const ids = new Set(rows.map((r) => r.id));
@@ -397,9 +500,11 @@ export class AcquisitionTableComponent implements OnInit, OnDestroy {
     this.verifiedTotal = null;
   }
   protected async selectAll() {
-    if (this.selecting()) return;
+    if (this.selecting() || this.isDirty()) return;
     const scope = this.committed;
     if (!scope) return;
+    const draftRevision = this.draftRevision;
+    const draftUnchanged = () => draftRevision === this.draftRevision && !this.isDirty();
     const version = ++this.selectionGeneration;
     this.selecting.set(true);
     const rows = new Map<string, Row>();
@@ -411,7 +516,8 @@ export class AcquisitionTableComponent implements OnInit, OnDestroy {
             params: this.params(scope, page, SELECTION_PAGE_SIZE),
           }),
         );
-        if (version !== this.selectionGeneration || this.committed !== scope) return;
+        if (version !== this.selectionGeneration || this.committed !== scope || !draftUnchanged())
+          return;
         if (snapshot && snapshot !== response.selectionVersion) throw new Error('Queue changed');
         snapshot = response.selectionVersion;
         if (response.page !== page || (response.hasMore && !response.items.length))
@@ -422,6 +528,7 @@ export class AcquisitionTableComponent implements OnInit, OnDestroy {
         }
         if (!response.hasMore) {
           if (rows.size !== response.total) throw new Error('Queue changed');
+          if (!draftUnchanged()) return;
           this.selected.set([...rows.values()]);
           this.selectionRevision++;
           this.verificationGeneration++;
@@ -434,7 +541,11 @@ export class AcquisitionTableComponent implements OnInit, OnDestroy {
       }
       throw new Error('Selection too large');
     } catch {
-      if (version === this.selectionGeneration)
+      if (
+        version === this.selectionGeneration &&
+        this.draftRevision === draftRevision &&
+        !this.isDirty()
+      )
         this.message.set(
           'Could not select all matching requests. Previous selection is unchanged; refresh and retry.',
         );
@@ -617,6 +728,7 @@ export class AcquisitionTableComponent implements OnInit, OnDestroy {
     });
   }
   protected actionsFinished() {
+    this.selectionMode.set(false);
     this.clear();
     this.load();
   }
