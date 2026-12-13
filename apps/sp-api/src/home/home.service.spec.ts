@@ -1356,4 +1356,86 @@ describe('HomeService', () => {
     expect(stashSearchTagsMock).not.toHaveBeenCalled();
     expect(stashSearchStudiosMock).not.toHaveBeenCalled();
   });
+
+  it('rejects an explicit Home catalog save that exceeds the TPDB ordinary-sort filter caps', async () => {
+    const catalogMock = catalogProviderService as unknown as {
+      getConfiguredCatalogProviders: jest.Mock;
+      getStashSource: jest.Mock;
+    };
+    catalogMock.getConfiguredCatalogProviders = jest.fn().mockResolvedValue([
+      {
+        integrationType: 'TPDB',
+        providerKey: 'TPDB',
+        label: 'ThePornDB',
+        baseUrl: 'https://api.theporndb.net',
+        apiKey: 'tpdb-key',
+        isPrimary: true,
+      },
+    ]);
+    catalogMock.getStashSource = jest.fn().mockResolvedValue(null);
+
+    await expect(
+      service.createRail({
+        source: 'STASHDB',
+        title: 'Too Many Filters',
+        subtitle: null,
+        enabled: true,
+        config: {
+          sort: 'DATE',
+          direction: 'DESC',
+          favorites: null,
+          tagIds: ['tag-1', 'tag-2'],
+          tagNames: ['One', 'Two'],
+          tagMode: 'OR',
+          studioIds: [],
+          studioNames: [],
+          limit: 16,
+        },
+      }),
+    ).rejects.toThrow(/at most 1 tag filters/);
+    expect(createMock).not.toHaveBeenCalled();
+  });
+
+  it('keeps a TPDB Trending Home catalog rail with multiple local filters saveable', async () => {
+    const catalogMock = catalogProviderService as unknown as {
+      getConfiguredCatalogProviders: jest.Mock;
+      getStashSource: jest.Mock;
+    };
+    catalogMock.getConfiguredCatalogProviders = jest.fn().mockResolvedValue([
+      {
+        integrationType: 'TPDB',
+        providerKey: 'TPDB',
+        label: 'ThePornDB',
+        baseUrl: 'https://api.theporndb.net',
+        apiKey: 'tpdb-key',
+        isPrimary: true,
+      },
+    ]);
+    catalogMock.getStashSource = jest.fn().mockResolvedValue(null);
+    findFirstMock.mockResolvedValue(buildStashRail({ id: 'built-in-3' }));
+    createMock.mockResolvedValue(
+      buildRail({ id: 'custom-tpdb-trending', source: HomeRailSource.STASHDB }),
+    );
+
+    await expect(
+      service.createRail({
+        source: 'STASHDB',
+        title: 'Trending Filters',
+        subtitle: null,
+        enabled: true,
+        config: {
+          sort: 'TRENDING',
+          direction: 'DESC',
+          favorites: 'ALL',
+          tagIds: ['tag-1', 'tag-2'],
+          tagNames: ['One', 'Two'],
+          tagMode: 'OR',
+          studioIds: ['studio-1', 'studio-2'],
+          studioNames: ['A', 'B'],
+          limit: 16,
+        },
+      }),
+    ).resolves.toMatchObject({ id: 'custom-tpdb-trending' });
+    expect(createMock).toHaveBeenCalledTimes(1);
+  });
 });

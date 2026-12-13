@@ -12,7 +12,10 @@ import { StashdbAdapter } from '../providers/stashdb/stashdb.adapter';
 import { WhisparrAdapter } from '../providers/whisparr/whisparr.adapter';
 import { RequestsService } from './requests.service';
 import { RequestOperationsService } from './request-operations.service';
-import { StashAdapter } from '../providers/stash/stash.adapter';
+import {
+  StashAdapter,
+  StashAvailabilityIncompleteException,
+} from '../providers/stash/stash.adapter';
 
 describe('RequestsService', () => {
   const findOneMock = jest.fn();
@@ -26,6 +29,10 @@ describe('RequestsService', () => {
   const upsertRequestMock = jest.fn();
   const seedRequestedSceneMock = jest.fn();
   const requestImmediateRefreshMock = jest.fn();
+  const findScenesByStashIdMock = jest.fn();
+  const getQueueSnapshotMock = jest.fn();
+  const getSearchCommandsMock = jest.fn();
+  const searchMovieMock = jest.fn();
 
   const indexingService = {
     seedRequestedScene: seedRequestedSceneMock,
@@ -45,7 +52,14 @@ describe('RequestsService', () => {
     getQualityProfiles: getQualityProfilesMock,
     getTags: getTagsMock,
     createMovie: createMovieMock,
+    getQueueSnapshot: getQueueSnapshotMock,
+    getSearchCommands: getSearchCommandsMock,
+    searchMovie: searchMovieMock,
   } as unknown as WhisparrAdapter;
+
+  const stashAdapter = {
+    findScenesByStashId: findScenesByStashIdMock,
+  } as unknown as StashAdapter;
 
   const stashdbAdapter = {
     getSceneById: getSceneByIdMock,
@@ -78,6 +92,10 @@ describe('RequestsService', () => {
   beforeEach(() => {
     jest.clearAllMocks();
     findMovieByStashIdMock.mockResolvedValue(null);
+    findScenesByStashIdMock.mockResolvedValue([]);
+    getQueueSnapshotMock.mockResolvedValue([]);
+    getSearchCommandsMock.mockResolvedValue([]);
+    searchMovieMock.mockResolvedValue({ commandId: 1 });
 
     service = new RequestsService(
       indexingService,
@@ -95,9 +113,7 @@ describe('RequestsService', () => {
           work: (dispatch: () => Promise<void>) => Promise<object>,
         ) => work(async () => {}),
       } as unknown as RequestOperationsService,
-      {
-        findScenesByStashId: jest.fn().mockResolvedValue([]),
-      } as unknown as StashAdapter,
+      stashAdapter,
     );
 
     findOneMock.mockImplementation((type: IntegrationType) => {
@@ -394,6 +410,65 @@ describe('RequestsService', () => {
     ).rejects.toThrow(BadRequestException);
 
     expect(getSceneByIdMock).not.toHaveBeenCalled();
+    expect(createMovieMock).not.toHaveBeenCalled();
+  });
+
+  it.each(['SEARCH', 'RE_REQUEST'] as const)(
+    'blocks a batch %s preview before any command when Stash availability is unknown',
+    async (kind) => {
+      findScenesByStashIdMock.mockRejectedValue(
+        new StashAvailabilityIncompleteException(),
+      );
+
+      const result = await service.previewBatch({
+        ids: ['scene-1'],
+        kind,
+        operationKey: 'operation-1',
+      } as never);
+
+      expect(result.results).toEqual([
+        {
+          id: 'scene-1',
+          eligible: false,
+          message: 'Stash availability is unknown. No action will be taken.',
+        },
+      ]);
+      expect(getSceneByIdMock).not.toHaveBeenCalled();
+      expect(getQueueSnapshotMock).not.toHaveBeenCalled();
+      expect(getSearchCommandsMock).not.toHaveBeenCalled();
+      expect(searchMovieMock).not.toHaveBeenCalled();
+      expect(createMovieMock).not.toHaveBeenCalled();
+      expect(upsertRequestMock).not.toHaveBeenCalled();
+    },
+  );
+
+  it('keeps disabled Stash configuration a separate preview reason', async () => {
+    findOneMock.mockImplementation((type: IntegrationType) => {
+      if (type === IntegrationType.WHISPARR) {
+        return configuredWhisparrIntegration;
+      }
+      if (type === IntegrationType.STASH) {
+        return {
+          ...configuredWhisparrIntegration,
+          enabled: false,
+          baseUrl: 'http://stash.local',
+        };
+      }
+      throw new Error('Unexpected integration type');
+    });
+
+    const result = await service.previewBatch({
+      ids: ['scene-1'],
+      kind: 'SEARCH',
+      operationKey: 'operation-2',
+    } as never);
+
+    expect(result.results[0]).toMatchObject({
+      id: 'scene-1',
+      eligible: false,
+      message: expect.stringContaining('Stash must be available'),
+    });
+    expect(findScenesByStashIdMock).not.toHaveBeenCalled();
     expect(createMovieMock).not.toHaveBeenCalled();
   });
 });

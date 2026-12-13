@@ -1316,6 +1316,10 @@ export class IndexingService {
       );
 
       for (const item of snapshotPage.items) {
+        if (item.hasFile === false) {
+          // A fileless metadata record is not a playable library copy.
+          continue;
+        }
         if (item.activeCatalogSceneId) {
           availableActiveCatalogSceneIds.add(item.activeCatalogSceneId);
         }
@@ -1375,10 +1379,12 @@ export class IndexingService {
           },
         },
       }),
-      this.applyLibraryAvailabilitySnapshot(
-        availableActiveCatalogSceneIds,
-        syncStartedAt,
-      ),
+      activeCatalogProviderKey
+        ? this.applyLibraryAvailabilitySnapshot(
+            availableActiveCatalogSceneIds,
+            syncStartedAt,
+          )
+        : Promise.resolve(0),
     ]);
 
     this.logger.debug(

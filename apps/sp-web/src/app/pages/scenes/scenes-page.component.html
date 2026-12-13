@@ -1,11 +1,7 @@
 <main>
-  <header>
+  <header class="page-head">
     <h1>Scenes</h1>
-    <p>
-      Browse the catalog provider configured for this Stasharr instance and keep lightweight
-      acquisition status badges in view.
-    </p>
-    @if (!loading() && !error()) {
+    @if (!loading() && !error() && !blockedScopeReason()) {
       <p class="state">{{ scenesTotalLabel() }}</p>
     }
   </header>
@@ -27,130 +23,61 @@
     </section>
   }
 
-  <section class="controls-shell" aria-label="Scenes controls">
-    <div class="controls-header">
-      <span class="controls-title">Catalog Discovery</span>
-      <div class="controls-actions">
+  @if (capabilitiesError(); as message) {
+    <section
+      class="discovery-status app-page-alert"
+      data-testid="scenes-discovery-error"
+      role="alert"
+    >
+      <div class="app-page-alert__copy">
+        <p class="eyebrow">Discovery options</p>
+        <p>{{ message }}</p>
+      </div>
+      <div class="app-action-row">
         <button
           type="button"
-          class="reset-filters-button"
-          [disabled]="!hasActiveFilters()"
-          title="Clear filters and return to the default trending discovery view"
-          (click)="resetFilters()"
+          class="state-link primary"
+          [disabled]="capabilitiesRetrying()"
+          (click)="retryCapabilities()"
         >
-          Clear Filters
+          {{ capabilitiesRetrying() ? 'Retrying discovery options...' : 'Retry discovery options' }}
         </button>
       </div>
-    </div>
+      @if (capabilitiesRetryError(); as retryError) {
+        <p class="discovery-status-error" role="status">{{ retryError }}</p>
+      }
+    </section>
+  } @else if (capabilitiesNotice(); as notice) {
+    <p class="discovery-notice" data-testid="scenes-discovery-notice" role="status">
+      {{ notice }}
+    </p>
+  }
 
-    <div class="controls-row">
+  <section class="controls-shell" aria-label="Scenes controls">
+    <div class="control-row">
       <label class="control-field">
-        <span>Performers in Scene</span>
-        <app-performer-picker
-          [source]="selectedSource()"
-          [selected]="selectedPerformers()"
-          (selectionChange)="onPerformersChanged($event)"
-        />
+        <span>Source</span>
         <p-select
-          inputId="scenes-performer-mode"
-          ariaLabel="Performer match mode"
-          [ngModel]="selectedPerformerMode()"
-          (ngModelChange)="onPerformerModeChanged($event)"
-          [options]="performerMatchOptions"
+          inputId="scenes-source"
+          [ngModel]="selectedSource()"
+          (ngModelChange)="onSourceChanged($event)"
+          [options]="sourceOptions()"
           optionLabel="label"
           optionValue="value"
           [appendTo]="'body'"
           panelStyleClass="app-overlay-panel"
         />
-        <small>{{
-          selectedPerformerMode() === 'AND'
-            ? 'Scenes featuring every selected performer.'
-            : 'Scenes featuring any selected performer.'
-        }}</small>
       </label>
-      <label class="control-field">
-        <span>Studio Filter</span>
-        <div class="studio-picker-shell">
-          <p-multiselect
-            inputId="scenes-studios"
-            [ngModel]="studioSelectedIdsModel()"
-            (ngModelChange)="onStudioSelectionChanged($event)"
-            (onFilter)="onStudioFilterChanged($event.filter)"
-            (onPanelHide)="onStudioFilterPanelHide()"
-            [filter]="true"
-            [filterValue]="studioSearchTerm()"
-            filterPlaceHolder="Search studio networks"
-            [loading]="studioSearchLoading()"
-            [fluid]="true"
-            [options]="studioSelectOptions()"
-            [group]="true"
-            optionGroupLabel="label"
-            optionGroupChildren="items"
-            optionLabel="label"
-            optionValue="value"
-            [showToggleAll]="false"
-            display="chip"
-            [emptyMessage]="studioSelectEmptyMessage()"
-            [emptyFilterMessage]="studioSelectEmptyMessage()"
-            [resetFilterOnHide]="true"
-            [appendTo]="'body'"
-            panelStyleClass="app-overlay-panel"
-            placeholder="Choose studio networks or child studios"
-            scrollHeight="16rem"
-          />
-        </div>
-      </label>
-
-      <label class="control-field">
-        <span>Tag Filter</span>
-        <div class="tag-picker-shell">
-          <div class="tag-input-row">
-            <p-multiselect
-              inputId="scenes-tags"
-              [ngModel]="selectedTagIdsModel()"
-              (ngModelChange)="onTagSelectionChanged($event)"
-              (onFilter)="onTagFilterChanged($event.filter)"
-              (onPanelHide)="onTagFilterPanelHide()"
-              [filter]="true"
-              [filterValue]="tagSearchTerm()"
-              filterPlaceHolder="Search tags"
-              [loading]="tagSearchLoading()"
-              [options]="tagSelectOptions()"
-              optionLabel="label"
-              optionValue="value"
-              [showToggleAll]="false"
-              display="chip"
-              [emptyMessage]="tagSelectEmptyMessage()"
-              [emptyFilterMessage]="tagSelectEmptyMessage()"
-              [resetFilterOnHide]="true"
-              [appendTo]="'body'"
-              panelStyleClass="app-overlay-panel"
-              placeholder="Select matching tags"
-              scrollHeight="16rem"
-            />
-            <p-select
-              class="tag-mode-select"
-              inputId="scenes-tag-mode"
-              [ngModel]="selectedTagMode()"
-              (ngModelChange)="onTagMatchModeChanged($event)"
-              [options]="tagMatchOptions"
-              optionLabel="label"
-              optionValue="value"
-              [appendTo]="'body'"
-              panelStyleClass="app-overlay-panel"
-            />
-          </div>
-        </div>
-      </label>
-
       <div class="control-field">
-        <span>Sort By</span>
+        <span>Sort</span>
         <div class="sort-with-direction">
           <p-select
             inputId="scenes-sort"
             [ngModel]="selectedSort()"
             (ngModelChange)="onSortChanged($event)"
             [options]="sortOptions()"
+            [placeholder]="sortLabel(selectedSort()) + ' (unavailable)'"
+            ariaLabel="Sort scenes"
             optionLabel="label"
             optionValue="value"
             [appendTo]="'body'"
@@ -168,43 +95,280 @@
         </div>
       </div>
 
-      <label class="control-field">
-        <span>Catalog Favorites</span>
-        <p-select
-          inputId="scenes-favorites"
-          [ngModel]="selectedFavorites()"
-          (ngModelChange)="onFavoritesChanged($event)"
-          [options]="favoritesOptions"
-          optionLabel="label"
-          optionValue="value"
-          [appendTo]="'body'"
-          panelStyleClass="app-overlay-panel"
-        />
-      </label>
+      <button
+        #filtersToggle
+        type="button"
+        class="filters-toggle"
+        data-testid="scenes-filters-toggle"
+        aria-controls="scenes-filters-panel"
+        [attr.aria-expanded]="filtersOpen()"
+        (click)="toggleFiltersPanel()"
+        (keydown.escape)="closeFiltersPanel()"
+      >
+        <span>Filters ({{ activeFilterCount() }})</span>
+        <i class="pi pi-angle-down" [class.open]="filtersOpen()" aria-hidden="true"></i>
+      </button>
+    </div>
 
-      @if (showSourceFilter()) {
+    <div
+      id="scenes-filters-panel"
+      class="filters-panel"
+      data-testid="scenes-filters-panel"
+      role="group"
+      aria-label="Secondary scene filters"
+      [hidden]="!filtersOpen()"
+      (keydown.escape)="closeFiltersPanel()"
+      (document:keydown.escape)="onPickerEscape($event, studioPicker, tagPicker)"
+    >
+      <div class="filters-panel-head">
+        <button
+          type="button"
+          class="reset-filters-button"
+          [disabled]="!hasActiveFilters()"
+          title="Clear filters and return to the default discovery view"
+          (click)="resetFilters()"
+        >
+          Clear Filters
+        </button>
+      </div>
+
+      @if (filterLimitNote(); as limitNote) {
+        <p class="filter-limit-note" data-testid="scenes-filter-limit" role="status">
+          {{ limitNote }}
+        </p>
+      }
+
+      @if (!blockedScopeReason()) {
+        <p class="controls-note">
+          {{ scenesResultsNote() }}
+        </p>
+      }
+
+      <div class="filters-row">
         <label class="control-field">
-          <span>Source</span>
+          <span>Catalog Favorites</span>
           <p-select
-            inputId="scenes-source"
-            [ngModel]="selectedSource()"
-            (ngModelChange)="onSourceChanged($event)"
-            [options]="sourceOptions()"
+            inputId="scenes-favorites"
+            [ngModel]="selectedFavorites()"
+            (ngModelChange)="onFavoritesChanged($event)"
+            [options]="favoritesOptions()"
             optionLabel="label"
             optionValue="value"
             [appendTo]="'body'"
             panelStyleClass="app-overlay-panel"
           />
         </label>
-      }
+
+        <label class="control-field">
+          <span>Performers in Scene</span>
+          <app-performer-picker
+            [source]="selectedSource()"
+            [selected]="selectedPerformers()"
+            (selectionChange)="onPerformersChanged($event)"
+          />
+          <p-select
+            inputId="scenes-performer-mode"
+            ariaLabel="Performer match mode"
+            [ngModel]="selectedPerformerMode()"
+            (ngModelChange)="onPerformerModeChanged($event)"
+            [options]="performerMatchOptions()"
+            optionLabel="label"
+            optionValue="value"
+            [appendTo]="'body'"
+            panelStyleClass="app-overlay-panel"
+          />
+          <small>{{
+            selectedPerformerMode() === 'AND'
+              ? 'Scenes featuring every selected performer.'
+              : 'Scenes featuring any selected performer.'
+          }}</small>
+        </label>
+        <label class="control-field">
+          <span>Studio Filter</span>
+          <div class="studio-picker-shell">
+            <p-multiselect
+              #studioPicker
+              inputId="scenes-studios"
+              [ngModel]="studioSelectedIdsModel()"
+              (ngModelChange)="onStudioSelectionChanged($event)"
+              (onFilter)="onStudioFilterChanged($event.filter)"
+              (onPanelHide)="onStudioFilterPanelHide()"
+              [filter]="true"
+              [filterValue]="studioSearchTerm()"
+              filterPlaceHolder="Search studio networks"
+              [loading]="studioSearchLoading()"
+              [fluid]="true"
+              [options]="studioSelectOptions()"
+              [group]="true"
+              optionGroupLabel="label"
+              optionGroupChildren="items"
+              optionLabel="label"
+              optionValue="value"
+              [showToggleAll]="false"
+              [selectionLimit]="maxStudiosForScope()"
+              display="chip"
+              [emptyMessage]="studioSelectEmptyMessage()"
+              [emptyFilterMessage]="studioSelectEmptyMessage()"
+              [resetFilterOnHide]="true"
+              [appendTo]="'body'"
+              [panelStyle]="scenesOverlayPanelStyle"
+              panelStyleClass="app-overlay-panel scenes-overlay-panel"
+              placeholder="Choose studios"
+              scrollHeight="16rem"
+            />
+          </div>
+        </label>
+
+        <label class="control-field">
+          <span>Tag Filter</span>
+          <div class="tag-picker-shell">
+            <div class="tag-input-row">
+              <p-multiselect
+                #tagPicker
+                inputId="scenes-tags"
+                [ngModel]="selectedTagIdsModel()"
+                (ngModelChange)="onTagSelectionChanged($event)"
+                (onFilter)="onTagFilterChanged($event.filter)"
+                (onPanelHide)="onTagFilterPanelHide()"
+                [filter]="true"
+                [filterValue]="tagSearchTerm()"
+                filterPlaceHolder="Search tags"
+                [loading]="tagSearchLoading()"
+                [options]="tagSelectOptions()"
+                optionLabel="label"
+                optionValue="value"
+                [showToggleAll]="false"
+                [selectionLimit]="maxTagsForScope()"
+                display="chip"
+                [emptyMessage]="tagSelectEmptyMessage()"
+                [emptyFilterMessage]="tagSelectEmptyMessage()"
+                [resetFilterOnHide]="true"
+                [appendTo]="'body'"
+                [panelStyle]="scenesOverlayPanelStyle"
+                panelStyleClass="app-overlay-panel scenes-overlay-panel"
+                placeholder="Select matching tags"
+                scrollHeight="16rem"
+              />
+              <p-select
+                class="tag-mode-select"
+                inputId="scenes-tag-mode"
+                [ngModel]="selectedTagMode()"
+                (ngModelChange)="onTagMatchModeChanged($event)"
+                [options]="tagMatchOptions()"
+                optionLabel="label"
+                optionValue="value"
+                [appendTo]="'body'"
+                panelStyleClass="app-overlay-panel"
+              />
+            </div>
+          </div>
+        </label>
+      </div>
     </div>
 
-    <p class="controls-note">
-      {{ scenesResultsNote() }}
-    </p>
+    @if (filterPills().length > 0) {
+      <div
+        class="filter-pills"
+        data-testid="scenes-filter-pills"
+        role="group"
+        aria-label="Active filters"
+      >
+        @for (pill of filterPills(); track pill.id) {
+          <button
+            #pillButton
+            type="button"
+            class="filter-pill"
+            [attr.data-testid]="'scene-pill-' + pill.id"
+            [attr.aria-label]="'Remove ' + pill.group + ': ' + pill.value"
+            (click)="removeFilterPill(pill.id, pillButton)"
+          >
+            <span class="filter-pill-group">{{ pill.group }}</span>
+            <span class="filter-pill-value">{{ pill.value }}</span>
+            <span class="filter-pill-close" aria-hidden="true">×</span>
+          </button>
+        }
+      </div>
+    }
+
+    @if (usingServerRules() && trendingChoices().length > 0) {
+      <div
+        class="trending-row"
+        role="group"
+        aria-label="Ranked Trending by source. Pick one source; each source ranks its own releases and there is no shared score."
+      >
+        <span class="trending-title">Ranked Trending</span>
+        <div class="trending-links">
+          @for (choice of trendingChoices(); track choice.source) {
+            <a
+              class="trending-link"
+              [class.active]="isActiveTrending(choice.source)"
+              [routerLink]="['/scenes']"
+              [queryParams]="{ source: choice.source, sort: 'TRENDING' }"
+              queryParamsHandling="merge"
+              [attr.aria-current]="isActiveTrending(choice.source) ? 'page' : null"
+              [attr.data-testid]="'scenes-trending-' + choice.source"
+            >
+              <span class="trending-link-label">{{ choice.label }}</span>
+              @if (choice.source === trendingDefaultSource()) {
+                <span class="trending-default">Default</span>
+              }
+            </a>
+          }
+        </div>
+      </div>
+    }
   </section>
 
-  @if (loading()) {
+  @if (tpdbTrendingPanel(); as trendingPanel) {
+    @if (!loading() && !error() && !blockedScopeReason()) {
+      <section
+        class="trending-panel"
+        [class.trending-panel-warning]="trendingPanel.tone === 'warning'"
+        [class.trending-panel-danger]="trendingPanel.tone === 'danger'"
+        [attr.data-testid]="trendingPanel.testId"
+        role="status"
+        aria-live="polite"
+      >
+        <div class="trending-panel-copy">
+          <p class="eyebrow">ThePornDB Trending · 90-day pool</p>
+          <h2>{{ trendingPanel.title }}</h2>
+          <p class="trending-panel-explanation">{{ trendingPanel.explanation }}</p>
+        </div>
+        <div class="trending-panel-meta">
+          <p>{{ trendingPanel.metrics }}</p>
+          <p>{{ trendingPanel.publication }}</p>
+        </div>
+      </section>
+    }
+  }
+
+  @if (blockedScopeReason(); as reason) {
+    <section
+      class="empty-shell app-state-block"
+      data-testid="scenes-unsupported-state"
+      role="status"
+    >
+      <h2>This discovery scope is unavailable</h2>
+      <p class="app-state-copy">{{ reason }}</p>
+      @if (unsupportedFallback(); as fallback) {
+        <p class="app-state-copy">
+          Nothing was broadened automatically. Open the supported scope instead:
+        </p>
+        <div class="state-actions app-action-row">
+          <a
+            class="state-link primary"
+            [routerLink]="['/scenes']"
+            [queryParams]="fallback.queryParams"
+            queryParamsHandling="merge"
+            data-testid="scenes-scope-fallback"
+          >
+            {{ fallback.clearsFilters ? 'Clear filters and open' : 'Open' }}
+            {{ sourceLabel(fallback.source) }} · {{ sortLabel(fallback.sort) }}
+          </a>
+        </div>
+      }
+    </section>
+  } @else if (loading()) {
     <div class="app-blocking-loader" role="status" aria-live="polite">
       <p-progressspinner
         styleClass="app-blocking-spinner"
@@ -215,11 +379,76 @@
     </div>
   } @else if (error()) {
     <p-message severity="error" styleClass="app-page-message">{{ error() }}</p-message>
-    <button type="button" class="retry-button" (click)="retryInitialLoad()">Retry</button>
-  } @else if (!hasItems()) {
+    @if (coverageStatusLabel(); as coverageLabel) {
+      <div class="coverage-status" data-testid="scenes-coverage-status">
+        <p class="coverage-status-line">{{ coverageLabel }}</p>
+      </div>
+    }
+    <button
+      type="button"
+      class="retry-button initial-retry"
+      [disabled]="retryWaitSeconds() > 0"
+      (click)="retryInitialLoad()"
+    >
+      @if (retryWaitSeconds() > 0) {
+        Retry in {{ retryWaitSeconds() }}s
+      } @else {
+        Retry
+      }
+    </button>
+  } @else if (!hasItems() && hasCoverageFaults()) {
+    <section class="empty-shell app-state-block" data-testid="scenes-partial-state" role="status">
+      <h2>Results are incomplete</h2>
+      <p class="app-state-copy">
+        Some catalog sources did not return results, so this is not a confirmed empty feed.
+      </p>
+      @if (coverageStatusLabel(); as coverageLabel) {
+        <p class="coverage-status-line" data-testid="scenes-partial-coverage">
+          {{ coverageLabel }}
+        </p>
+      }
+      <div class="state-actions app-action-row">
+        @if (failedSources().length > 0) {
+          @if (nextCursor()) {
+            <button
+              type="button"
+              class="state-link primary"
+              [disabled]="!canRetryUnavailable()"
+              (click)="retryUnavailableSources()"
+            >
+              @if (retryWaitSeconds() > 0) {
+                Retry unavailable sources in {{ retryWaitSeconds() }}s
+              } @else {
+                Retry unavailable sources
+              }
+            </button>
+          } @else {
+            <button
+              type="button"
+              class="state-link primary"
+              [disabled]="retryWaitSeconds() > 0"
+              (click)="reloadPartialFeed()"
+            >
+              @if (retryWaitSeconds() > 0) {
+                Reload feed in {{ retryWaitSeconds() }}s
+              } @else {
+                Reload feed
+              }
+            </button>
+          }
+        }
+        @if (hasActiveFilters()) {
+          <button type="button" class="state-link" (click)="resetFilters()">Clear filters</button>
+        }
+      </div>
+    </section>
+  } @else if (!hasItems() && !loadMorePaused()) {
     <section class="empty-shell app-state-block" data-testid="scenes-empty-state">
       <h2>{{ emptyStateTitle() }}</h2>
       <p class="app-state-copy">{{ emptyStateMessage() }}</p>
+      @if (coverageStatusLabel(); as coverageLabel) {
+        <p class="coverage-status-line" data-testid="scenes-empty-coverage">{{ coverageLabel }}</p>
+      }
       @if (!hasActiveFilters() && !isBuildingTpdbTrending()) {
         <p class="app-state-copy">{{ indexingGuidance() }}</p>
       }
@@ -230,9 +459,7 @@
             Switch to Release Date
           </button>
           @if (hasActiveFilters()) {
-            <button type="button" class="state-link" (click)="resetFilters()">
-              Clear filters
-            </button>
+            <button type="button" class="state-link" (click)="resetFilters()">Clear filters</button>
           }
         } @else if (hasActiveFilters()) {
           <button type="button" class="state-link primary" (click)="resetFilters()">
@@ -258,20 +485,89 @@
       </p-message>
     }
 
+    @if (coverageStatusLabel(); as coverageLabel) {
+      <div class="coverage-status" data-testid="scenes-coverage-status">
+        <p class="coverage-status-line">{{ coverageLabel }}</p>
+        @if (
+          failedSources().length > 0 &&
+          nextCursor() &&
+          !cursorExpired() &&
+          !loadMoreRetrySelective()
+        ) {
+          <button
+            type="button"
+            class="retry-button coverage-retry"
+            [disabled]="!canRetryUnavailable()"
+            (click)="retryUnavailableSources()"
+          >
+            @if (retryingUnavailable()) {
+              Retrying unavailable sources...
+            } @else if (retryWaitSeconds() > 0) {
+              Retry unavailable sources in {{ retryWaitSeconds() }}s
+            } @else {
+              Retry unavailable sources
+            }
+          </button>
+        }
+      </div>
+    }
+
     <section class="grid">
       @for (item of items(); track item.id) {
-        <app-scene-card
-          [item]="item"
-          [requestable]="isRequestable(item)"
-          [topBadges]="sceneCardBadges(item)"
-          [sceneQueryParams]="{ returnTo: currentRouteUrl() }"
-          [primaryLinkMode]="item.source === 'STASH' ? 'external' : 'scene'"
-          [externalHref]="item.viewUrl ?? null"
-          [studioBadgeRoute]="item.source === 'STASH' ? 'none' : 'scenes'"
-          (request)="openRequestModal($event)"
-        />
+        <div class="grid-item">
+          <app-scene-card
+            [item]="item"
+            [requestable]="isRequestable(item)"
+            [topBadges]="sceneCardBadges(item)"
+            [sceneQueryParams]="{ returnTo: currentRouteUrl() }"
+            [primaryLinkMode]="item.source === 'STASH' ? 'external' : 'scene'"
+            [externalHref]="item.viewUrl ?? null"
+            [studioBadgeRoute]="item.source === 'STASH' ? 'none' : 'scenes'"
+            (request)="openRequestModal($event)"
+          />
+          @if (sceneTrendingEvidence(item); as evidence) {
+            <p
+              class="trending-row-evidence"
+              [attr.data-testid]="'scene-trending-evidence-' + item.id"
+            >
+              <span>
+                Baseline
+                <time [attr.datetime]="evidence.baselineDate">
+                  {{ evidence.baselineDate }} UTC
+                </time>
+              </span>
+              <span class="trending-row-separator" aria-hidden="true">→</span>
+              <span>
+                Latest
+                <time [attr.datetime]="evidence.latestObservationDate">
+                  {{ evidence.latestObservationDate }} UTC
+                </time>
+              </span>
+              <span class="trending-row-separator" aria-hidden="true">·</span>
+              <span>{{ trendingEvidenceDays(evidence) }}</span>
+              <span class="trending-row-separator" aria-hidden="true">·</span>
+              <span>PHASH growth {{ trendingEvidenceGrowth(evidence) }}</span>
+              <span class="trending-row-separator" aria-hidden="true">·</span>
+              <span>{{ trendingEvidenceWindow(evidence) }}</span>
+            </p>
+          }
+        </div>
       }
     </section>
+  }
+
+  @if (!loading() && !error()) {
+    @if (cursorExpired()) {
+      <div class="cursor-expired" data-testid="scenes-cursor-expired" role="alert">
+        <p>
+          This result page expired. The scenes already loaded are still shown. Restart from the
+          first page to continue with the same filters.
+        </p>
+        <button type="button" class="retry-button" (click)="restartAfterExpiredCursor()">
+          Restart from first page
+        </button>
+      </div>
+    }
 
     <div #loadMoreSentinel class="load-sentinel"></div>
 
@@ -279,12 +575,27 @@
       <p class="state">Loading more scenes...</p>
     }
 
+    @if (loadMorePaused()) {
+      <div class="load-more-paused">
+        <p class="state">No new results on this page.</p>
+        <button type="button" class="retry-button" (click)="continueLoadMore()">
+          Load next page
+        </button>
+      </div>
+    }
+
     @if (loadMoreError()) {
       <div class="load-more-error">
         <p-message severity="error" styleClass="app-inline-message">{{
           loadMoreError()
         }}</p-message>
-        <button type="button" class="retry-button" (click)="retryLoadMore()">Retry</button>
+        <button type="button" class="retry-button" (click)="retryLoadMore()">
+          @if (loadMoreRetrySelective()) {
+            Retry unavailable sources
+          } @else {
+            Retry
+          }
+        </button>
       </div>
     }
   }

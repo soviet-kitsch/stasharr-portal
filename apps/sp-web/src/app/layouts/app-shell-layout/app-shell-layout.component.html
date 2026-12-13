@@ -34,6 +34,9 @@
             [class.active]="isNavItemActive(item)"
             [class.settings-nav-item]="item.route === '/settings'"
             [class.has-alert]="item.route === '/settings' && !!degradedState()"
+            [attr.aria-label]="item.label"
+            [attr.aria-current]="navItemAriaCurrent(item)"
+            [attr.title]="collapsed() ? item.label : null"
             [attr.data-testid]="item.route === '/settings' ? 'settings-nav-link' : null"
           >
             <span class="icon" aria-hidden="true"><i [class]="item.icon"></i></span>
@@ -58,7 +61,7 @@
     </aside>
   }
 
-  <main class="content">
+  <div class="content">
     @if (degradedState(); as degradedState) {
       <div class="content-status-strip">
         <section
@@ -83,7 +86,7 @@
     }
 
     <router-outlet />
-  </main>
+  </div>
 </div>
 
 @if (mobileShell()) {
@@ -91,14 +94,20 @@
     <button
       type="button"
       class="mobile-more-backdrop"
+      tabindex="-1"
       aria-label="Close more navigation"
       (click)="closeMoreMenu()"
+      (keydown.escape)="closeMoreMenu()"
     ></button>
     <section
+      #moreSheet
       id="mobile-more-sheet"
       class="mobile-more-sheet"
+      role="dialog"
+      aria-modal="true"
       aria-label="More navigation"
       data-testid="mobile-more-sheet"
+      (keydown)="onMoreSheetKeydown($event)"
     >
       <div class="mobile-more-head">
         <p class="mobile-more-eyebrow">More</p>
@@ -116,8 +125,9 @@
             class="mobile-more-item"
             [class.active]="isNavItemActive(item)"
             [class.has-alert]="item.route === '/settings' && !!degradedState()"
+            [attr.aria-current]="navItemAriaCurrent(item)"
             [attr.data-testid]="item.route === '/settings' ? 'mobile-settings-link' : null"
-            (click)="closeMoreMenu()"
+            (click)="closeMoreMenu(false)"
           >
             <span class="icon" aria-hidden="true"><i [class]="item.icon"></i></span>
             <span class="mobile-more-label">{{ item.label }}</span>
@@ -133,7 +143,7 @@
           type="button"
           class="mobile-logout-btn"
           [disabled]="loggingOut()"
-          (click)="logout(); closeMoreMenu()"
+          (click)="logout(); closeMoreMenu(false)"
         >
           {{ loggingOut() ? 'Signing out...' : 'Log out' }}
         </button>
@@ -141,17 +151,14 @@
     </section>
   }
 
-  <nav
-    class="mobile-bottom-nav"
-    aria-label="Bottom navigation"
-    data-testid="mobile-bottom-nav"
-  >
+  <nav class="mobile-bottom-nav" aria-label="Bottom navigation" data-testid="mobile-bottom-nav">
     @for (item of mobilePrimaryNavItems; track item.route) {
       <a
         [routerLink]="item.route"
         class="mobile-nav-item"
         [class.active]="isNavItemActive(item)"
-        (click)="closeMoreMenu()"
+        [attr.aria-current]="navItemAriaCurrent(item)"
+        (click)="closeMoreMenu(false)"
       >
         <span class="icon" aria-hidden="true"><i [class]="item.icon"></i></span>
         <span class="mobile-nav-label">{{ item.label }}</span>
@@ -159,14 +166,17 @@
     }
 
     <button
+      #moreTrigger
       type="button"
       class="mobile-nav-item mobile-nav-item--more"
       [class.active]="moreMenuOpen() || moreNavActive()"
       [class.has-alert]="!!degradedState()"
+      aria-haspopup="dialog"
       [attr.aria-controls]="moreMenuOpen() ? 'mobile-more-sheet' : null"
       [attr.aria-expanded]="moreMenuOpen()"
       data-testid="mobile-more-trigger"
       (click)="toggleMoreMenu()"
+      (keydown.escape)="closeMoreMenu()"
     >
       <span class="icon" aria-hidden="true"><i class="pi pi-ellipsis-h"></i></span>
       <span class="mobile-nav-label">More</span>

@@ -3,12 +3,13 @@
   min-height: 100dvh;
   color: var(--text-primary);
   font-family: var(--app-font-family);
+  --scenes-control-height: 2.75rem;
 }
 
 main {
   max-width: min(1540px, 96vw);
   margin: 0 auto;
-  padding: 1.2rem 1rem 1.5rem;
+  padding: 0.6rem 1rem 1.5rem;
 }
 
 h1,
@@ -17,25 +18,40 @@ p {
   margin: 0;
 }
 
-header p {
-  margin-top: 0.5rem;
+.page-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.1rem 0.65rem;
+}
+
+.page-head h1 {
+  font-size: clamp(1.3rem, 1.1rem + 0.5vw, 1.6rem);
+  line-height: 1.15;
+  letter-spacing: -0.01em;
+}
+
+.state {
+  font-size: 0.84rem;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
 }
 
 .eyebrow {
-  margin: 0;
-  font-size: 0.72rem;
-  font-weight: 700;
+  font-size: 0.68rem;
   letter-spacing: 0.08em;
+}
+
+// Muted uppercase captions for the workspace fields and ranked row.
+:is(.eyebrow, .control-field > span, .trending-title, .trending-default, .filter-pill-group) {
+  font-weight: 700;
   text-transform: uppercase;
   color: var(--text-muted);
 }
 
-.state {
-  margin-top: 1rem;
-}
-
-.page-alert {
-  margin-top: 0.9rem;
+.page-alert,
+.discovery-status {
+  margin-top: 0.7rem;
   --app-alert-radius: 8px;
 }
 
@@ -45,8 +61,15 @@ header p {
 }
 
 .empty-shell {
-  margin-top: 0.9rem;
+  margin-top: 0.7rem;
   --app-state-radius: 8px;
+}
+
+// Shared button surface for the catalog workspace actions.
+:is(.state-link, .retry-button, .filters-toggle, .reset-filters-button, .trending-link) {
+  border: 1px solid var(--button-border);
+  background: var(--button-bg);
+  color: var(--button-text);
 }
 
 .state-link {
@@ -54,9 +77,6 @@ header p {
   min-height: 2.25rem;
   padding: 0.42rem 0.72rem;
   border-radius: 6px;
-  border: 1px solid var(--button-border);
-  background: var(--button-bg);
-  color: var(--button-text);
   font-size: 0.74rem;
   font-weight: 700;
   text-decoration: none;
@@ -66,114 +86,56 @@ header p {
   cursor: pointer;
 }
 
-.state-link.primary {
+.state-link.primary,
+.filters-toggle[aria-expanded='true'],
+.trending-link.active {
   border-color: var(--tone-info-border);
   background: var(--tone-info-background);
   color: var(--tone-info-text);
 }
 
-.state-link:focus-visible {
-  outline: 2px solid var(--focus-ring);
-  outline-offset: 2px;
-}
-
-.error {
-  color: var(--danger);
-}
-
 .controls-shell {
-  margin-top: 0.9rem;
-  padding: 0.75rem;
+  margin-top: 0.45rem;
+  padding: 0.4rem;
   border-radius: 10px;
   border: 1px solid var(--border-subtle);
   background: var(--surface-1);
   display: grid;
-  gap: 0.65rem;
+  gap: 0.4rem;
 }
 
-.controls-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.5rem;
-  min-width: 0;
-  flex-wrap: wrap;
-}
-
-.controls-actions {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.5rem;
-}
-
-.controls-title {
-  font-size: 0.8rem;
-  font-weight: 700;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
-  color: var(--text-primary);
-}
-
-.reset-filters-button {
-  padding: 0.38rem 0.68rem;
-  border-radius: 999px;
-  border: 1px solid var(--button-border);
-  background: var(--button-bg);
-  color: var(--button-text);
-  font-size: 0.74rem;
-  font-weight: 700;
-  letter-spacing: 0.02em;
-  cursor: pointer;
-}
-
-.reset-filters-button:disabled {
-  opacity: 0.5;
-  cursor: default;
-}
-
-.reset-filters-button:focus-visible {
-  outline: 2px solid var(--focus-ring);
-  outline-offset: 2px;
-}
-
-.controls-row {
+.control-row {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 230px), 1fr));
-  gap: 0.6rem;
-  align-items: start;
+  // Source and sort keep whole selected values; the disclosure follows them.
+  grid-template-columns: minmax(0, 1fr) minmax(11rem, 1.15fr) auto;
+  gap: 0.4rem;
+  align-items: end;
+  min-width: 0;
 }
 
 .control-field {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  gap: 0.26rem;
+  gap: 0.18rem;
   min-width: 0;
 }
 
-.control-field span {
-  font-size: 0.74rem;
-  letter-spacing: 0.03em;
-  text-transform: uppercase;
-  color: var(--text-muted);
-  font-weight: 700;
+.control-field > span {
+  font-size: 0.66rem;
+  letter-spacing: 0.05em;
 }
 
-.control-field input,
-.control-field select {
-  width: 100%;
-  box-sizing: border-box;
-  border-radius: 7px;
-  border: 1px solid var(--border-strong);
-  background: var(--surface-elevated);
-  color: var(--text-primary);
-  font-size: 0.85rem;
-  padding: 0.38rem 0.44rem;
+.sort-with-direction {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 0.25rem;
+  align-items: center;
+  min-width: 0;
 }
 
 .sort-direction-toggle {
-  width: 2.5rem;
-  min-width: 2.5rem;
-  height: 2.5rem;
+  width: var(--scenes-control-height);
+  height: var(--scenes-control-height);
   border-radius: 7px;
   border: 1px solid var(--border-strong);
   background: var(--surface-elevated);
@@ -183,163 +145,488 @@ header p {
   cursor: pointer;
 }
 
-.sort-direction-toggle i {
-  font-size: 1rem;
+.filters-toggle {
+  min-height: var(--scenes-control-height);
+  padding: 0 0.45rem;
+  border-radius: 999px;
+  font: inherit;
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.25rem;
+  white-space: nowrap;
+  cursor: pointer;
 }
 
-.sort-direction-toggle:focus-visible {
+.filters-toggle i.open {
+  transform: rotate(180deg);
+}
+
+.filters-panel {
+  display: grid;
+  gap: 0.5rem;
+  padding: 0.45rem;
+  border-radius: 8px;
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-2);
+  min-width: 0;
+}
+
+.filters-panel[hidden] {
+  display: none;
+}
+
+.filters-panel-head {
+  display: flex;
+  justify-content: flex-end;
+}
+
+// Scope guidance lives with the fields it explains, visible while the panel is open.
+.filters-panel :is(.filter-limit-note, .controls-note) {
+  padding: 0.35rem 0.45rem;
+  border-radius: 6px;
+  background: var(--surface-1);
+}
+
+.filters-row {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
+  gap: 0.55rem;
+  align-items: start;
+  min-width: 0;
+}
+
+.reset-filters-button {
+  min-height: 2.25rem;
+  padding: 0.32rem 0.6rem;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.reset-filters-button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+:is(
+  .state-link,
+  .sort-direction-toggle,
+  .filters-toggle,
+  .reset-filters-button,
+  .retry-button
+):focus-visible,
+.trending-link:focus-visible,
+.filter-pill:focus-visible {
   outline: 2px solid var(--focus-ring);
   outline-offset: 2px;
 }
 
-.sort-with-direction {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  gap: 0.35rem;
+.trending-row {
+  display: flex;
+  flex-wrap: nowrap;
   align-items: center;
+  gap: 0.45rem;
+  padding-top: 0.4rem;
+  border-top: 1px solid var(--border-subtle);
   min-width: 0;
 }
 
-.tag-picker-shell {
-  display: grid;
+.trending-title {
+  flex: 0 0 auto;
+  font-size: 0.66rem;
+  letter-spacing: 0.04em;
+}
+
+.trending-links {
+  display: flex;
+  flex-wrap: nowrap;
+  gap: 0.35rem;
+  min-width: 0;
+  overflow-x: auto;
+}
+
+.trending-link {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  min-height: 2rem;
+  max-width: 100%;
+  padding: 0.2rem 0.5rem;
+  border-radius: 999px;
+  font-size: 0.74rem;
+  font-weight: 700;
+  text-decoration: none;
+  overflow-wrap: anywhere;
+}
+
+.trending-default {
+  font-size: 0.6rem;
+  letter-spacing: 0.05em;
+}
+
+.filter-pills {
+  display: flex;
+  flex-wrap: wrap;
   gap: 0.35rem;
   min-width: 0;
 }
 
-.studio-picker-shell {
-  display: grid;
-  gap: 0.35rem;
+.filter-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
   min-width: 0;
+  min-height: 1.9rem;
+  max-width: 100%;
+  padding: 0.22rem 0.5rem;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-elevated);
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 0.74rem;
+  cursor: pointer;
 }
 
+.filter-pill-group {
+  flex-shrink: 0;
+  font-size: 0.64rem;
+  letter-spacing: 0.04em;
+}
+
+.filter-pill-value {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  white-space: normal;
+  text-align: start;
+}
+
+.filter-pill-close {
+  flex-shrink: 0;
+  font-size: 0.9rem;
+  line-height: 1;
+  color: var(--text-muted);
+}
+
+.discovery-status-error {
+  margin-top: 0.4rem;
+  color: var(--danger);
+  overflow-wrap: anywhere;
+}
+
+.discovery-notice {
+  margin-top: 0.55rem;
+}
+
+.filter-limit-note,
+.controls-note,
+.discovery-notice {
+  font-size: 0.78rem;
+  line-height: 1.35;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+.studio-picker-shell,
+.tag-picker-shell,
 .tag-input-row {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 8.5rem);
-  gap: 0.35rem;
-  align-items: center;
-  min-width: 0;
-  max-width: 100%;
-}
-
-.tag-input-row > * {
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0.3rem;
   min-width: 0;
 }
 
-:host ::ng-deep .controls-shell .p-select,
-:host ::ng-deep .controls-shell .p-inputtext,
-:host ::ng-deep .controls-shell .p-multiselect {
+.control-field > * {
+  min-width: 0;
+}
+
+:host ::ng-deep .controls-shell :is(.p-select, .p-inputtext, .p-multiselect) {
   width: 100%;
-}
-
-:host ::ng-deep .controls-shell .p-select,
-:host ::ng-deep .controls-shell .p-inputtext,
-:host ::ng-deep .controls-shell .p-multiselect {
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
   border-radius: 7px;
   border-color: var(--border-strong);
   background: var(--surface-elevated);
   color: var(--text-primary);
 }
 
-:host ::ng-deep .controls-shell .p-select.p-focus,
-:host ::ng-deep .controls-shell .p-inputtext:focus,
-:host ::ng-deep .controls-shell .p-multiselect.p-focus {
+// PrimeNG sizes the trigger label from its own content; without these the
+// placeholder pushes the trigger past its field on a narrow disclosure.
+:host ::ng-deep .controls-shell :is(.p-select-label, .p-multiselect-label-container) {
+  min-width: 0;
+}
+
+:host ::ng-deep .controls-shell .p-select-label {
+  display: flex;
+  align-items: center;
+  min-height: calc(var(--scenes-control-height) - 2px);
+  padding: 0 0.45rem;
+  font-size: 0.78rem;
+}
+
+:host ::ng-deep .controls-shell .p-select-dropdown {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 2rem;
+}
+
+:host ::ng-deep .controls-shell .p-multiselect-label {
+  min-height: calc(var(--scenes-control-height) - 2px);
+  min-width: 0;
+  padding: 0.3rem 0.45rem;
+  flex-wrap: wrap;
+}
+
+// A long selected value wraps inside the trigger instead of escaping it.
+:host ::ng-deep .controls-shell :is(.p-multiselect-chip-item, .p-chip, .p-chip-label) {
+  min-width: 0;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+// The studio and tag overlays append to <body>; wrap their option labels so one
+// extreme name cannot widen a 320px layout viewport.
+::ng-deep
+  .scenes-overlay-panel
+  :is(.p-select-option, .p-multiselect-option, .p-multiselect-option-group) {
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+:host ::ng-deep .controls-shell :is(.p-select.p-focus, .p-inputtext:focus, .p-multiselect.p-focus) {
   border-color: var(--focus-ring);
   box-shadow: 0 0 0 1px color-mix(in srgb, var(--focus-ring) 44%, transparent);
 }
 
-:host ::ng-deep .studio-picker-shell .p-multiselect {
-  width: 100% !important;
-  max-width: 100%;
-  min-width: 0;
-}
-
-:host ::ng-deep .studio-picker-shell .p-multiselect-label-container {
-  min-width: 0;
-  width: 100%;
-}
-
-:host ::ng-deep .studio-picker-shell .p-multiselect-label {
-  display: block;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.tag-state {
-  margin: 0;
-  font-size: 0.72rem;
-  color: var(--text-muted);
-}
-
-.checkbox-field {
-  align-content: start;
-}
-
-.toggle-inline {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.45rem;
-  min-height: 2.5rem;
-  padding: 0 0.15rem;
-}
-
-.toggle-inline input {
-  inline-size: 1rem;
-  block-size: 1rem;
-}
-
-.controls-note {
-  font-size: 0.8rem;
-  color: var(--text-muted);
-}
-
 .grid {
-  margin-top: 0.9rem;
+  margin-top: 0.5rem;
   display: grid;
   gap: 0.72rem;
   grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
 }
 
-@media (max-width: 980px) {
-  .controls-row {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+.grid app-scene-card {
+  --media-surface-glass-background: rgb(11 21 31 / 80%);
+  --media-action-background: var(--media-surface-glass-background);
+  container-type: inline-size;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.grid-item {
+  min-width: 0;
+}
+
+.trending-panel,
+.trending-row-evidence {
+  border: 1px solid var(--border-subtle);
+  border-radius: 9px;
+  background: var(--surface-1);
+  color: var(--text-muted);
+  font-size: 0.78rem;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+
+.trending-panel {
+  margin-top: 0.6rem;
+  padding: 0.6rem 0.7rem;
+}
+
+.trending-panel-warning {
+  border-color: var(--tone-warning-border);
+  background: var(--tone-warning-background);
+}
+
+.trending-panel-danger {
+  border-color: var(--tone-danger-border);
+  background: var(--tone-danger-background);
+}
+
+.trending-panel h2 {
+  font-size: 0.9rem;
+  color: var(--text-primary);
+}
+
+.trending-panel-meta {
+  margin-top: 0.35rem;
+}
+
+.trending-row-evidence {
+  margin-top: 0.3rem;
+  padding: 0.4rem 0.5rem;
+}
+
+.trending-row-separator {
+  padding: 0 0.1rem;
+}
+
+// Use the shell's 10:7 and 16:10 ratios as minimums so the footer can grow.
+:host ::ng-deep app-scene-card .media {
+  display: grid;
+  // Bound the implicit column so long studio names cannot widen the overlay row.
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: auto 1fr;
+  width: 100%;
+  aspect-ratio: auto;
+  min-height: 70cqi;
+
+  @media (max-width: 560px) {
+    min-height: 62.5cqi;
+  }
+
+  .thumbnail {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+  }
+
+  > * {
+    min-width: 0;
+  }
+
+  .media-top {
+    position: relative;
+  }
+
+  .media-bottom {
+    position: relative;
+    grid-row: 2;
+    align-self: end;
+  }
+
+  // A provider name never breaks; the studio badge yields first and ellipsises,
+  // keeping its full title text.
+  .media-top .top-badge {
+    white-space: nowrap;
+  }
+
+  .media-top .studio-badge.text-badge {
+    display: block;
+    max-width: none;
+    line-height: var(--scene-card-text-badge-height);
+  }
+
+  .studio-badge-link {
+    min-width: 0;
   }
 }
 
 .load-sentinel {
   height: 1px;
+  margin-top: 0.45rem;
 }
 
 .retry-button {
-  margin-top: 0.5rem;
-  padding: 0.45rem 0.75rem;
+  min-height: 2.25rem;
+  margin-top: 0.45rem;
+  padding: 0.42rem 0.7rem;
   border-radius: 6px;
-  border: 1px solid var(--button-border);
-  background: var(--button-bg);
-  color: var(--button-text);
   cursor: pointer;
 }
 
-.load-more-error {
-  margin-top: 0.5rem;
+.load-more-error,
+.load-more-paused {
+  margin-top: 0.45rem;
+}
+
+.coverage-status {
+  margin-top: 0.55rem;
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 0.35rem 0.7rem;
+}
+
+.coverage-status-line {
+  font-size: 0.84rem;
+  line-height: 1.4;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+
+.coverage-retry {
+  margin-top: 0;
+  font-size: 0.8rem;
+  font-weight: 700;
+}
+
+.coverage-retry:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.cursor-expired {
+  margin-top: 0.55rem;
+  padding: 0.6rem 0.65rem;
+  border-radius: 8px;
+  border: 1px solid var(--tone-warning-border, var(--border-subtle));
+  background: var(--tone-warning-background, var(--surface-1));
+  color: var(--text-primary);
+  font-size: 0.78rem;
+  overflow-wrap: anywhere;
 }
 
 @media (max-width: 560px) {
-  .controls-row {
-    grid-template-columns: 1fr;
+  // Source and sort keep the whole value; the disclosure drops to its own row.
+  .control-row {
+    grid-template-columns: minmax(0, 1fr) 11rem;
   }
 
-  .tag-input-row {
-    grid-template-columns: 1fr;
+  .filters-toggle {
+    grid-column: 1 / -1;
+    justify-self: end;
   }
 
-  .tag-mode-select {
-    min-width: 0;
+  .filters-row {
+    grid-template-columns: 1fr;
+    gap: 0.45rem;
   }
 
   .grid {
     grid-template-columns: 1fr;
     gap: 0.65rem;
+  }
+}
+
+@media (max-width: 359px) {
+  .control-row {
+    grid-template-columns: 7.5rem minmax(0, 1fr);
+    align-items: start;
+  }
+
+  .sort-with-direction {
+    grid-template-columns: minmax(0, 1fr);
+    row-gap: 0.3rem;
+  }
+
+  .sort-direction-toggle {
+    justify-self: start;
+  }
+
+  .filters-toggle {
+    grid-column: 1 / -1;
+    justify-self: stretch;
+  }
+}
+
+@media (pointer: coarse) {
+  .state-link,
+  .retry-button,
+  .reset-filters-button,
+  .filter-pill,
+  .trending-link {
+    min-height: var(--scenes-control-height);
   }
 }

@@ -55,6 +55,16 @@ import {
 } from './dto/home-rail-content.dto';
 import { HybridScenesService } from '../hybrid-scenes/hybrid-scenes.service';
 import {
+  buildDirectoryCapabilities,
+  rejectUnsupportedFilter,
+  requireSupportedChoice,
+} from '../performers/directory-capabilities.util';
+import type {
+  DiscoveryCapabilitySource,
+  DiscoveryCapabilitySort,
+} from '../discover/discovery-capabilities';
+import type { ConfiguredCatalogProvider } from '../providers/catalog/catalog-provider.service';
+import {
   LEGACY_HOME_RAIL_LIBRARY_AVAILABILITY_VALUES,
   type LegacyHomeRailHybridSceneConfig,
   type LegacyHomeRailLibraryAvailability,
@@ -180,6 +190,11 @@ export class HomeService {
   async createRail(payload: CreateHomeRailDto): Promise<HomeRailDto> {
     await this.ensureUserFacingRailsReady();
     this.ensureSupportedCustomRailSource(payload.source);
+    const config = this.normalizeSceneRailConfig(
+      payload.source,
+      payload.config,
+    );
+    await this.assertHomeRailSupported(payload.source, config);
     const lastRail = await this.prisma.homeRail.findFirst({
       orderBy: { sortOrder: 'desc' },
     });
@@ -194,10 +209,7 @@ export class HomeService {
         subtitle: this.normalizeSubtitle(payload.subtitle),
         enabled: payload.enabled,
         sortOrder: (lastRail?.sortOrder ?? -1) + 1,
-        config: this.normalizeSceneRailConfig(
-          payload.source,
-          payload.config,
-        ) as unknown as Prisma.InputJsonValue,
+        config: config as unknown as Prisma.InputJsonValue,
       },
     });
 
@@ -222,16 +234,19 @@ export class HomeService {
       );
     }
 
+    const config = this.normalizeSceneRailConfig(
+      existingRail.source,
+      payload.config,
+    );
+    await this.assertHomeRailSupported(existingRail.source, config);
+
     const updated = await this.prisma.homeRail.update({
       where: { id },
       data: {
         title: payload.title.trim(),
         subtitle: this.normalizeSubtitle(payload.subtitle),
         enabled: payload.enabled,
-        config: this.normalizeSceneRailConfig(
-          existingRail.source,
-          payload.config,
-        ) as unknown as Prisma.InputJsonValue,
+        config: config as unknown as Prisma.InputJsonValue,
       },
     });
 
@@ -371,10 +386,14 @@ export class HomeService {
         config.favoriteTagsOnly,
       );
 
-      return {
+      const response: HomeRailContentDto = {
         items: items.map((item) => this.toLocalLibraryRailItem(item)),
         message: null,
       };
+      if (items.length >= config.limit) {
+        response.limited = true;
+      }
+      return response;
     } catch (error) {
       this.logger.warn(
         `Failed to load indexed Home library rail ${rail.id}. ${(error as Error)?.message ?? 'Unknown error.'}`,
@@ -1128,6 +1147,94 @@ export class HomeService {
     }
 
     return value as T[number];
+  }
+
+  /**
+   * Validate a newly submitted custom rail against the shared Home rules. Read
+   * paths and already-persisted configs are never rewritten or rejected; only
+   * an explicit unsupported save fails, before any provider traffic.
+   */
+  private async assertHomeRailSupported(
+    source: 'STASH' | 'STASHDB',
+    config: HomeRailSceneConfigDto,
+  ): Promise<void> {
+    const providers = await this.getConfiguredCatalogProvidersOrEmpty();
+    const stash = await this.getStashSourceOrNull();
+    const primary =
+      providers.find((provider) => provider.isPrimary) ?? providers[0] ?? null;
+    const capabilities = buildDirectoryCapabilities({
+      primarySource: primary?.providerKey ?? null,
+      configuredCatalogSources: providers.map(
+        (provider) => provider.providerKey,
+      ),
+      stashConfigured: stash !== null,
+    });
+    const capabilitySource: DiscoveryCapabilitySource =
+      source === 'STASH' ? 'STASH' : (primary?.providerKey ?? 'STASHDB');
+    if (source === 'STASH' && !stash) {
+      // Keep the legacy save path for an instance that has not connected Stash
+      // yet; the rail is inert until the integration is configured.
+      return;
+    }
+    if (source === 'STASHDB' && !primary) {
+      // Legacy installations may save a catalog rail before a provider is
+      // ready; keep that path unchanged and validate once a provider exists.
+      return;
+    }
+
+    const sort = config.sort as DiscoveryCapabilitySort;
+    const choice = requireSupportedChoice(
+      capabilities,
+      'HOME',
+      capabilitySource,
+      sort,
+    );
+    if (
+      'favorites' in config &&
+      config.favorites &&
+      !choice.filters.favorites.includes(config.favorites)
+    ) {
+      rejectUnsupportedFilter(
+        `${capabilitySource} Home rails do not support that favorites filter.`,
+        choice.fallback,
+      );
+    }
+    if (config.tagIds.length > choice.filters.maxTags) {
+      rejectUnsupportedFilter(
+        `${capabilitySource} Home rails support at most ${choice.filters.maxTags} tag filters for this sort.`,
+        choice.fallback,
+      );
+    }
+    if (config.studioIds.length > choice.filters.maxStudios) {
+      rejectUnsupportedFilter(
+        `${capabilitySource} Home rails support at most ${choice.filters.maxStudios} studio filters for this sort.`,
+        choice.fallback,
+      );
+    }
+  }
+
+  private async getConfiguredCatalogProvidersOrEmpty(): Promise<
+    ConfiguredCatalogProvider[]
+  > {
+    if (!this.catalogProviderService.getConfiguredCatalogProviders) {
+      return [];
+    }
+    try {
+      return await this.catalogProviderService.getConfiguredCatalogProviders();
+    } catch {
+      return [];
+    }
+  }
+
+  private async getStashSourceOrNull() {
+    if (!this.catalogProviderService.getStashSource) {
+      return null;
+    }
+    try {
+      return await this.catalogProviderService.getStashSource();
+    } catch {
+      return null;
+    }
   }
 
   private ensureSupportedCustomRailSource(source: unknown): void {

@@ -1,8 +1,14 @@
 import { createHash } from 'node:crypto';
-import { Injectable, NotFoundException } from '@nestjs/common';
+import {
+  BadGatewayException,
+  Injectable,
+  NotFoundException,
+  Optional,
+} from '@nestjs/common';
 import { IntegrationStatus } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { StashdbAdapter } from '../stashdb/stashdb.adapter';
+import { TpdbAdapter } from '../tpdb/tpdb.adapter';
 import { CatalogProviderKey } from './catalog-provider.util';
 
 export interface CatalogSourceIdentity {
@@ -49,7 +55,8 @@ export class CatalogSourceIdentityService {
   >();
   constructor(
     private readonly prisma: PrismaService,
-    private readonly catalog: StashdbAdapter,
+    private readonly stashdb: StashdbAdapter,
+    @Optional() private readonly tpdb?: TpdbAdapter,
   ) {}
 
   async get(
@@ -72,7 +79,7 @@ export class CatalogSourceIdentityService {
     if (cached && cached.expiresAt > Date.now()) return cached.value;
     if (this.cache.size >= 256)
       this.cache.delete(this.cache.keys().next().value!);
-    const value = this.load(id, {
+    const value = this.load(id, provider, {
       baseUrl: config.baseUrl,
       apiKey: config.apiKey,
     });
@@ -87,12 +94,15 @@ export class CatalogSourceIdentityService {
 
   private async load(
     id: string,
+    provider: CatalogProviderKey,
     config: { baseUrl: string; apiKey: string | null },
   ): Promise<CatalogSourceIdentity | null> {
-    const scene = await this.catalog.getSceneById(id, config).catch((error) => {
-      if (error instanceof NotFoundException) return null;
-      throw error;
-    });
+    const scene = await this.loadProviderScene(id, provider, config).catch(
+      (error) => {
+        if (error instanceof NotFoundException) return null;
+        throw error;
+      },
+    );
     if (!scene) return null;
     const urls = [
       ...new Set(
@@ -109,5 +119,21 @@ export class CatalogSourceIdentityService {
     )
       return null;
     return { urls, studioId: scene.studioId, duration: scene.duration };
+  }
+
+  private loadProviderScene(
+    id: string,
+    provider: CatalogProviderKey,
+    config: { baseUrl: string; apiKey: string | null },
+  ): Promise<Awaited<ReturnType<StashdbAdapter['getSceneById']>>> {
+    if (provider !== 'TPDB') {
+      return this.stashdb.getSceneById(id, config);
+    }
+    if (!this.tpdb) {
+      throw new BadGatewayException(
+        'The ThePornDB catalog adapter is unavailable.',
+      );
+    }
+    return this.tpdb.getSceneById(id, config);
   }
 }

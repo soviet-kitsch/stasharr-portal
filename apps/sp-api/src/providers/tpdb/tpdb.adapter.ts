@@ -4,6 +4,12 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
+import {
+  CatalogFeedRateLimitError,
+  markTimeoutFailure,
+  normalizeFeedCount,
+  parseRetryAfterMs,
+} from '../catalog/catalog-feed-error';
 import { fetchWithTimeout } from '../fetch-with-timeout';
 import type {
   StashdbAdapterBaseConfig,
@@ -24,6 +30,7 @@ import type {
   StashdbSceneUrl,
   StashdbSortDirection,
   StashdbStudioDetails,
+  StashdbStudioFeedItem,
   StashdbStudioOption,
   StashdbStudiosFeedConfig,
   StashdbStudiosFeedResult,
@@ -90,6 +97,8 @@ interface TpdbPerformerRecord {
   parent?: TpdbPerformerRecord | null;
   extra?: { gender?: unknown } | null;
   scene_count?: unknown;
+  created_at?: unknown;
+  updated_at?: unknown;
 }
 
 export interface TpdbHashRecord {
@@ -161,13 +170,18 @@ const TPDB_GENDER_TO_PARAM: Partial<Record<StashdbPerformerGender, string>> = {
 
 const TPDB_NUMERIC_ID_CACHE_MAX = 2000;
 const TPDB_SCENES_MAX_PER_PAGE = 25;
+/** Bounded /sites pool used to enforce the advertised NAME order locally. */
+const TPDB_SITES_POOL_MAX = 200;
+const TPDB_SITES_PAGE_MAX = 100;
+/** Hard cap on provider requests for one ordered /sites pool build. */
+const TPDB_SITES_MAX_REQUESTS = 20;
 
-export class TpdbRateLimitError extends BadGatewayException {
+export class TpdbRateLimitError extends CatalogFeedRateLimitError {
   constructor(
-    public readonly retryAfterMs: number | null,
+    retryAfterMs: number | null,
     message = 'ThePornDB API responded with status 429.',
   ) {
-    super(message);
+    super(retryAfterMs, message);
     this.name = 'TpdbRateLimitError';
   }
 }
@@ -220,9 +234,10 @@ export class TpdbAdapter {
     config: StashdbAdapterSceneFeedConfig,
   ): Promise<StashdbTrendingScenesResult> {
     const sortParam = this.mapSceneSortParam(config.sort, config.direction);
+    const scenesPerPage = this.clampScenesPerPage(config.perPage);
     const baseParams: Record<string, string> = {
       page: String(config.page),
-      per_page: this.clampScenesPerPage(config.perPage),
+      per_page: scenesPerPage,
     };
     if (sortParam) {
       baseParams.sort = sortParam;
@@ -252,7 +267,11 @@ export class TpdbAdapter {
         '/scenes',
         baseParams,
       );
-      return this.mapScenesListResponse(payload);
+      return this.mapScenesListResponse(
+        payload,
+        config.page,
+        Number(scenesPerPage),
+      );
     }
 
     if (performerIds.length === 1) {
@@ -265,7 +284,11 @@ export class TpdbAdapter {
         '/scenes',
         { ...baseParams, performer_id: numericId },
       );
-      return this.mapScenesListResponse(payload);
+      return this.mapScenesListResponse(
+        payload,
+        config.page,
+        Number(scenesPerPage),
+      );
     }
 
     const numericIds = await Promise.all(
@@ -285,27 +308,48 @@ export class TpdbAdapter {
         }),
       ),
     );
-    const mappedLists = responses.map(
-      (payload) => this.mapScenesListResponse(payload).scenes,
+    const mappedLists = responses.map((payload) =>
+      this.mapScenesListResponse(payload, 1, Number(perQuerySize)),
     );
+    const anyIncomplete = mappedLists.some(
+      (entry) => entry.incomplete === true,
+    );
+    const anyTotalUnknown = mappedLists.some(
+      (entry) => entry.totalKnown === false,
+    );
+    // Only upstream page 1 is merged, so a full/underfilled page with a larger
+    // declared total cannot be presented as the complete merged set.
+    const hasKnownMoreRows = mappedLists.some((entry) =>
+      entry.totalKnown === false
+        ? entry.scenes.length >= Number(perQuerySize)
+        : entry.total > entry.scenes.length,
+    );
+    const scenesLists = mappedLists.map((entry) => entry.scenes);
     if (mode === 'AND') {
-      const requiredSets = mappedLists
+      const requiredSets = scenesLists
         .slice(1)
         .map((list) => new Set(list.map((scene) => scene.id)));
-      const intersected = (mappedLists[0] ?? []).filter((scene) =>
+      const intersected = (scenesLists[0] ?? []).filter((scene) =>
         requiredSets.every((set) => set.has(scene.id)),
       );
-      return {
+      const result: StashdbTrendingScenesResult = {
         total: intersected.length,
         scenes: intersected.slice(
           (config.page - 1) * config.perPage,
           config.page * config.perPage,
         ),
       };
+      if (anyIncomplete || hasKnownMoreRows) {
+        result.incomplete = true;
+      }
+      if (anyTotalUnknown || hasKnownMoreRows) {
+        result.totalKnown = false;
+      }
+      return result;
     }
 
     const byId = new Map<string, StashdbScene>();
-    for (const list of mappedLists) {
+    for (const list of scenesLists) {
       for (const scene of list) {
         if (!byId.has(scene.id)) {
           byId.set(scene.id, scene);
@@ -313,13 +357,20 @@ export class TpdbAdapter {
       }
     }
     const merged = [...byId.values()];
-    return {
+    const result: StashdbTrendingScenesResult = {
       total: merged.length,
       scenes: merged.slice(
         (config.page - 1) * config.perPage,
         config.page * config.perPage,
       ),
     };
+    if (anyIncomplete || hasKnownMoreRows) {
+      result.incomplete = true;
+    }
+    if (anyTotalUnknown || hasKnownMoreRows) {
+      result.totalKnown = false;
+    }
+    return result;
   }
 
   /** Sum community submissions for PHASH fingerprints only, ignoring OSHASH and other hash types. */
@@ -378,29 +429,42 @@ export class TpdbAdapter {
       params.date_operation = options.dateOperation.trim();
     }
 
-    const payload = await this.getJson<TpdbListResponse<TpdbSceneRecord>>(
-      config,
-      '/scenes',
-      params,
-    );
-    return (payload.data ?? [])
-      .map((scene) => this.extractTpdbTrendingCandidate(scene))
-      .filter((entry): entry is TpdbTrendingSceneCandidate => entry !== null);
+    const payload = await this.getJson<unknown>(config, '/scenes', params);
+    return this.extractTrendingScenePage(payload, page, perPage);
   }
 
-  /** Re-sample a single tracked scene for trending snapshots; returns null if removed upstream. */
+  /** Re-sample a single tracked scene for trending snapshots; returns null only on a real upstream 404. */
   async getSceneForTrending(
     sceneId: string,
     config: StashdbAdapterBaseConfig,
   ): Promise<TpdbTrendingSceneCandidate | null> {
+    const requestedId = this.normalizeId(sceneId) ?? sceneId.trim();
     try {
-      const payload = await this.getJson<{ data?: TpdbSceneRecord }>(
+      const payload = await this.getJson<unknown>(
         config,
         `/scenes/${encodeURIComponent(sceneId.trim())}`,
       );
-      return payload.data
-        ? this.extractTpdbTrendingCandidate(payload.data)
-        : null;
+      if (!this.isRecord(payload)) {
+        throw this.trendingInputError(
+          'a /scenes detail response was not a JSON object',
+        );
+      }
+      const envelope = payload as { data?: unknown };
+      if (envelope.data === undefined || envelope.data === null) {
+        throw this.trendingInputError(
+          'a /scenes detail response did not include a data record',
+        );
+      }
+      const candidate = this.extractTpdbTrendingCandidate(
+        envelope.data,
+        'a /scenes detail record',
+      );
+      if (candidate.id !== requestedId) {
+        throw this.trendingInputError(
+          'a /scenes detail response returned a different scene id',
+        );
+      }
+      return candidate;
     } catch (error) {
       if (error instanceof NotFoundException) {
         return null;
@@ -526,33 +590,41 @@ export class TpdbAdapter {
       '/performers',
       params,
     );
-    const total =
-      typeof payload.meta?.total === 'number'
-        ? payload.meta.total
-        : (payload.data?.length ?? 0);
-    const performers = (payload.data ?? [])
-      .map((entry): StashdbPerformerFeedItem | null => {
-        const id = this.normalizeId(entry.id);
-        const name = this.normalizeOptionalString(entry.name);
-        if (!id || !name) {
-          return null;
-        }
-        this.rememberPerformerNumericId(id, entry._id);
-        return {
-          id,
-          name,
-          gender: this.normalizePerformerGender(entry.extras?.gender),
-          sceneCount:
-            typeof entry.scene_count === 'number' ? entry.scene_count : 0,
-          isFavorite: false,
-          imageUrl: this.pickPerformerImage(entry),
-          aliases: this.normalizeStringArray(entry.aliases),
-          birthDate: this.normalizeOptionalString(entry.extras?.birthday),
-        };
-      })
-      .filter((entry): entry is StashdbPerformerFeedItem => entry !== null);
+    const count = normalizeFeedCount(payload.meta?.total);
+    const seen = new Set<string>();
+    const performers: StashdbPerformerFeedItem[] = [];
+    for (const entry of payload.data ?? []) {
+      const id = this.normalizeId(entry.id);
+      const name = this.normalizeOptionalString(entry.name);
+      if (!id || !name || seen.has(id)) {
+        continue;
+      }
+      seen.add(id);
+      this.rememberPerformerNumericId(id, entry._id);
+      const sceneCount =
+        typeof entry.scene_count === 'number' &&
+        Number.isFinite(entry.scene_count)
+          ? entry.scene_count
+          : null;
+      performers.push({
+        id,
+        name,
+        gender: this.normalizePerformerGender(entry.extras?.gender),
+        sceneCount: sceneCount ?? 0,
+        ...(sceneCount === null ? { sceneCountKnown: false as const } : {}),
+        isFavorite: false,
+        imageUrl: this.pickPerformerImage(entry),
+        aliases: this.normalizeStringArray(entry.aliases),
+        birthDate: this.normalizeOptionalString(entry.extras?.birthday),
+      });
+    }
 
-    return { total, performers };
+    const total = count ?? performers.length;
+    const result: StashdbPerformersFeedResult = { total, performers };
+    if (count === null) {
+      result.totalKind = 'UNKNOWN';
+    }
+    return result;
   }
 
   async getPerformerById(
@@ -603,8 +675,8 @@ export class TpdbAdapter {
       mergedIds: [],
       mergedIntoId: null,
       isFavorite: false,
-      createdAt: null,
-      updatedAt: null,
+      createdAt: this.normalizeOptionalTimestamp(performer.created_at),
+      updatedAt: this.normalizeOptionalTimestamp(performer.updated_at),
       imageUrl: primaryImage,
       images,
     };
@@ -618,10 +690,11 @@ export class TpdbAdapter {
       config,
     );
     const sortParam = this.mapSceneSortParam(config.sort, config.direction);
+    const scenesPerPage = this.clampScenesPerPage(config.perPage);
     const params: Record<string, string> = {
       performer_id: numericPerformerId,
       page: String(config.page),
-      per_page: this.clampScenesPerPage(config.perPage),
+      per_page: scenesPerPage,
     };
     if (sortParam) {
       params.sort = sortParam;
@@ -646,7 +719,11 @@ export class TpdbAdapter {
       '/scenes',
       params,
     );
-    return this.mapScenesListResponse(payload);
+    return this.mapScenesListResponse(
+      payload,
+      config.page,
+      Number(scenesPerPage),
+    );
   }
 
   async searchStudios(
@@ -679,39 +756,180 @@ export class TpdbAdapter {
   async getStudiosFeed(
     config: StashdbStudiosFeedConfig,
   ): Promise<StashdbStudiosFeedResult> {
-    const payload = await this.getJson<TpdbListResponse<TpdbSiteRecord>>(
-      config,
-      '/sites',
-      {
-        page: String(config.page),
-        per_page: String(config.perPage),
-        ...(config.name?.trim() ? { q: config.name.trim() } : {}),
-      },
-    );
-    const studios = (payload.data ?? []).flatMap((site) => {
-      const id = this.normalizeId(site.id);
-      const name = this.normalizeOptionalString(site.name);
-      if (!id || !name) return [];
-      const parentId = this.normalizeId(site.network?.id);
-      const parentName = this.normalizeOptionalString(site.network?.name);
-      return [
+    if (config.sort !== undefined && config.sort !== 'NAME') {
+      throw new BadRequestException(
+        'ThePornDB studio search supports only NAME ordering. Use NAME.',
+      );
+    }
+
+    if (config.sort === undefined) {
+      // Internal callers that only need a provider page (for example a studio
+      // name lookup) keep the single-request path. Directory consumers pass
+      // NAME explicitly and get the bounded ordered pool below.
+      const payload = await this.getJson<TpdbListResponse<TpdbSiteRecord>>(
+        config,
+        '/sites',
         {
-          id,
-          name,
-          isFavorite: false,
-          canFavoriteNetwork: false,
-          imageUrl:
-            this.normalizeOptionalString(site.logo) ??
-            this.normalizeOptionalString(site.poster),
-          parentStudio:
-            parentId && parentName ? { id: parentId, name: parentName } : null,
-          childStudios: [],
+          page: String(config.page),
+          per_page: String(config.perPage),
+          ...(config.name?.trim() ? { q: config.name.trim() } : {}),
         },
-      ];
-    });
+      );
+      const count = normalizeFeedCount(payload.meta?.total);
+      const studios = (payload.data ?? []).flatMap((site) => {
+        const studio = this.mapSiteRecord(site);
+        return studio ? [studio] : [];
+      });
+      const result: StashdbStudiosFeedResult = {
+        total: count ?? studios.length,
+        studios,
+      };
+      if (count === null) {
+        result.totalKind = 'UNKNOWN';
+      }
+      return result;
+    }
+
+    const requestedPage = Number.isFinite(config.page)
+      ? Math.max(1, Math.trunc(config.page))
+      : 1;
+    const requestedPerPage = Number.isFinite(config.perPage)
+      ? Math.max(1, Math.trunc(config.perPage))
+      : 1;
+    const providerPageSize = Math.min(
+      Math.max(requestedPerPage, 25),
+      TPDB_SITES_PAGE_MAX,
+    );
+    const direction = config.direction === 'DESC' ? -1 : 1;
+
+    const pool = new Map<string, StashdbStudioFeedItem>();
+    let upstreamTotal: number | null = null;
+    let totalsContradictory = false;
+    let incomplete = false;
+    let exhausted = false;
+    let requests = 0;
+    let page = 1;
+
+    while (
+      pool.size < TPDB_SITES_POOL_MAX &&
+      !exhausted &&
+      requests < TPDB_SITES_MAX_REQUESTS
+    ) {
+      const payload = await this.getJson<TpdbListResponse<TpdbSiteRecord>>(
+        config,
+        '/sites',
+        {
+          page: String(page),
+          per_page: String(providerPageSize),
+          ...(config.name?.trim() ? { q: config.name.trim() } : {}),
+        },
+      );
+      requests += 1;
+      const count = normalizeFeedCount(payload.meta?.total);
+      if (count !== null) {
+        if (upstreamTotal === null) {
+          upstreamTotal = count;
+        } else if (count !== upstreamTotal) {
+          // Contradictory advertised totals cannot be trusted for paging.
+          totalsContradictory = true;
+          incomplete = true;
+        }
+      }
+      const rows = payload.data ?? [];
+      const currentPage = this.readPaginationInt(payload.meta?.current_page);
+      const upstreamPerPage = this.readPaginationInt(payload.meta?.per_page);
+      const effectivePageSize =
+        upstreamPerPage.present && upstreamPerPage.value !== null
+          ? upstreamPerPage.value
+          : providerPageSize;
+
+      if (currentPage.present && currentPage.value !== page) {
+        // The provider returned a different sequence than requested: never let
+        // those rows into the ordered pool.
+        incomplete = true;
+        exhausted = true;
+      } else {
+        const sizeBefore = pool.size;
+        for (const site of rows) {
+          if (pool.size >= TPDB_SITES_POOL_MAX) {
+            break;
+          }
+          const studio = this.mapSiteRecord(site);
+          if (studio && !pool.has(studio.id)) {
+            pool.set(studio.id, studio);
+          }
+        }
+        const added = pool.size - sizeBefore;
+        if (rows.length === 0) {
+          exhausted = true;
+        } else if (added === 0) {
+          // A page that only repeats known ids cannot advance the pool.
+          incomplete = true;
+          exhausted = true;
+        } else if (rows.length < effectivePageSize) {
+          // A short page is the only reliable end marker when the advertised
+          // total is missing or larger than the reachable rows.
+          exhausted = true;
+        } else if (upstreamTotal !== null && pool.size >= upstreamTotal) {
+          exhausted = true;
+        } else if (pool.size >= TPDB_SITES_POOL_MAX) {
+          exhausted = true;
+        }
+      }
+      page += 1;
+    }
+
+    const requestBudgetExhausted =
+      !exhausted && pool.size < TPDB_SITES_POOL_MAX;
+    const limited =
+      incomplete ||
+      requestBudgetExhausted ||
+      pool.size >= TPDB_SITES_POOL_MAX ||
+      (upstreamTotal !== null && pool.size < upstreamTotal);
+    const studios = [...pool.values()].sort(
+      (left, right) =>
+        left.name.localeCompare(right.name) * direction ||
+        left.id.localeCompare(right.id),
+    );
+    const total =
+      upstreamTotal === null || totalsContradictory ? pool.size : upstreamTotal;
+    const offset = (requestedPage - 1) * requestedPerPage;
+    const result: StashdbStudiosFeedResult = {
+      total,
+      studios: studios.slice(offset, offset + requestedPerPage),
+      reachableTotal: pool.size,
+    };
+    if (limited) {
+      result.limited = true;
+      result.totalKind =
+        upstreamTotal === null || totalsContradictory ? 'UNKNOWN' : 'ESTIMATED';
+    } else if (upstreamTotal === null) {
+      // The provider omitted the count; the reachable rows are real but a
+      // complete total is not known.
+      result.totalKind = 'UNKNOWN';
+    }
+    return result;
+  }
+
+  private mapSiteRecord(site: TpdbSiteRecord): StashdbStudioFeedItem | null {
+    const id = this.normalizeId(site.id);
+    const name = this.normalizeOptionalString(site.name);
+    if (!id || !name) {
+      return null;
+    }
+    const parentId = this.normalizeId(site.network?.id);
+    const parentName = this.normalizeOptionalString(site.network?.name);
     return {
-      total: this.normalizeOptionalInt(payload.meta?.total) ?? studios.length,
-      studios,
+      id,
+      name,
+      isFavorite: false,
+      canFavoriteNetwork: false,
+      imageUrl:
+        this.normalizeOptionalString(site.logo) ??
+        this.normalizeOptionalString(site.poster),
+      parentStudio:
+        parentId && parentName ? { id: parentId, name: parentName } : null,
+      childStudios: [],
     };
   }
 
@@ -869,9 +1087,10 @@ export class TpdbAdapter {
         method: 'GET',
         headers,
       });
-    } catch {
-      throw new BadGatewayException(
-        'Failed to reach ThePornDB API endpoint.',
+    } catch (error) {
+      throw markTimeoutFailure(
+        new BadGatewayException('Failed to reach ThePornDB API endpoint.'),
+        error,
       );
     }
 
@@ -886,7 +1105,7 @@ export class TpdbAdapter {
     }
 
     if (response.status === 429) {
-      throw new TpdbRateLimitError(this.parseRetryAfterMs(response.headers));
+      throw new TpdbRateLimitError(parseRetryAfterMs(response.headers));
     }
 
     if (!response.ok) {
@@ -905,49 +1124,87 @@ export class TpdbAdapter {
     return String(Math.min(TPDB_SCENES_MAX_PER_PAGE, Math.max(1, normalized)));
   }
 
-  private parseRetryAfterMs(headers?: Headers | null): number | null {
-    const clampDelay = (ms: number): number | null => {
-      if (!Number.isFinite(ms) || ms <= 0) {
-        return null;
-      }
-      return Math.min(120_000, Math.max(1_000, Math.round(ms)));
-    };
-
-    const retryAfter = headers?.get?.('retry-after')?.trim();
-    if (retryAfter) {
-      if (/^\d+(\.\d+)?$/.test(retryAfter)) {
-        return clampDelay(Number(retryAfter) * 1000);
-      }
-      const parsedDate = Date.parse(retryAfter);
-      if (Number.isFinite(parsedDate)) {
-        return clampDelay(parsedDate - Date.now());
-      }
-    }
-
-    const rateLimitReset = headers?.get?.('x-ratelimit-reset')?.trim();
-    if (rateLimitReset && /^\d+(\.\d+)?$/.test(rateLimitReset)) {
-      const numeric = Number(rateLimitReset);
-      if (numeric > 1_000_000_000) {
-        return clampDelay(numeric * 1000 - Date.now());
-      }
-      return clampDelay(numeric * 1000);
-    }
-
-    return null;
-  }
-
   private mapScenesListResponse(
     payload: TpdbListResponse<TpdbSceneRecord>,
+    page = 1,
+    perPage?: number,
   ): StashdbTrendingScenesResult {
-    const total =
-      typeof payload.meta?.total === 'number'
-        ? payload.meta.total
-        : (payload.data?.length ?? 0);
-    const scenes = (payload.data ?? [])
-      .map((entry) => this.mapSceneRecord(entry))
-      .filter((entry): entry is StashdbScene => entry !== null);
+    const count = normalizeFeedCount(payload.meta?.total);
+    const data = payload.data;
+    const total = count ?? (Array.isArray(data) ? data.length : 0);
+    let scenes: StashdbScene[] = [];
+    let incomplete = false;
 
-    return { total, scenes };
+    if (!Array.isArray(data)) {
+      incomplete = true;
+    } else {
+      const currentPage = this.readPaginationInt(payload.meta?.current_page);
+      const upstreamPerPage = this.readPaginationInt(payload.meta?.per_page);
+      const pageMismatch = currentPage.present && currentPage.value !== page;
+      const perPageMismatch =
+        perPage !== undefined &&
+        upstreamPerPage.present &&
+        upstreamPerPage.value !== perPage;
+
+      if (pageMismatch || perPageMismatch) {
+        // The provider returned a different sequence than requested: never let
+        // those rows enter the combined feed.
+        incomplete = true;
+      } else {
+        scenes = data
+          .map((entry) => this.mapSceneRecord(entry))
+          .filter((entry): entry is StashdbScene => entry !== null);
+        if (scenes.length !== data.length) {
+          incomplete = true;
+        }
+        if (count !== null) {
+          const offset =
+            perPage !== undefined && perPage > 0 ? (page - 1) * perPage : null;
+          if (offset !== null) {
+            if (offset >= count && data.length > 0) {
+              incomplete = true;
+            } else if (offset < count && offset + data.length > count) {
+              incomplete = true;
+            } else if (data.length === 0 && offset < count) {
+              incomplete = true;
+            }
+          } else if (data.length > count) {
+            incomplete = true;
+          } else if (page === 1 && count > 0 && data.length === 0) {
+            incomplete = true;
+          }
+        }
+      }
+    }
+
+    const result: StashdbTrendingScenesResult = { total, scenes };
+    if (count === null) {
+      result.totalKnown = false;
+    }
+    if (incomplete) {
+      result.incomplete = true;
+    }
+    return result;
+  }
+
+  /** Read optional pagination metadata, accepting numeric strings. */
+  private readPaginationInt(value: unknown): {
+    present: boolean;
+    value: number | null;
+  } {
+    if (value === undefined || value === null) {
+      return { present: false, value: null };
+    }
+    const parsed =
+      typeof value === 'number'
+        ? value
+        : typeof value === 'string' && /^\d+$/.test(value.trim())
+          ? Number(value.trim())
+          : Number.NaN;
+    return {
+      present: true,
+      value: Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null,
+    };
   }
 
   private mapSceneRecord(scene: TpdbSceneRecord): StashdbScene | null {
@@ -996,6 +1253,9 @@ export class TpdbAdapter {
       }
     }
 
+    const createdAt = this.normalizeOptionalTimestamp(scene.created_at);
+    const updatedAt = this.normalizeOptionalTimestamp(scene.updated_at);
+
     return {
       id,
       title,
@@ -1008,21 +1268,274 @@ export class TpdbAdapter {
       releaseDate: date,
       productionDate: null,
       duration: typeof scene.duration === 'number' ? scene.duration : null,
+      ...(createdAt ? { createdAt } : {}),
+      ...(updatedAt ? { updatedAt } : {}),
       ...(sourceUrls.length > 0 ? { sourceUrls } : {}),
       ...(performerNames.length > 0 ? { performerNames } : {}),
     };
   }
 
+  /**
+   * Validate one trending discovery page. A trending refresh can replace the
+   * whole published ranking, so a malformed HTTP 200 must fail the refresh
+   * instead of reading as an empty or silently shrunken page.
+   */
+  private extractTrendingScenePage(
+    payload: unknown,
+    page: number,
+    perPage: number,
+  ): TpdbTrendingSceneCandidate[] {
+    if (!this.isRecord(payload)) {
+      throw this.trendingInputError('a /scenes page was not a JSON object');
+    }
+    const data = (payload as { data?: unknown }).data;
+    if (!Array.isArray(data)) {
+      throw this.trendingInputError(
+        'a /scenes page did not include a data array',
+      );
+    }
+    this.assertTrendingPageMeta(
+      (payload as { meta?: unknown }).meta,
+      page,
+      perPage,
+      data.length,
+    );
+
+    const seen = new Set<string>();
+    const candidates: TpdbTrendingSceneCandidate[] = [];
+    for (const [index, entry] of data.entries()) {
+      const candidate = this.extractTpdbTrendingCandidate(
+        entry,
+        `page ${page} row ${index + 1}`,
+      );
+      if (seen.has(candidate.id)) {
+        throw this.trendingInputError(
+          `page ${page} repeated a scene id inside one page`,
+        );
+      }
+      seen.add(candidate.id);
+      candidates.push(candidate);
+    }
+    return candidates;
+  }
+
+  /**
+   * Cross-check explicit pagination metadata against the requested sequence.
+   * Missing metadata stays compatible; supplied metadata must agree.
+   */
+  private assertTrendingPageMeta(
+    meta: unknown,
+    page: number,
+    perPage: number,
+    rowCount: number,
+  ): void {
+    if (meta === undefined || meta === null) {
+      this.assertTrendingPageCounts(null, page, perPage, rowCount);
+      return;
+    }
+    if (!this.isRecord(meta)) {
+      throw this.trendingInputError(
+        'a /scenes page had malformed pagination metadata',
+      );
+    }
+    const metadata = meta as {
+      current_page?: unknown;
+      per_page?: unknown;
+      total?: unknown;
+    };
+    const currentPage = this.readPaginationInt(metadata.current_page);
+    if (currentPage.present) {
+      if (currentPage.value === null) {
+        throw this.trendingInputError(
+          'pagination current_page was not a positive integer',
+        );
+      }
+      if (currentPage.value !== page) {
+        throw this.trendingInputError(
+          `a /scenes page reported page ${currentPage.value} instead of ${page}`,
+        );
+      }
+    }
+    const upstreamPerPage = this.readPaginationInt(metadata.per_page);
+    if (upstreamPerPage.present) {
+      if (upstreamPerPage.value === null) {
+        throw this.trendingInputError(
+          'pagination per_page was not a positive integer',
+        );
+      }
+      if (upstreamPerPage.value !== perPage) {
+        throw this.trendingInputError(
+          `a /scenes page reported per_page ${upstreamPerPage.value} instead of ${perPage}`,
+        );
+      }
+    }
+    const rawTotal = metadata.total;
+    const total = this.readTrendingTotal(rawTotal);
+    if (rawTotal !== undefined && rawTotal !== null && total === null) {
+      throw this.trendingInputError(
+        'pagination total was not a non-negative integer',
+      );
+    }
+    this.assertTrendingPageCounts(total, page, perPage, rowCount);
+  }
+
+  /**
+   * Reject a page whose row count contradicts the advertised total. A genuine
+   * empty page beyond the advertised total remains valid.
+   */
+  private assertTrendingPageCounts(
+    total: number | null,
+    page: number,
+    perPage: number,
+    rowCount: number,
+  ): void {
+    if (rowCount > perPage) {
+      throw this.trendingInputError(
+        `a /scenes page returned ${rowCount} rows for page size ${perPage}`,
+      );
+    }
+    if (total === null) {
+      return;
+    }
+    const offset = (page - 1) * perPage;
+    if (rowCount > 0 && offset >= total) {
+      throw this.trendingInputError(
+        'a /scenes page returned rows past the advertised total',
+      );
+    }
+    if (rowCount > 0 && offset + rowCount > total) {
+      throw this.trendingInputError(
+        'a /scenes page exceeded the advertised total',
+      );
+    }
+    if (rowCount < perPage && offset + rowCount < total) {
+      throw this.trendingInputError(
+        'a /scenes page was truncated below the advertised total',
+      );
+    }
+  }
+
+  private readTrendingTotal(value: unknown): number | null {
+    if (typeof value === 'number') {
+      return normalizeFeedCount(value);
+    }
+    if (typeof value === 'string' && /^\d+$/.test(value.trim())) {
+      return normalizeFeedCount(Number(value.trim()));
+    }
+    return null;
+  }
+
+  /**
+   * Require unambiguous PHASH count evidence. An empty hash array, a zero
+   * submission count or the supported users fallback are all real zeroes;
+   * absent, unreadable or contradictory evidence fails the refresh.
+   */
+  private readTrendingPhashSubmissions(
+    hashes: unknown,
+    context: string,
+  ): number {
+    if (!Array.isArray(hashes)) {
+      throw this.trendingInputError(`${context} had no hash evidence array`);
+    }
+    for (const raw of hashes) {
+      if (!this.isRecord(raw)) {
+        throw this.trendingInputError(`${context} had a malformed hash record`);
+      }
+      const entry = raw as TpdbHashRecord;
+      const type = this.normalizeOptionalString(entry.type);
+      if (!type) {
+        throw this.trendingInputError(`${context} had a hash without a type`);
+      }
+      if (type.toUpperCase() !== 'PHASH') {
+        continue;
+      }
+      if (entry.submissions !== undefined && entry.submissions !== null) {
+        const submissions = this.readTrendingTotal(entry.submissions);
+        if (submissions === null) {
+          throw this.trendingInputError(
+            `${context} had an unreadable PHASH submission count`,
+          );
+        }
+        if (
+          submissions === 0 &&
+          Array.isArray(entry.users) &&
+          entry.users.length > 0
+        ) {
+          throw this.trendingInputError(
+            `${context} had contradictory PHASH count evidence`,
+          );
+        }
+        continue;
+      }
+      if (!Array.isArray(entry.users)) {
+        throw this.trendingInputError(
+          `${context} had no PHASH submission or user evidence`,
+        );
+      }
+    }
+    const total = this.countPhashSubmissions(hashes as TpdbHashRecord[]);
+    // Both the scene and its snapshot store this count as a PostgreSQL integer.
+    if (total > 2_147_483_647) {
+      throw this.trendingInputError(
+        `${context} exceeded the PHASH submission count range`,
+      );
+    }
+    return total;
+  }
+
+  private isRecord(value: unknown): boolean {
+    return typeof value === 'object' && value !== null && !Array.isArray(value);
+  }
+
+  private isRealCalendarDate(value: string | null): value is string {
+    if (value === null || !/^\d{4}-\d{2}-\d{2}$/.test(value)) {
+      return false;
+    }
+    const parsed = new Date(`${value}T00:00:00.000Z`);
+    return (
+      !Number.isNaN(parsed.getTime()) &&
+      parsed.toISOString().slice(0, 10) === value
+    );
+  }
+
+  /** Keep validation failures generic so provider content and tokens never leak. */
+  private trendingInputError(detail: string): BadGatewayException {
+    return new BadGatewayException(
+      `ThePornDB trending response failed validation: ${detail}.`,
+    );
+  }
+
   private extractTpdbTrendingCandidate(
-    scene: TpdbSceneRecord,
-  ): TpdbTrendingSceneCandidate | null {
-    const base = this.mapSceneRecord(scene);
+    scene: unknown,
+    context: string,
+  ): TpdbTrendingSceneCandidate {
+    if (!this.isRecord(scene)) {
+      throw this.trendingInputError(`${context} was not a scene object`);
+    }
+    const record = scene as TpdbSceneRecord;
+    if (!this.normalizeId(record.id)) {
+      throw this.trendingInputError(`${context} had no usable scene id`);
+    }
+    if (!this.normalizeOptionalString(record.title)) {
+      throw this.trendingInputError(`${context} had no usable scene title`);
+    }
+    if (!this.isRealCalendarDate(this.normalizeOptionalString(record.date))) {
+      throw this.trendingInputError(
+        `${context} had no real release calendar date`,
+      );
+    }
+    const phashSubmissions = this.readTrendingPhashSubmissions(
+      record.hashes,
+      context,
+    );
+
+    const base = this.mapSceneRecord(record);
     if (!base) {
-      return null;
+      throw this.trendingInputError(`${context} could not be normalized`);
     }
 
     const performerIds = new Set<string>();
-    for (const entry of scene.performers ?? []) {
+    for (const entry of record.performers ?? []) {
       const target = entry.parent ?? entry;
       const performerId = this.normalizeId(target.id ?? entry.id);
       if (performerId) {
@@ -1031,7 +1544,7 @@ export class TpdbAdapter {
     }
 
     const tagIds = new Set<string>();
-    for (const tag of scene.tags ?? []) {
+    for (const tag of record.tags ?? []) {
       const tagId = this.normalizeId(tag.id ?? tag.uuid);
       if (tagId) {
         tagIds.add(tagId);
@@ -1046,14 +1559,14 @@ export class TpdbAdapter {
       studioId: base.studioId,
       studioName: base.studioName,
       studioImageUrl: base.studioImageUrl,
-      studioNetworkId: this.normalizeId(scene.site?.network?.id),
+      studioNetworkId: this.normalizeId(record.site?.network?.id),
       releaseDate: base.releaseDate,
       duration: base.duration,
       sourceUrls: base.sourceUrls ?? [],
       performerIds: [...performerIds],
       performerNames: base.performerNames ?? [],
       tagIds: [...tagIds],
-      phashSubmissions: this.countPhashSubmissions(scene.hashes),
+      phashSubmissions,
     };
   }
 
@@ -1234,6 +1747,22 @@ export class TpdbAdapter {
       return Number.parseInt(value.trim(), 10);
     }
     return null;
+  }
+
+  /**
+   * Preserve only usable provider timestamps. Numeric epoch values are kept as
+   * decimal strings so the shared merged-scene sorter can parse them without a
+   * second timezone assumption.
+   */
+  private normalizeOptionalTimestamp(value: unknown): string | null {
+    if (typeof value === 'number' && Number.isFinite(value)) {
+      return String(value);
+    }
+    if (typeof value !== 'string') {
+      return null;
+    }
+    const trimmed = value.trim();
+    return trimmed.length > 0 ? trimmed : null;
   }
 
   private normalizeId(value: unknown): string | null {

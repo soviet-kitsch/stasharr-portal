@@ -69,6 +69,7 @@
     "transform": {
       "^.+\\.(t|j)s$": "ts-jest"
     },
+    "setupFilesAfterEnv": ["<rootDir>/../test/evaluation/offline-guard.ts"],
     "collectCoverageFrom": [
       "**/*.(t|j)s"
     ],

@@ -380,6 +380,10 @@ ul {
   margin-top: 0.6rem;
 }
 
+.load-more-paused {
+  margin-top: 0.6rem;
+}
+
 @media (max-width: 980px) {
   .hero-layout {
     grid-template-columns: 1fr;
@@ -417,4 +421,56 @@ ul {
   min-height: 2.25rem;
   margin-bottom: 0.35rem;
   cursor: pointer;
+}
+
+.discovery-scope {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-block: 0.5rem;
+}
+
+.discovery-link,
+.discovery-chip {
+  max-inline-size: 100%;
+  overflow-wrap: anywhere;
+  scroll-margin-block: 1rem 5rem;
+}
+
+.discovery-link {
+  color: var(--p-primary-color);
+  text-decoration: underline;
+}
+
+.discovery-link[aria-current] {
+  font-weight: 700;
+}
+
+.discovery-chip {
+  padding: 0.25rem 0.6rem;
+  border: 1px solid var(--p-content-border-color);
+  border-radius: 1rem;
+  background: var(--p-content-background);
+  color: var(--p-text-color);
+  cursor: pointer;
+}
+
+.discovery-chip:focus-visible,
+.discovery-link:focus-visible {
+  outline: 2px solid var(--p-primary-color);
+  outline-offset: 2px;
+}
+
+h1,
+.hierarchy-title {
+  overflow-wrap: anywhere;
+}
+
+.discovery-count {
+  color: var(--p-text-muted-color);
+}
+.tag-option-label {
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }

@@ -18,6 +18,16 @@
   flex-wrap: nowrap;
   gap: 0.25rem;
 }
+// Promotion mode keeps its labelled controls wrappable so long labels never clip.
+.responsive-actions.pinned {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 0.35rem;
+}
+.responsive-actions.pinned > .app-baseline-button:not(.app-icon-button) {
+  flex: 0 1 auto;
+  min-width: 0;
+}
 .action-size-probe {
   position: absolute;
   visibility: hidden;

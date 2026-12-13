@@ -396,7 +396,8 @@ p {
 
 .rail-viewport {
   overflow-x: auto;
-  padding-bottom: 0.35rem;
+  padding: 5px 5px 0.35rem;
+  scroll-padding-inline: 5px;
   overscroll-behavior-x: contain;
   scroll-snap-type: x proximity;
   scrollbar-width: thin;
@@ -410,6 +411,8 @@ p {
 }
 
 .rail-track > app-scene-card {
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
   scroll-snap-align: start;
 }
 
@@ -470,4 +473,19 @@ p {
   .hero-grid {
     padding: 1.1rem 0.95rem;
   }
+}
+
+.home-trending {
+  flex-wrap: wrap;
+  margin-block-end: 1rem;
+}
+
+.rail-copy {
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+}
+
+.home-trending a,
+.see-all-link {
+  scroll-margin-block: 1rem 5rem;
 }

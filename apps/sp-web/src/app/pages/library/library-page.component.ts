@@ -5,11 +5,17 @@ import {
   type DiscoverySourceFilter,
 } from '../../core/api/discovery-source';
 import { studioOptionsForGroup } from '../../shared/studio-options';
-import { HttpErrorResponse } from '@angular/common/http';
+import {
+  FeedPaginationPolicy,
+  mergeFeedPage,
+  readFeedPageFailure,
+  unexpectedPageMessage,
+} from '../../core/navigation/feed-pagination';
 import {
   AfterViewInit,
   Component,
   computed,
+  DestroyRef,
   ElementRef,
   OnDestroy,
   OnInit,
@@ -17,6 +23,7 @@ import {
   inject,
   signal,
 } from '@angular/core';
+import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { FormsModule } from '@angular/forms';
 import { ActivatedRoute, Router, RouterLink } from '@angular/router';
 import {
@@ -29,6 +36,7 @@ import {
   map,
   of,
   switchMap,
+  takeUntil,
 } from 'rxjs';
 import { Message } from 'primeng/message';
 import { MultiSelect } from 'primeng/multiselect';
@@ -69,9 +77,23 @@ interface LibraryPageAlert {
   message: string;
 }
 
+/** Loaded rows split by one explicit field: the active catalog scene link. */
+interface LibraryResultGroup {
+  id: 'linked' | 'unlinked';
+  heading: string;
+  meta: string;
+  sources: string;
+  note: string;
+  items: LibrarySceneItem[];
+}
+
 type LibraryPageFeedState = FeedState<LibrarySceneItem> & {
   latestSyncAt: string | null;
 };
+
+/** Width below which the secondary library filters collapse behind a toggle. */
+const COMPACT_FILTERS_QUERY = '(max-width: 900px)';
+const SOURCE_SEPARATOR = ' · ';
 
 @Component({
   selector: 'app-library-page',
@@ -106,6 +128,15 @@ export class LibraryPageComponent implements OnInit, AfterViewInit, OnDestroy {
     { value: 'CREATED_AT', label: 'Recently Added' },
     { value: 'TITLE', label: 'Title' },
   ];
+  private static readonly COMPACT_SORT_OPTIONS: Array<{
+    value: LibrarySceneSort;
+    label: string;
+  }> = [
+    { value: 'RELEASE_DATE', label: 'Release' },
+    { value: 'UPDATED_AT', label: 'Updated' },
+    { value: 'CREATED_AT', label: 'Added' },
+    { value: 'TITLE', label: 'Title' },
+  ];
   protected static readonly TAG_MATCH_OPTIONS: Array<{
     value: LibraryTagMatchMode;
     label: string;
@@ -120,6 +151,9 @@ export class LibraryPageComponent implements OnInit, AfterViewInit, OnDestroy {
   private readonly setupStatusStore = inject(SetupStatusStore);
   private readonly router = inject(Router);
   private readonly route = inject(ActivatedRoute);
+  private readonly destroyRef = inject(DestroyRef);
+  private readonly pagination = new FeedPaginationPolicy();
+  private readonly feedReset = new Subject<void>();
   private readonly feedMemory = injectFeedStateMemory<LibraryPageFeedState>(() => ({
     items: this.items(),
     page: this.page(),
@@ -138,8 +172,12 @@ export class LibraryPageComponent implements OnInit, AfterViewInit, OnDestroy {
   private sentinelElement: HTMLDivElement | null = null;
   private sentinelIntersecting = false;
   private feedVersion = 0;
-  private pendingReload = false;
   private hasHydratedFromUrl = false;
+  /** Last query value that already triggered a feed reload (null = unknown). */
+  private lastQueryReload: string | null = null;
+  private destroyed = false;
+  private filtersQuery: MediaQueryList | null = null;
+  private filtersQueryListener: ((event: MediaQueryListEvent) => void) | null = null;
 
   @ViewChild('loadMoreSentinel')
   set loadMoreSentinel(elementRef: ElementRef<HTMLDivElement> | undefined) {
@@ -163,6 +201,7 @@ export class LibraryPageComponent implements OnInit, AfterViewInit, OnDestroy {
   protected readonly loadingMore = signal(false);
   protected readonly error = signal<string | null>(null);
   protected readonly loadMoreError = signal<string | null>(null);
+  protected readonly loadMorePaused = signal(false);
   protected readonly total = signal(0);
   protected readonly page = signal(0);
   protected readonly hasMore = signal(true);
@@ -200,6 +239,42 @@ export class LibraryPageComponent implements OnInit, AfterViewInit, OnDestroy {
       .map((source) => ({ label: integrationLabel(source) }));
   }
 
+  private hasCatalogLink(item: LibrarySceneItem): boolean {
+    return (item.activeCatalogSceneId?.trim().length ?? 0) > 0;
+  }
+
+  private groupCountLabel(count: number): string {
+    const noun = count === 1 ? 'scene' : 'scenes';
+    return `${count.toLocaleString()} ${noun}${this.hasMore() ? ' loaded' : ''}`;
+  }
+
+  private groupLinkCopy(linked: boolean): string {
+    const activeCatalog = this.activeCatalogLabel();
+    if (!activeCatalog) {
+      return linked ? 'Linked to the active catalog' : 'No active catalog link';
+    }
+
+    return linked ? `Linked to ${activeCatalog}` : `No ${activeCatalog} link`;
+  }
+
+  private groupSourceSummary(items: readonly LibrarySceneItem[]): string {
+    const labels: string[] = [];
+    for (const item of items) {
+      for (const source of item.sources ?? []) {
+        if (source === 'STASH') {
+          continue;
+        }
+
+        const label = integrationLabel(source);
+        if (!labels.includes(label)) {
+          labels.push(label);
+        }
+      }
+    }
+
+    return labels.length > 0 ? `Sources: ${labels.join(SOURCE_SEPARATOR)}` : '';
+  }
+
   protected readonly sortOptions = LibraryPageComponent.SORT_OPTIONS;
   protected readonly tagMatchOptions = LibraryPageComponent.TAG_MATCH_OPTIONS;
   protected readonly localCardBadges = LibraryPageComponent.LOCAL_CARD_BADGES;
@@ -232,6 +307,77 @@ export class LibraryPageComponent implements OnInit, AfterViewInit, OnDestroy {
     ...DISCOVERY_SOURCES.map((value) => ({ label: integrationLabel(value), value })),
   ];
 
+  protected readonly compactViewport = signal(false);
+  protected readonly secondaryFiltersExpanded = signal(false);
+  /**
+   * PrimeNG appends the studio/tag multiselect overlays to <body>. A bounded
+   * width keeps a long option name inside the viewport at 320px, while the
+   * unique panel class lets the Library scope the wrapping option label.
+   */
+  protected readonly libraryOverlayPanelStyle = {
+    width: '22rem',
+    maxWidth: 'calc(100vw - 2rem)',
+  };
+  private readonly activeCatalogProvider = computed(
+    () => this.setupStatusStore.status()?.catalogProvider ?? null,
+  );
+  private readonly activeCatalogLabel = computed(() => {
+    const provider = this.activeCatalogProvider();
+    return provider ? integrationLabel(provider) : null;
+  });
+  protected readonly linkedItems = computed(() =>
+    this.items().filter((item) => this.hasCatalogLink(item)),
+  );
+  protected readonly unlinkedItems = computed(() =>
+    this.items().filter((item) => !this.hasCatalogLink(item)),
+  );
+  /**
+   * Groups render in a fixed Linked-then-Unlinked order while the rows inside
+   * each group keep the feed's order. Membership only reads the explicit
+   * `activeCatalogSceneId` link: no title, studio or performer matching.
+   */
+  protected readonly resultGroups = computed<LibraryResultGroup[]>(() => {
+    const groups: LibraryResultGroup[] = [];
+    const linked = this.linkedItems();
+    if (linked.length > 0) {
+      groups.push({
+        id: 'linked',
+        heading: 'Linked catalog',
+        meta: `${this.groupCountLabel(linked.length)} · ${this.groupLinkCopy(true)}`,
+        sources: this.groupSourceSummary(linked),
+        note: 'Catalog scenes open in Portal. Each card keeps a separate Stash link.',
+        items: linked,
+      });
+    }
+
+    const unlinked = this.unlinkedItems();
+    if (unlinked.length > 0) {
+      groups.push({
+        id: 'unlinked',
+        heading: 'Unlinked',
+        meta: `${this.groupCountLabel(unlinked.length)} · ${this.groupLinkCopy(false)}`,
+        sources: this.groupSourceSummary(unlinked),
+        note: 'Local Stash scenes without an active catalog link. They open in Stash and are never linked from metadata.',
+        items: unlinked,
+      });
+    }
+
+    return groups;
+  });
+
+  protected toggleSecondaryFilters(): void {
+    this.secondaryFiltersExpanded.update((expanded) => !expanded);
+  }
+
+  protected secondaryFiltersHidden(): boolean {
+    return this.compactViewport() && !this.secondaryFiltersExpanded();
+  }
+
+  /** Compact labels keep the sort select readable beside the direction toggle. */
+  protected sortOptionsForViewport(): Array<{ value: LibrarySceneSort; label: string }> {
+    return this.compactViewport() ? LibraryPageComponent.COMPACT_SORT_OPTIONS : this.sortOptions;
+  }
+
   protected onSourceChanged(value: string): void {
     const source = readSourceFilter(value);
     if (source === this.selectedSource()) return;
@@ -242,6 +388,7 @@ export class LibraryPageComponent implements OnInit, AfterViewInit, OnDestroy {
 
   ngOnInit(): void {
     this.runtimeHealthService.ensureStarted();
+    this.setupViewportTracking();
     this.setupQuerySearch();
     this.setupStudioSearch();
     this.setupTagSearch();
@@ -253,6 +400,14 @@ export class LibraryPageComponent implements OnInit, AfterViewInit, OnDestroy {
   }
 
   ngOnDestroy(): void {
+    this.destroyed = true;
+    this.feedReset.next();
+    this.feedReset.complete();
+    if (this.filtersQuery && this.filtersQueryListener) {
+      this.filtersQuery.removeEventListener?.('change', this.filtersQueryListener);
+    }
+    this.filtersQuery = null;
+    this.filtersQueryListener = null;
     if (this.observer && this.sentinelElement) {
       this.observer.unobserve(this.sentinelElement);
     }
@@ -268,20 +423,32 @@ export class LibraryPageComponent implements OnInit, AfterViewInit, OnDestroy {
   }
 
   protected retryInitialLoad(): void {
-    if (this.inFlight()) {
+    if (this.inFlight() || !this.pagination.canRequestExplicitly()) {
       return;
     }
 
+    this.pagination.beginExplicitRequest();
     this.error.set(null);
     this.loadNextPage();
   }
 
   protected retryLoadMore(): void {
-    if (this.inFlight() || !this.hasMore()) {
+    if (this.inFlight() || !this.hasMore() || !this.pagination.canRequestExplicitly()) {
       return;
     }
 
+    this.pagination.beginExplicitRequest();
     this.loadMoreError.set(null);
+    this.loadNextPage();
+  }
+
+  protected continueLoadMore(): void {
+    if (this.inFlight() || !this.hasMore() || !this.pagination.canRequestExplicitly()) {
+      return;
+    }
+
+    this.pagination.beginExplicitRequest();
+    this.loadMorePaused.set(false);
     this.loadNextPage();
   }
 
@@ -399,6 +566,17 @@ export class LibraryPageComponent implements OnInit, AfterViewInit, OnDestroy {
   protected activeFilterCount(): number {
     return (
       (this.queryTerm().trim().length > 0 ? 1 : 0) +
+      this.selectedStudios().length +
+      this.selectedTags().length +
+      (this.favoritePerformersOnly() ? 1 : 0) +
+      (this.favoriteStudiosOnly() ? 1 : 0) +
+      (this.favoriteTagsOnly() ? 1 : 0)
+    );
+  }
+
+  /** Count for the collapsible secondary filters, which exclude the query field. */
+  protected secondaryFilterCount(): number {
+    return (
       this.selectedStudios().length +
       this.selectedTags().length +
       (this.favoritePerformersOnly() ? 1 : 0) +
@@ -636,7 +814,7 @@ export class LibraryPageComponent implements OnInit, AfterViewInit, OnDestroy {
   }
 
   protected libraryFooterLink(item: LibrarySceneItem): SceneCardShellLink | null {
-    if (!item.activeCatalogSceneId) {
+    if (!this.hasCatalogLink(item)) {
       return null;
     }
 
@@ -661,13 +839,14 @@ export class LibraryPageComponent implements OnInit, AfterViewInit, OnDestroy {
   }
 
   private loadNextPage(): void {
-    if (this.inFlight() || !this.hasMore()) {
+    if (this.destroyed || this.inFlight() || !this.hasMore()) {
       return;
     }
 
     const nextPage = this.page() + 1;
     const isInitialPage = nextPage === 1;
     const requestVersion = this.feedVersion;
+    let pageHandled = false;
     this.inFlight.set(true);
 
     if (isInitialPage) {
@@ -692,14 +871,16 @@ export class LibraryPageComponent implements OnInit, AfterViewInit, OnDestroy {
         ...(this.selectedSource() !== 'ALL' ? { source: this.selectedSource() } : {}),
       })
       .pipe(
+        takeUntil(this.feedReset),
+        takeUntilDestroyed(this.destroyRef),
         finalize(() => {
+          if (this.destroyed) {
+            return;
+          }
+
           this.inFlight.set(false);
 
           if (requestVersion !== this.feedVersion) {
-            if (this.pendingReload) {
-              this.pendingReload = false;
-              this.loadNextPage();
-            }
             return;
           }
 
@@ -709,7 +890,23 @@ export class LibraryPageComponent implements OnInit, AfterViewInit, OnDestroy {
             this.loadingMore.set(false);
           }
 
-          if (this.sentinelIntersecting && this.hasMore()) {
+          if (!pageHandled) {
+            const failure = {
+              message: 'The feed finished without returning a page.',
+              retryAfterMs: null,
+              kind: 'unknown' as const,
+            };
+            this.pagination.recordFailure(failure);
+            this.loadMorePaused.set(false);
+            if (isInitialPage) {
+              this.error.set(failure.message);
+            } else {
+              this.loadMoreError.set(failure.message);
+            }
+            return;
+          }
+
+          if (this.sentinelIntersecting && this.hasMore() && this.pagination.canAutoAdvance()) {
             this.loadNextPage();
           }
         }),
@@ -720,27 +917,60 @@ export class LibraryPageComponent implements OnInit, AfterViewInit, OnDestroy {
             return;
           }
 
+          pageHandled = true;
+          const merged = mergeFeedPage({
+            currentItems: this.items(),
+            responseItems: response.items,
+            currentPage: this.page(),
+            requestedPage: nextPage,
+            responsePage: response.page,
+            responseHasMore: response.hasMore,
+          });
+
+          this.pagination.recordPage({
+            requestedPage: nextPage,
+            page: merged.page,
+            newItemCount: merged.newItemCount,
+            hasMore: merged.hasMore,
+          });
+
+          if (!merged.accepted) {
+            this.loadMorePaused.set(false);
+            const message = unexpectedPageMessage(nextPage, response.page);
+            if (isInitialPage) {
+              this.error.set(message);
+            } else {
+              this.loadMoreError.set(message);
+            }
+            return;
+          }
+
           this.total.set(response.total);
-          this.page.set(response.page);
-          this.hasMore.set(response.hasMore);
+          this.page.set(merged.page);
+          this.hasMore.set(merged.hasMore);
           this.latestSyncAt.set(response.latestSyncAt);
-          this.items.update((current) =>
-            isInitialPage ? response.items : [...current, ...response.items],
-          );
+          this.items.set(merged.items);
+          this.loadMorePaused.set(merged.stalled);
         },
         error: (error) => {
           if (requestVersion !== this.feedVersion) {
             return;
           }
 
+          pageHandled = true;
+          const failure = readFeedPageFailure(
+            error,
+            isInitialPage
+              ? 'Failed to load the local library feed from the API.'
+              : 'Failed to load more local library scenes.',
+          );
+          this.pagination.recordFailure(failure);
+          this.loadMorePaused.set(false);
+
           if (isInitialPage) {
-            this.error.set(
-              this.describeFeedError(error, 'Failed to load the local library feed from the API.'),
-            );
+            this.error.set(failure.message);
           } else {
-            this.loadMoreError.set(
-              this.describeFeedError(error, 'Failed to load more local library scenes.'),
-            );
+            this.loadMoreError.set(failure.message);
           }
         },
       });
@@ -753,17 +983,21 @@ export class LibraryPageComponent implements OnInit, AfterViewInit, OnDestroy {
     }
 
     this.feedVersion += 1;
+    this.pagination.reset();
     this.items.set([...saved.items]);
     this.page.set(saved.page);
     this.total.set(saved.total);
     this.hasMore.set(saved.hasMore);
     this.latestSyncAt.set(saved.latestSyncAt);
+    this.loadMorePaused.set(false);
     return true;
   }
 
   private resetFeedAndReload(): void {
+    this.lastQueryReload = this.queryTerm().trim();
     this.feedVersion += 1;
-    this.pendingReload = false;
+    this.pagination.reset();
+    this.feedReset.next();
     this.page.set(0);
     this.total.set(0);
     this.hasMore.set(true);
@@ -773,27 +1007,12 @@ export class LibraryPageComponent implements OnInit, AfterViewInit, OnDestroy {
     this.loadingMore.set(false);
     this.error.set(null);
     this.loadMoreError.set(null);
-    if (this.inFlight()) {
-      this.pendingReload = true;
+    this.loadMorePaused.set(false);
+    if (this.destroyed) {
       return;
     }
 
     this.loadNextPage();
-  }
-
-  private describeFeedError(error: unknown, fallback: string): string {
-    if (error instanceof HttpErrorResponse) {
-      const message = error.error?.message;
-      if (typeof message === 'string' && message.trim().length > 0) {
-        return message;
-      }
-
-      if (Array.isArray(message) && message.length > 0) {
-        return message.join(' ');
-      }
-    }
-
-    return fallback;
   }
 
   private selectedTagIds(): string[] {
@@ -812,6 +1031,7 @@ export class LibraryPageComponent implements OnInit, AfterViewInit, OnDestroy {
         const isInitialHydration = !this.hasHydratedFromUrl;
         this.hasHydratedFromUrl = true;
         if (isInitialHydration && this.restoreSavedFeed()) {
+          this.lastQueryReload = this.queryTerm().trim();
           return;
         }
         this.resetFeedAndReload();
@@ -1042,9 +1262,13 @@ export class LibraryPageComponent implements OnInit, AfterViewInit, OnDestroy {
       .pipe(
         map((value) => value.trim()),
         debounceTime(LibraryPageComponent.SEARCH_DEBOUNCE_MS),
-        distinctUntilChanged(),
       )
-      .subscribe(() => {
+      .subscribe((query) => {
+        // Clear or Back can replace the feed between debounced keystrokes.
+        if (query !== this.queryTerm().trim() || query === this.lastQueryReload) {
+          return;
+        }
+
         this.resetFeedAndReload();
       });
   }
@@ -1187,6 +1411,19 @@ export class LibraryPageComponent implements OnInit, AfterViewInit, OnDestroy {
     return true;
   }
 
+  private setupViewportTracking(): void {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+      return;
+    }
+
+    this.filtersQuery = window.matchMedia(COMPACT_FILTERS_QUERY);
+    this.compactViewport.set(this.filtersQuery.matches);
+    this.filtersQueryListener = (event) => {
+      this.compactViewport.set(event.matches);
+    };
+    this.filtersQuery.addEventListener?.('change', this.filtersQueryListener);
+  }
+
   private setupIntersectionObserver(): void {
     if (!this.observer) {
       this.observer = new IntersectionObserver(
@@ -1201,7 +1438,7 @@ export class LibraryPageComponent implements OnInit, AfterViewInit, OnDestroy {
             return;
           }
 
-          if (this.inFlight() || !this.hasMore()) {
+          if (this.inFlight() || !this.hasMore() || !this.pagination.canAutoAdvance()) {
             return;
           }
 

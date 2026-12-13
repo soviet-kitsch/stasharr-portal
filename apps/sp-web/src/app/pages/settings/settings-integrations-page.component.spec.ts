@@ -1,6 +1,6 @@
 import { TestBed } from '@angular/core/testing';
 import { Router, provideRouter } from '@angular/router';
-import { Subject, of } from 'rxjs';
+import { Subject, of, throwError } from 'rxjs';
 import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
 import { ConfirmationService } from 'primeng/api';
 import { HealthService } from '../../core/api/health.service';
@@ -87,7 +87,14 @@ describe('SettingsIntegrationsPageComponent', () => {
     globalThis.ResizeObserver = originalResizeObserver;
   });
 
-  async function renderPage(integrations: IntegrationResponse[], setupStatus: SetupStatusResponse) {
+  async function renderPage(
+    integrations: IntegrationResponse[],
+    setupStatus: SetupStatusResponse,
+    configure: (services: {
+      integrationsService: { getIntegrations: ReturnType<typeof vi.fn> };
+      setupService: { getStatus: ReturnType<typeof vi.fn> };
+    }) => void = () => {},
+  ) {
     const integrationsService = {
       getIntegrations: vi.fn().mockReturnValue(of(integrations)),
       updateIntegration: vi.fn(),
@@ -113,6 +120,8 @@ describe('SettingsIntegrationsPageComponent', () => {
     const confirmationService = {
       confirm: vi.fn(),
     };
+
+    configure({ integrationsService, setupService });
 
     await TestBed.configureTestingModule({
       imports: [SettingsIntegrationsPageComponent],
@@ -200,6 +209,12 @@ describe('SettingsIntegrationsPageComponent', () => {
     );
     expect(buttons).toHaveLength(2);
     return buttons;
+  }
+
+  function providerFacts(panel: HTMLElement): string[] {
+    return Array.from(panel.querySelectorAll('.provider-fact') as NodeListOf<HTMLElement>).map(
+      (fact) => `${textContent(fact.querySelector('dt'))} ${textContent(fact.querySelector('dd'))}`,
+    );
   }
 
   function globalResetButton(fixture: { nativeElement: HTMLElement }): HTMLButtonElement {
@@ -877,5 +892,219 @@ describe('SettingsIntegrationsPageComponent', () => {
     expect(integrationsService.resetIntegration).toHaveBeenCalledWith('TPDB');
     expect(notifications.info).toHaveBeenCalledWith('ThePornDB integration reset');
     expect(navigateSpy).not.toHaveBeenCalled();
+  });
+
+  it('reports enabled, tested and available as separate provider states', async () => {
+    const { fixture } = await renderPage(
+      [
+        buildIntegration({ type: 'STASH' }),
+        buildIntegration({ type: 'WHISPARR', enabled: false }),
+        buildIntegration({ type: 'STASHDB', baseUrl: 'http://stashdb.local/graphql' }),
+      ],
+      {
+        setupComplete: false,
+        required: { stash: false, catalog: true, whisparr: false },
+        catalogProvider: 'STASHDB',
+      },
+    );
+
+    expect(providerFacts(panelByTitle(fixture, 'Stash'))).toEqual([
+      'Enabled Yes',
+      'Tested Passed',
+      'Available No (setup reports not ready)',
+    ]);
+    expect(providerFacts(panelByTitle(fixture, 'Whisparr'))).toEqual([
+      'Enabled No',
+      'Tested Passed',
+      'Available No (disabled)',
+    ]);
+    expect(providerFacts(panelByTitle(fixture, 'StashDB'))).toEqual([
+      'Enabled Yes',
+      'Tested Passed',
+      'Available Yes',
+    ]);
+  });
+
+  it('reconciles setup readiness with a passing, enabled service instead of calling it ready', async () => {
+    const { fixture } = await renderPage(
+      [
+        buildIntegration({ type: 'STASH' }),
+        buildIntegration({ type: 'WHISPARR' }),
+        buildIntegration({ type: 'STASHDB', baseUrl: 'http://stashdb.local/graphql' }),
+      ],
+      {
+        setupComplete: false,
+        required: { stash: true, catalog: true, whisparr: false },
+        catalogProvider: 'STASHDB',
+      },
+    );
+
+    const overviewText = textContent(overview(fixture));
+    expect(overviewText).toContain('2 of 3 required services ready');
+    expect(overviewText).toContain(
+      'Whisparr passed its latest test, but setup still reports it as not ready.',
+    );
+    expect(overviewText).toContain(
+      'Readiness mismatch: Whisparr passed its latest test, but setup still reports it as not ready. Re-run setup or Save & Test on the affected integration below to refresh readiness.',
+    );
+    expect(overviewText).not.toContain('Repair needed: Whisparr is ready.');
+
+    const checklist = checklistItemByTitle(fixture, 'Whisparr');
+    expect(textContent(checklist.querySelector('.state-badge'))).toBe('Test Passed');
+    expect(textContent(checklist)).not.toContain('Whisparr is ready.');
+
+    const panel = panelByTitle(fixture, 'Whisparr');
+    expect(textContent(panel.querySelector('.state-badge'))).toBe('Test Passed');
+    expect(textContent(panel)).toContain(
+      'Whisparr passed its latest test, but setup still reports it as not ready. Save & Test again or re-run setup to refresh readiness.',
+    );
+    expect(providerFacts(panel)).toEqual([
+      'Enabled Yes',
+      'Tested Passed',
+      'Available No (setup reports not ready)',
+    ]);
+  });
+
+  it('reports a passing test as tested, not ready, while setup still reports the service unavailable', async () => {
+    const initialIntegrations = [
+      buildIntegration({ type: 'STASH' }),
+      buildIntegration({
+        type: 'WHISPARR',
+        status: 'NOT_CONFIGURED',
+        baseUrl: null,
+        hasApiKey: false,
+        lastHealthyAt: null,
+      }),
+      buildIntegration({ type: 'STASHDB', baseUrl: 'http://stashdb.local/graphql' }),
+    ];
+    const { fixture, component, integrationsService, notifications } = await renderPage(
+      initialIntegrations,
+      {
+        setupComplete: false,
+        required: { stash: true, catalog: true, whisparr: false },
+        catalogProvider: 'STASHDB',
+      },
+    );
+
+    const testedIntegration = buildIntegration({
+      type: 'WHISPARR',
+      status: 'CONFIGURED',
+      name: 'Remote Whisparr',
+      baseUrl: 'http://whisparr.local',
+      hasApiKey: true,
+      lastHealthyAt: '2026-04-01T03:00:00.000Z',
+    });
+    integrationsService.updateIntegration.mockReturnValue(of(testedIntegration));
+    integrationsService.testIntegration.mockReturnValue(of(testedIntegration));
+    integrationsService.getIntegrations.mockReturnValue(
+      of([initialIntegrations[0], testedIntegration, initialIntegrations[2]]),
+    );
+    component.formFor('WHISPARR').patchValue({
+      name: 'Remote Whisparr',
+      baseUrl: 'http://whisparr.local',
+      apiKey: 'token-123',
+      enabled: true,
+    });
+
+    component.saveAndTestIntegration('WHISPARR');
+    await fixture.whenStable();
+    fixture.detectChanges();
+
+    expect(notifications.success).toHaveBeenCalledWith(
+      'Whisparr passed its latest test, but setup still reports it as not ready.',
+    );
+    expect(notifications.success).not.toHaveBeenCalledWith('Whisparr is ready.');
+    expect(textContent(panelByTitle(fixture, 'Whisparr'))).not.toContain('Whisparr is ready.');
+  });
+
+  it('keeps a failed test distinct from availability', async () => {
+    const { fixture } = await renderPage(
+      [
+        buildIntegration({ type: 'STASH' }),
+        buildIntegration({
+          type: 'WHISPARR',
+          status: 'ERROR',
+          baseUrl: 'http://whisparr.local',
+          lastHealthyAt: null,
+          lastErrorAt: '2026-04-01T01:00:00.000Z',
+          lastErrorMessage: 'bad credentials',
+        }),
+        buildIntegration({ type: 'STASHDB', baseUrl: 'http://stashdb.local/graphql' }),
+      ],
+      {
+        setupComplete: false,
+        required: { stash: true, catalog: true, whisparr: false },
+        catalogProvider: 'STASHDB',
+      },
+    );
+
+    expect(providerFacts(panelByTitle(fixture, 'Whisparr'))).toEqual([
+      'Enabled Yes',
+      'Tested Failed',
+      'Available No (test failed)',
+    ]);
+  });
+
+  it('marks a provider disabled after a successful test instead of calling it ready', async () => {
+    const initial = [
+      buildIntegration({ type: 'STASH' }),
+      buildIntegration({ type: 'WHISPARR', enabled: false }),
+      buildIntegration({ type: 'STASHDB', baseUrl: 'http://stashdb.local/graphql' }),
+    ];
+    const { fixture, component, integrationsService, notifications } = await renderPage(
+      initial,
+      buildSettingsSetupStatus(),
+    );
+
+    const saved = buildIntegration({
+      type: 'WHISPARR',
+      enabled: false,
+      baseUrl: 'http://service.local',
+    });
+    const tested = buildIntegration({ type: 'WHISPARR', enabled: false });
+    integrationsService.updateIntegration.mockReturnValue(of(saved));
+    integrationsService.testIntegration.mockReturnValue(of(tested));
+    integrationsService.getIntegrations.mockReturnValue(of([initial[0], tested, initial[2]]));
+
+    component.saveAndTestIntegration('WHISPARR');
+    await fixture.whenStable();
+    fixture.detectChanges();
+
+    expect(notifications.success).toHaveBeenCalledWith(
+      'Whisparr passed its test but stays disabled. Enable it to make it available.',
+    );
+    expect(notifications.success).not.toHaveBeenCalledWith('Whisparr is ready.');
+    const panel = panelByTitle(fixture, 'Whisparr');
+    expect(providerFacts(panel)).toEqual([
+      'Enabled No',
+      'Tested Passed',
+      'Available No (disabled)',
+    ]);
+    expect(textContent(panel)).toContain('Whisparr passed its test but stays disabled.');
+  });
+
+  it('retries loading integration settings after a failed request', async () => {
+    const { fixture, integrationsService } = await renderPage(
+      buildSettingsIntegrations(),
+      buildSettingsSetupStatus(),
+      ({ integrationsService }) => {
+        integrationsService.getIntegrations.mockReturnValueOnce(
+          throwError(() => new Error('offline')),
+        );
+      },
+    );
+
+    expect(fixture.nativeElement.querySelector('.settings-overview')).toBeNull();
+    const retry = fixture.nativeElement.querySelector(
+      '[data-testid="settings-retry"]',
+    ) as HTMLButtonElement | null;
+    expect(retry).toBeTruthy();
+
+    retry?.click();
+    await fixture.whenStable();
+    fixture.detectChanges();
+
+    expect(integrationsService.getIntegrations).toHaveBeenCalledTimes(2);
+    expect(textContent(overview(fixture))).toContain('3 of 3 required services ready');
   });
 });

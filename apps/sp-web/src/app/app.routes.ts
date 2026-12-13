@@ -27,6 +27,17 @@ import { PerformersPageComponent } from './pages/performers/performers-page.comp
 import { PerformerPageComponent } from './pages/performer/performer-page.component';
 import { StudiosPageComponent } from './pages/studios/studios-page.component';
 import { StudioPageComponent } from './pages/studio/studio-page.component';
+import { discoveryCapabilitiesResolver } from './core/discovery/discovery-capabilities.resolver';
+
+/**
+ * Source/sort/filter rules are fetched once when an authenticated discovery
+ * route is entered. Query-only filter changes reuse the resolved data, while a
+ * fresh entry (including after leaving the page) resolves again.
+ */
+const discoveryCapabilitiesRoute = {
+  resolve: { discoveryCapabilities: discoveryCapabilitiesResolver },
+  runGuardsAndResolvers: 'pathParamsChange',
+} as const;
 
 export const routes: Routes = [
   {
@@ -53,6 +64,7 @@ export const routes: Routes = [
         path: 'home',
         loadComponent: () =>
           import('./pages/home/home-page.component').then((module) => module.HomePageComponent),
+        ...discoveryCapabilitiesRoute,
       },
       {
         path: 'scene/:stashId',
@@ -61,6 +73,7 @@ export const routes: Routes = [
       {
         path: 'scenes',
         component: ScenesPageComponent,
+        ...discoveryCapabilitiesRoute,
       },
       {
         path: 'acquisition',
@@ -73,18 +86,22 @@ export const routes: Routes = [
       {
         path: 'performers',
         component: PerformersPageComponent,
+        ...discoveryCapabilitiesRoute,
       },
       {
         path: 'studios',
         component: StudiosPageComponent,
+        ...discoveryCapabilitiesRoute,
       },
       {
         path: 'performer/:performerId',
         component: PerformerPageComponent,
+        ...discoveryCapabilitiesRoute,
       },
       {
         path: 'studio/:studioId',
         component: StudioPageComponent,
+        ...discoveryCapabilitiesRoute,
       },
       {
         path: 'settings',

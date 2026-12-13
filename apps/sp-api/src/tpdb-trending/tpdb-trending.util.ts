@@ -2,6 +2,7 @@ import type { TpdbTrendingSceneCandidate } from '../providers/tpdb/tpdb.adapter'
 import {
   TPDB_TRENDING_GROWTH_WINDOW_DAYS,
   TPDB_TRENDING_POOL_LIMIT,
+  type TpdbTrendingEvidence,
   type TpdbTrendingSceneRecord,
 } from './tpdb-trending.types';
 
@@ -12,19 +13,25 @@ export function formatUtcDate(date: Date): string {
   return date.toISOString().slice(0, 10);
 }
 
-export function isValidIsoDate(value: string | null | undefined): value is string {
+export function isValidIsoDate(
+  value: string | null | undefined,
+): value is string {
   if (typeof value !== 'string' || !ISO_DATE_RE.test(value)) {
     return false;
   }
   const parsed = new Date(`${value}T00:00:00.000Z`);
-  return !Number.isNaN(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value;
+  return (
+    !Number.isNaN(parsed.getTime()) &&
+    parsed.toISOString().slice(0, 10) === value
+  );
 }
 
 export function subtractUtcDays(dateStr: string, days: number): string {
   if (!isValidIsoDate(dateStr)) {
-    throw new Error(`Invalid UTC date string: ${dateStr}`);
+    throw new Error(`Invalid UTC date string: ${String(dateStr)}`);
   }
-  const timestamp = new Date(`${dateStr}T00:00:00.000Z`).getTime() - days * DAY_MS;
+  const timestamp =
+    new Date(`${dateStr}T00:00:00.000Z`).getTime() - days * DAY_MS;
   return formatUtcDate(new Date(timestamp));
 }
 
@@ -45,6 +52,7 @@ export function computeSevenDayGrowth(
   latestPhashCount: number;
   sevenDayGrowth: number;
   snapshotCount: number;
+  evidence?: TpdbTrendingEvidence;
 } {
   if (snapshots.length === 0) {
     return { latestPhashCount: 0, sevenDayGrowth: 0, snapshotCount: 0 };
@@ -93,10 +101,31 @@ export function computeSevenDayGrowth(
     }
   }
 
+  const observedDays =
+    (Date.parse(latest.snapshotDate) - Date.parse(baseline.snapshotDate)) /
+    DAY_MS;
+  const growth = Math.max(
+    0,
+    latest.phashSubmissions - baseline.phashSubmissions,
+  );
+  const confidence =
+    observedDays === TPDB_TRENDING_GROWTH_WINDOW_DAYS
+      ? 'SEVEN_DAY'
+      : observedDays < TPDB_TRENDING_GROWTH_WINDOW_DAYS
+        ? 'EARLY'
+        : 'GAP';
+
   return {
     latestPhashCount: latest.phashSubmissions,
-    sevenDayGrowth: Math.max(0, latest.phashSubmissions - baseline.phashSubmissions),
+    sevenDayGrowth: growth,
     snapshotCount: sorted.length,
+    evidence: {
+      baselineDate: baseline.snapshotDate,
+      latestObservationDate: latest.snapshotDate,
+      observedDays,
+      growth,
+      confidence,
+    },
   };
 }
 
@@ -286,9 +315,7 @@ export function summarizeTrendingError(
   }
 
   const sanitized = firstLine.replace(/Bearer\s+\S+/gi, 'Bearer [redacted]');
-  return sanitized.length > 180
-    ? `${sanitized.slice(0, 177)}...`
-    : sanitized;
+  return sanitized.length > 180 ? `${sanitized.slice(0, 177)}...` : sanitized;
 }
 
 function compareDescDates(

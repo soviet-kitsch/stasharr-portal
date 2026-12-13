@@ -1,4 +1,14 @@
-import { Component, Input, Output, EventEmitter, OnDestroy, inject, signal } from '@angular/core';
+import {
+  Component,
+  ElementRef,
+  Input,
+  Output,
+  EventEmitter,
+  OnDestroy,
+  ViewChild,
+  inject,
+  signal,
+} from '@angular/core';
 import { DatePipe } from '@angular/common';
 import { HttpClient, HttpParams } from '@angular/common/http';
 import { Dialog } from 'primeng/dialog';
@@ -48,7 +58,12 @@ interface Details {
   hasMoreAttempts: boolean;
   limitations: string[];
   whisparrUrl: string | null;
-  sync: { checkedAt: string | null; error: string | null } | null;
+  sync: {
+    checkedAt: string | null;
+    error: string | null;
+    incomplete?: boolean;
+    retryAt?: string | null;
+  } | null;
 }
 
 interface ActionHistory {
@@ -83,7 +98,10 @@ export class RequestDiagnosticsComponent implements OnDestroy {
   @Input() sceneTitle = '';
   @Input() compact = false;
   @Input() showTrigger = true;
+  /** Read-only inspection: no search, refresh, recovery or mutation controls. */
+  @Input() inspectionOnly = false;
   @Output() changed = new EventEmitter<void>();
+  @ViewChild('dialogHeading') private heading?: ElementRef<HTMLElement>;
   private readonly http = inject(HttpClient);
   protected readonly open = signal(false);
   protected readonly busy = signal(false);
@@ -95,8 +113,12 @@ export class RequestDiagnosticsComponent implements OnDestroy {
   protected readonly recoveryBusy = signal(false);
   protected readonly allActivity = signal(false);
   protected readonly searchExpanded = signal(false);
+  protected reducedMotionOptions?: { disabled: boolean };
   private readonly recoveryKeys = new Map<string, string>();
   private timer?: ReturnType<typeof setInterval>;
+  private focusTimer?: ReturnType<typeof setTimeout>;
+  private initialFocusPending = false;
+  private returnFocus: HTMLElement | null = null;
   private generation = 0;
   private loadGeneration = 0;
   private historyGeneration = 0;
@@ -107,7 +129,12 @@ export class RequestDiagnosticsComponent implements OnDestroy {
       ) ?? false
     );
   }
-  show() {
+  show(trigger?: HTMLElement) {
+    this.returnFocus =
+      trigger ??
+      (typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null);
     this.open.set(true);
     this.data.set(null);
     this.history.set(null);
@@ -115,19 +142,50 @@ export class RequestDiagnosticsComponent implements OnDestroy {
     this.historyError.set('');
     this.allActivity.set(false);
     this.searchExpanded.set(false);
+    const view = (this.returnFocus?.ownerDocument ?? globalThis.document)?.defaultView;
+    this.reducedMotionOptions = view?.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+      ? { disabled: true }
+      : undefined;
+    this.initialFocusPending = true;
     this.generation++;
     this.load();
     if (this.timer) clearInterval(this.timer);
     this.timer = setInterval(() => {
       if (this.open() && !this.busy() && !this.recoveryBusy()) this.load();
     }, 15_000);
+    this.scheduleInspectionStart();
+  }
+  /** Start the reader at the top with the heading focused, whenever the dialog is visible. */
+  protected prepareInspection() {
+    if (!this.open() || !this.initialFocusPending) return;
+    const heading = this.heading?.nativeElement;
+    const content = heading?.closest<HTMLElement>('.p-dialog-content');
+    if (!heading?.isConnected || !content) return;
+    this.initialFocusPending = false;
+    content.scrollTop = 0;
+    heading.focus({ preventScroll: true });
+  }
+  private scheduleInspectionStart() {
+    if (this.focusTimer) clearTimeout(this.focusTimer);
+    this.focusTimer = setTimeout(() => this.prepareInspection(), 0);
+  }
+  private restoreTriggerFocus() {
+    const target = this.returnFocus;
+    this.returnFocus = null;
+    if (!target?.isConnected) return;
+    setTimeout(() => {
+      if (!this.open() && target.isConnected) target.focus({ preventScroll: true });
+    }, 0);
   }
   protected visibility(visible: boolean) {
-    this.open.set(visible);
-    if (!visible) {
-      this.generation++;
-      clearInterval(this.timer);
+    if (visible) {
+      this.open.set(true);
+      return;
     }
+    this.open.set(false);
+    this.generation++;
+    clearInterval(this.timer);
+    this.restoreTriggerFocus();
   }
   private path() {
     return '/api/requests/' + encodeURIComponent(this.sceneId);
@@ -170,7 +228,9 @@ export class RequestDiagnosticsComponent implements OnDestroy {
         if (generation !== this.generation || request !== this.loadGeneration) return;
         this.busy.set(false);
         this.message.set(
-          'Diagnostics could not be loaded. Check the Whisparr connection and retry.',
+          this.inspectionOnly
+            ? 'Diagnostics could not be loaded.'
+            : 'Diagnostics could not be loaded. Check the Whisparr connection and retry.',
         );
       },
     });
@@ -293,6 +353,7 @@ export class RequestDiagnosticsComponent implements OnDestroy {
   }
   protected nextStep() {
     const code = this.data()?.summary?.code;
+    if (this.inspectionOnly && (code === 'UNKNOWN' || code === 'STATUS_UNAVAILABLE')) return '';
     return (
       (
         {
@@ -385,6 +446,7 @@ export class RequestDiagnosticsComponent implements OnDestroy {
                 },
           );
           this.busy.set(false);
+          if (this.message().startsWith('Older history could not')) this.message.set('');
         },
         error: () => {
           if (generation !== this.generation || request !== this.loadGeneration) return;
@@ -393,24 +455,44 @@ export class RequestDiagnosticsComponent implements OnDestroy {
         },
       });
   }
-  protected outcome(a: Attempt) {
-    return a.candidateCount === null
-      ? 'Result count unknown'
-      : `${a.candidateCount} evaluated · ${a.rejectedCount ?? 'Unknown'} rejected`;
+  protected attemptType(mode: string) {
+    switch (mode) {
+      case 'AUTOMATIC':
+        return 'Automatic Whisparr';
+      case 'DIAGNOSTIC':
+        return 'Diagnostic search';
+      default:
+        return 'Search type unknown';
+    }
+  }
+  protected resultCount(attempt: Attempt) {
+    const { candidateCount, rejectedCount, mode } = attempt;
+    if (candidateCount == null) return 'result count unavailable';
+    if (candidateCount === 0) return '0 results';
+    if (mode === 'DIAGNOSTIC') {
+      return `${candidateCount} evaluated · ${rejectedCount == null ? 'rejection count unavailable' : `${rejectedCount} rejected`}`;
+    }
+    return candidateCount === 1 ? '1 result' : `${candidateCount} results`;
   }
   protected attemptState(state: string) {
     return (
       (
         {
           QUEUED: 'Queued',
+          STARTED: 'Running',
           RUNNING: 'Running',
-          COMPLETED: 'Completed',
+          COMPLETED: 'Search completed',
           UNCERTAIN: 'Outcome unconfirmed',
           FAILED: 'Failed',
+          ABORTED: 'Aborted',
+          CANCELLED: 'Cancelled',
           CLOSED: 'Closed',
         } as Record<string, string>
-      )[state] ?? 'Unknown'
+      )[state.toUpperCase()] ?? 'Unknown'
     );
+  }
+  protected rejectionReasons(candidate: NonNullable<Attempt['candidates']>[number]) {
+    return [...new Set(candidate.rejections)];
   }
   protected bytes(value: number | null) {
     return value === null ? 'Size unknown' : (value / 1024 ** 3).toFixed(2) + ' GiB';
@@ -421,5 +503,6 @@ export class RequestDiagnosticsComponent implements OnDestroy {
   ngOnDestroy() {
     this.generation++;
     clearInterval(this.timer);
+    if (this.focusTimer) clearTimeout(this.focusTimer);
   }
 }

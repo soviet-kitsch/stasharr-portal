@@ -6,9 +6,16 @@ import {
   type DiscoverySourceFilter,
 } from '../../core/api/discovery-source';
 import {
+  FeedPaginationPolicy,
+  mergeFeedPage,
+  readFeedPageFailure,
+  unexpectedPageMessage,
+} from '../../core/navigation/feed-pagination';
+import {
   AfterViewInit,
   Component,
   computed,
+  DestroyRef,
   ElementRef,
   OnDestroy,
   OnInit,
@@ -16,9 +23,17 @@ import {
   inject,
   signal,
 } from '@angular/core';
+import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { FormsModule } from '@angular/forms';
 import { ActivatedRoute, Router, RouterLink } from '@angular/router';
-import { Subject, Subscription, debounceTime, distinctUntilChanged, finalize } from 'rxjs';
+import {
+  Subject,
+  Subscription,
+  debounceTime,
+  distinctUntilChanged,
+  finalize,
+  takeUntil,
+} from 'rxjs';
 import { ButtonDirective } from 'primeng/button';
 import { InputText } from 'primeng/inputtext';
 import { Message } from 'primeng/message';
@@ -26,12 +41,29 @@ import { ProgressSpinner } from 'primeng/progressspinner';
 import { Select } from 'primeng/select';
 import { ToggleSwitch } from 'primeng/toggleswitch';
 import { DiscoverService } from '../../core/api/discover.service';
-import { SortDirection, StudioFeedItem, StudioFeedSort } from '../../core/api/discover.types';
+import {
+  SceneFeedTotalKind,
+  SortDirection,
+  StudioFeedItem,
+  StudioFeedSort,
+} from '../../core/api/discover.types';
 import { FeedState, injectFeedStateMemory } from '../../core/navigation/feed-state-memory';
 import {
   StudioFavoriteChange,
   StudioFavoriteComponent,
 } from '../../shared/studio-favorite/studio-favorite.component';
+import {
+  discoverySelectionNotice,
+  discoverySortChoices,
+  discoverySourceChoices,
+  formatTotal,
+  readDiscoverySurface,
+  resolveDiscoverySelection,
+  supportsDiscoverySort,
+  type DiscoveryNotice,
+  type DiscoverySourceOption,
+} from '../performers/discovery-surface';
+import type { DiscoveryCapabilitySource } from '../../core/discovery/discovery-capabilities.types';
 
 @Component({
   selector: 'app-studios-page',
@@ -68,10 +100,18 @@ export class StudiosPageComponent implements OnInit, AfterViewInit, OnDestroy {
   private readonly discoverService = inject(DiscoverService);
   private readonly router = inject(Router);
   private readonly route = inject(ActivatedRoute);
-  private readonly feedMemory = injectFeedStateMemory<FeedState<StudioFeedItem>>(() => ({
+  private readonly destroyRef = inject(DestroyRef);
+  private readonly pagination = new FeedPaginationPolicy();
+  private readonly discovery = readDiscoverySurface(this.route.snapshot?.data);
+  private readonly feedReset = new Subject<void>();
+  private readonly feedMemory = injectFeedStateMemory<
+    FeedState<StudioFeedItem> & { totalKind: SceneFeedTotalKind; limited: boolean }
+  >(() => ({
     items: this.items(),
     page: this.page(),
     total: this.total(),
+    totalKind: this.totalKind(),
+    limited: this.limited(),
     hasMore: this.hasMore(),
   }));
   private readonly nameFilterTerms = new Subject<string>();
@@ -81,8 +121,8 @@ export class StudiosPageComponent implements OnInit, AfterViewInit, OnDestroy {
   private sentinelElement: HTMLDivElement | null = null;
   private sentinelIntersecting = false;
   private feedVersion = 0;
-  private pendingReload = false;
   private hasHydratedFromUrl = false;
+  private destroyed = false;
 
   @ViewChild('loadMoreSentinel')
   set loadMoreSentinel(elementRef: ElementRef<HTMLDivElement> | undefined) {
@@ -106,6 +146,7 @@ export class StudiosPageComponent implements OnInit, AfterViewInit, OnDestroy {
   protected readonly loadingMore = signal(false);
   protected readonly error = signal<string | null>(null);
   protected readonly loadMoreError = signal<string | null>(null);
+  protected readonly loadMorePaused = signal(false);
   protected readonly total = signal(0);
   protected readonly page = signal(0);
   protected readonly hasMore = signal(true);
@@ -118,21 +159,142 @@ export class StudiosPageComponent implements OnInit, AfterViewInit, OnDestroy {
   );
   protected readonly favoritesOnly = signal(false);
   protected studioSourceLabel(item: StudioFeedItem): string {
-    return (item.sources ?? []).map(integrationLabel).join(' ? ');
+    return (item.sources ?? []).map(integrationLabel).join(' · ');
   }
 
   protected readonly sortOptions = StudiosPageComponent.SORT_OPTIONS;
 
   protected readonly selectedSource = signal<DiscoverySourceFilter>('ALL');
-  protected readonly sourceOptions = computed(() =>
-    discoverySourceOptions(this.setupStatusStore.status(), this.selectedSource()),
+  protected readonly capabilities = this.discovery.capabilities;
+  protected readonly capabilityNotice = signal<string | null>(this.discovery.notice);
+  protected readonly selectionNotice = signal<DiscoveryNotice | null>(null);
+  protected readonly feedUnavailable = computed(
+    () =>
+      this.capabilities !== null &&
+      !supportsDiscoverySort(
+        this.capabilities,
+        'STUDIOS',
+        this.selectedSource(),
+        this.selectedSort(),
+      ),
   );
+  protected readonly totalKind = signal<SceneFeedTotalKind>('EXACT');
+  protected readonly limited = signal(false);
+  protected readonly sourceOptions = computed<
+    Array<DiscoverySourceOption | { label: string; value: DiscoverySourceFilter }>
+  >(() => {
+    const capabilityOptions = discoverySourceChoices(this.capabilities, 'STUDIOS');
+    if (capabilityOptions) {
+      return capabilityOptions;
+    }
+    return discoverySourceOptions(this.setupStatusStore.status(), this.selectedSource());
+  });
+
+  protected studioSortOptions() {
+    const capabilityOptions = discoverySortChoices(
+      this.capabilities,
+      'STUDIOS',
+      this.selectedSource() as DiscoveryCapabilitySource,
+      this.sortOptions,
+    );
+    return capabilityOptions ?? this.sortOptions;
+  }
+
+  protected sourceLabel(source: DiscoverySourceFilter = this.selectedSource()): string {
+    const entry = this.capabilities?.sources.find((candidate) => candidate.source === source);
+    if (entry) {
+      return entry.label;
+    }
+    return source === 'ALL' ? 'All Sources' : integrationLabel(source);
+  }
+
+  protected sortLabel(sort: StudioFeedSort = this.selectedSort()): string {
+    return this.studioSortOptions().find((option) => option.value === sort)?.label ?? 'Name';
+  }
+
+  protected totalLabel(): string {
+    return formatTotal(this.total(), this.totalKind());
+  }
+
+  protected defaultSourceValue(): DiscoverySourceFilter {
+    return (this.capabilities?.surfaces.STUDIOS.fallback.source ?? 'ALL') as DiscoverySourceFilter;
+  }
+
+  private resolveFilters(
+    source: DiscoverySourceFilter,
+    sort: StudioFeedSort,
+  ): { source: DiscoverySourceFilter; sort: StudioFeedSort } {
+    const resolution = resolveDiscoverySelection(
+      this.capabilities,
+      'STUDIOS',
+      { source: source as DiscoveryCapabilitySource, sort },
+      { source: 'ALL', sort: StudiosPageComponent.DEFAULT_SORT },
+      this.sortOptions,
+    );
+    const effective = {
+      source: resolution.source as DiscoverySourceFilter,
+      sort: resolution.sort as StudioFeedSort,
+    };
+    this.selectionNotice.set(
+      resolution.unavailable
+        ? {
+            message:
+              resolution.reason ??
+              'No configured source supports this studio list. Enable a source in Settings.',
+            actionLabel: null,
+            actionQueryParams: null,
+          }
+        : discoverySelectionNotice(
+            resolution,
+            (entry) => this.sourceLabel(entry as DiscoverySourceFilter),
+            (entry) => this.sortLabel(entry as StudioFeedSort),
+            {
+              source: effective.source === 'ALL' ? null : effective.source,
+              sort: effective.sort === StudiosPageComponent.DEFAULT_SORT ? null : effective.sort,
+              dir: null,
+            },
+          ),
+    );
+    return effective;
+  }
+
+  protected removeSourceFilter(): void {
+    this.onSourceChanged('ALL');
+  }
+
+  protected removeSortFilter(): void {
+    if (
+      this.selectedSort() === StudiosPageComponent.DEFAULT_SORT &&
+      this.selectedDirection() !== StudiosPageComponent.DEFAULT_DIRECTION
+    ) {
+      this.onDirectionChanged(StudiosPageComponent.DEFAULT_DIRECTION);
+      return;
+    }
+    this.onSortChanged(StudiosPageComponent.DEFAULT_SORT);
+  }
+
+  protected removeFavoritesFilter(): void {
+    this.onFavoritesOnlyChanged(false);
+  }
+
+  protected removeNameFilter(): void {
+    this.onNameFilterChanged('');
+  }
 
   protected onSourceChanged(value: string): void {
     const source = readSourceFilter(value);
-    if (source === this.selectedSource()) return;
-    this.selectedSource.set(source);
-    this.syncUrlWithCurrentFilters(false);
+    const requested = { source: source, sort: this.selectedSort() };
+    const effective = this.resolveFilters(requested.source, requested.sort);
+    if (
+      source === this.selectedSource() &&
+      effective.source === this.selectedSource() &&
+      effective.sort === this.selectedSort()
+    ) {
+      return;
+    }
+    this.selectedSource.set(effective.source);
+    this.selectedSort.set(effective.sort);
+    this.syncUrlWithCurrentFilters(false, this.capabilities ? requested : effective);
     this.resetFeedAndReload();
   }
 
@@ -146,6 +308,9 @@ export class StudiosPageComponent implements OnInit, AfterViewInit, OnDestroy {
   }
 
   ngOnDestroy(): void {
+    this.destroyed = true;
+    this.feedReset.next();
+    this.feedReset.complete();
     if (this.observer && this.sentinelElement) {
       this.observer.unobserve(this.sentinelElement);
     }
@@ -159,20 +324,32 @@ export class StudiosPageComponent implements OnInit, AfterViewInit, OnDestroy {
   }
 
   protected retryInitialLoad(): void {
-    if (this.inFlight()) {
+    if (this.inFlight() || !this.pagination.canRequestExplicitly()) {
       return;
     }
 
+    this.pagination.beginExplicitRequest();
     this.error.set(null);
     this.loadNextPage();
   }
 
   protected retryLoadMore(): void {
-    if (this.inFlight() || !this.hasMore()) {
+    if (this.inFlight() || !this.hasMore() || !this.pagination.canRequestExplicitly()) {
       return;
     }
 
+    this.pagination.beginExplicitRequest();
     this.loadMoreError.set(null);
+    this.loadNextPage();
+  }
+
+  protected continueLoadMore(): void {
+    if (this.inFlight() || !this.hasMore() || !this.pagination.canRequestExplicitly()) {
+      return;
+    }
+
+    this.pagination.beginExplicitRequest();
+    this.loadMorePaused.set(false);
     this.loadNextPage();
   }
 
@@ -183,15 +360,19 @@ export class StudiosPageComponent implements OnInit, AfterViewInit, OnDestroy {
   }
 
   protected onSortChanged(nextValue: string): void {
-    if (nextValue === 'NAME' || nextValue === 'CREATED_AT' || nextValue === 'UPDATED_AT') {
-      if (this.selectedSort() === nextValue) {
-        return;
-      }
-
-      this.selectedSort.set(nextValue);
-      this.syncUrlWithCurrentFilters(false);
-      this.resetFeedAndReload();
+    if (!StudiosPageComponent.SORT_OPTIONS.some((option) => option.value === nextValue)) {
+      return;
     }
+    const sort = nextValue as StudioFeedSort;
+    const effective = this.resolveFilters(this.selectedSource(), sort);
+    if (effective.source === this.selectedSource() && effective.sort === this.selectedSort()) {
+      return;
+    }
+
+    this.selectedSource.set(effective.source);
+    this.selectedSort.set(effective.sort);
+    this.syncUrlWithCurrentFilters(false);
+    this.resetFeedAndReload();
   }
 
   protected onDirectionChanged(nextValue: string): void {
@@ -267,13 +448,14 @@ export class StudiosPageComponent implements OnInit, AfterViewInit, OnDestroy {
   }
 
   private loadNextPage(): void {
-    if (this.inFlight() || !this.hasMore()) {
+    if (this.destroyed || this.feedUnavailable() || this.inFlight() || !this.hasMore()) {
       return;
     }
 
     const nextPage = this.page() + 1;
     const isInitialPage = nextPage === 1;
     const requestVersion = this.feedVersion;
+    let pageHandled = false;
     this.inFlight.set(true);
 
     if (isInitialPage) {
@@ -293,14 +475,16 @@ export class StudiosPageComponent implements OnInit, AfterViewInit, OnDestroy {
         source: this.selectedSource(),
       })
       .pipe(
+        takeUntil(this.feedReset),
+        takeUntilDestroyed(this.destroyRef),
         finalize(() => {
+          if (this.destroyed) {
+            return;
+          }
+
           this.inFlight.set(false);
 
           if (requestVersion !== this.feedVersion) {
-            if (this.pendingReload) {
-              this.pendingReload = false;
-              this.loadNextPage();
-            }
             return;
           }
 
@@ -310,7 +494,23 @@ export class StudiosPageComponent implements OnInit, AfterViewInit, OnDestroy {
             this.loadingMore.set(false);
           }
 
-          if (this.sentinelIntersecting && this.hasMore()) {
+          if (!pageHandled) {
+            const failure = {
+              message: 'The feed finished without returning a page.',
+              retryAfterMs: null,
+              kind: 'unknown' as const,
+            };
+            this.pagination.recordFailure(failure);
+            this.loadMorePaused.set(false);
+            if (isInitialPage) {
+              this.error.set(failure.message);
+            } else {
+              this.loadMoreError.set(failure.message);
+            }
+            return;
+          }
+
+          if (this.sentinelIntersecting && this.hasMore() && this.pagination.canAutoAdvance()) {
             this.loadNextPage();
           }
         }),
@@ -321,22 +521,61 @@ export class StudiosPageComponent implements OnInit, AfterViewInit, OnDestroy {
             return;
           }
 
+          pageHandled = true;
+          const merged = mergeFeedPage({
+            currentItems: this.items(),
+            responseItems: response.items,
+            currentPage: this.page(),
+            requestedPage: nextPage,
+            responsePage: response.page,
+            responseHasMore: response.hasMore,
+          });
+
+          this.pagination.recordPage({
+            requestedPage: nextPage,
+            page: merged.page,
+            newItemCount: merged.newItemCount,
+            hasMore: merged.hasMore,
+          });
+
+          if (!merged.accepted) {
+            this.loadMorePaused.set(false);
+            const message = unexpectedPageMessage(nextPage, response.page);
+            if (isInitialPage) {
+              this.error.set(message);
+            } else {
+              this.loadMoreError.set(message);
+            }
+            return;
+          }
+
           this.total.set(response.total);
-          this.page.set(response.page);
-          this.hasMore.set(response.hasMore);
-          this.items.update((current) =>
-            isInitialPage ? response.items : [...current, ...response.items],
-          );
+          this.totalKind.set(response.totalKind ?? 'EXACT');
+          this.limited.update((previous) => previous || response.limited === true);
+          this.page.set(merged.page);
+          this.hasMore.set(merged.hasMore);
+          this.items.set(merged.items);
+          this.loadMorePaused.set(merged.stalled);
         },
-        error: () => {
+        error: (error) => {
           if (requestVersion !== this.feedVersion) {
             return;
           }
 
+          pageHandled = true;
+          const failure = readFeedPageFailure(
+            error,
+            isInitialPage
+              ? 'Failed to load studios feed from the API.'
+              : 'Failed to load more studios.',
+          );
+          this.pagination.recordFailure(failure);
+          this.loadMorePaused.set(false);
+
           if (isInitialPage) {
-            this.error.set('Failed to load studios feed from the API.');
+            this.error.set(failure.message);
           } else {
-            this.loadMoreError.set('Failed to load more studios.');
+            this.loadMoreError.set(failure.message);
           }
         },
       });
@@ -404,10 +643,11 @@ export class StudiosPageComponent implements OnInit, AfterViewInit, OnDestroy {
     direction: SortDirection;
     favoritesOnly: boolean;
   }): boolean {
+    const effective = this.resolveFilters(state.source, state.sort);
     const changed =
-      this.selectedSource() !== state.source ||
+      this.selectedSource() !== effective.source ||
       this.nameFilter() !== state.name ||
-      this.selectedSort() !== state.sort ||
+      this.selectedSort() !== effective.sort ||
       this.selectedDirection() !== state.direction ||
       this.favoritesOnly() !== state.favoritesOnly;
 
@@ -416,19 +656,25 @@ export class StudiosPageComponent implements OnInit, AfterViewInit, OnDestroy {
     }
 
     this.nameFilter.set(state.name);
-    this.selectedSource.set(state.source);
-    this.selectedSort.set(state.sort);
+    this.selectedSource.set(effective.source);
+    this.selectedSort.set(effective.sort);
     this.selectedDirection.set(state.direction);
     this.favoritesOnly.set(state.favoritesOnly);
     return true;
   }
 
-  private syncUrlWithCurrentFilters(replaceUrl: boolean): void {
+  private syncUrlWithCurrentFilters(
+    replaceUrl: boolean,
+    selection: { source: DiscoverySourceFilter; sort: StudioFeedSort } = {
+      source: this.selectedSource(),
+      sort: this.selectedSort(),
+    },
+  ): void {
     const normalizedName = this.nameFilter().trim();
     const next = {
-      source: this.selectedSource() === 'ALL' ? null : this.selectedSource(),
+      source: selection.source === 'ALL' ? null : selection.source,
       q: normalizedName.length > 0 ? normalizedName : null,
-      sort: this.selectedSort() === StudiosPageComponent.DEFAULT_SORT ? null : this.selectedSort(),
+      sort: selection.sort === StudiosPageComponent.DEFAULT_SORT ? null : selection.sort,
       dir:
         this.selectedDirection() === StudiosPageComponent.DEFAULT_DIRECTION
           ? null
@@ -456,33 +702,41 @@ export class StudiosPageComponent implements OnInit, AfterViewInit, OnDestroy {
   }
 
   private restoreSavedFeed(): boolean {
+    if (this.feedUnavailable()) return false;
     const saved = this.feedMemory.restore();
     if (!saved) {
       return false;
     }
 
     this.feedVersion += 1;
+    this.pagination.reset();
     this.items.set([...saved.items]);
     this.page.set(saved.page);
     this.total.set(saved.total);
+    this.totalKind.set(saved.totalKind ?? 'EXACT');
+    this.limited.set(saved.limited ?? false);
     this.hasMore.set(saved.hasMore);
+    this.loadMorePaused.set(false);
     return true;
   }
 
   private resetFeedAndReload(): void {
     this.feedVersion += 1;
-    this.pendingReload = false;
+    this.pagination.reset();
+    this.feedReset.next();
     this.page.set(0);
     this.total.set(0);
+    this.totalKind.set('EXACT');
+    this.limited.set(false);
     this.hasMore.set(true);
     this.items.set([]);
     this.loading.set(false);
     this.loadingMore.set(false);
     this.error.set(null);
     this.loadMoreError.set(null);
+    this.loadMorePaused.set(false);
 
-    if (this.inFlight()) {
-      this.pendingReload = true;
+    if (this.destroyed) {
       return;
     }
 
@@ -511,7 +765,7 @@ export class StudiosPageComponent implements OnInit, AfterViewInit, OnDestroy {
             return;
           }
 
-          if (this.inFlight() || !this.hasMore()) {
+          if (this.inFlight() || !this.hasMore() || !this.pagination.canAutoAdvance()) {
             return;
           }
 

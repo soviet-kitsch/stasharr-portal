@@ -4,6 +4,11 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { TpdbAdapter, TpdbRateLimitError } from './tpdb.adapter';
+import { getTpdbFilteredScenes } from '../../discover/tpdb-filtered-scenes';
+import {
+  createFakeTransport,
+  jsonResponse,
+} from '../../../test/evaluation/fake-transport';
 
 describe('TpdbAdapter', () => {
   let adapter: TpdbAdapter;
@@ -12,6 +17,7 @@ describe('TpdbAdapter', () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
+    fetchMock.mockReset();
     global.fetch = fetchMock as unknown as typeof fetch;
     adapter = new TpdbAdapter();
   });
@@ -504,5 +510,1088 @@ describe('TpdbAdapter', () => {
     const err4 = await call().catch((e: unknown) => e);
     expect(err4).toBeInstanceOf(TpdbRateLimitError);
     expect((err4 as TpdbRateLimitError).retryAfterMs).toBeNull();
+  });
+
+  it('keeps a valid exact 25-row TPDB page in native order', async () => {
+    const rows = Array.from({ length: 25 }, (_, index) => ({
+      id: `tpdb-${index + 1}`,
+      title: `TPDB Scene ${index + 1}`,
+    }));
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: () => Promise.resolve({ meta: { total: 120 }, data: rows }),
+    } as Response);
+
+    const result = await adapter.getScenesBySort({
+      baseUrl: 'http://tpdb.local',
+      apiKey: 'tok',
+      page: 1,
+      perPage: 25,
+      sort: 'DATE',
+      direction: 'DESC',
+    });
+
+    expect(fetchMock.mock.calls[0][0]).toBe(
+      'http://tpdb.local/scenes?page=1&per_page=25&sort=-date',
+    );
+    expect(result.total).toBe(120);
+    expect(result.scenes.map((scene) => scene.id)).toEqual(
+      rows.map((row) => row.id),
+    );
+    expect(result).not.toHaveProperty('totalKnown');
+    expect(result).not.toHaveProperty('incomplete');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the established shape for a valid empty TPDB page', async () => {
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: () => Promise.resolve({ meta: { total: 0 }, data: [] }),
+    } as Response);
+
+    const result = await adapter.getScenesBySort({
+      baseUrl: 'http://tpdb.local',
+      apiKey: 'tok',
+      page: 1,
+      perPage: 25,
+      sort: 'DATE',
+      direction: 'DESC',
+    });
+
+    expect(result).toEqual({ total: 0, scenes: [] });
+    expect(result).not.toHaveProperty('totalKnown');
+    expect(result).not.toHaveProperty('incomplete');
+  });
+
+  it('marks totalKnown false when TPDB meta.total is absent or invalid', async () => {
+    fetchMock
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: () => Promise.resolve({ data: [{ id: 'tpdb-1', title: 'One' }] }),
+      } as Response)
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: () =>
+          Promise.resolve({
+            meta: { total: '9' },
+            data: [{ id: 'tpdb-2', title: 'Two' }],
+          }),
+      } as Response);
+
+    const result = await adapter.getScenesBySort({
+      baseUrl: 'http://tpdb.local',
+      apiKey: 'tok',
+      page: 1,
+      perPage: 25,
+      sort: 'DATE',
+      direction: 'DESC',
+    });
+    expect(result).toEqual({
+      total: 1,
+      scenes: [expect.objectContaining({ id: 'tpdb-1' })],
+      totalKnown: false,
+    });
+    expect(result).not.toHaveProperty('incomplete');
+
+    const invalid = await adapter.getScenesBySort({
+      baseUrl: 'http://tpdb.local',
+      apiKey: 'tok',
+      page: 1,
+      perPage: 25,
+      sort: 'DATE',
+      direction: 'DESC',
+    });
+    expect(invalid.total).toBe(1);
+    expect(invalid).toHaveProperty('totalKnown', false);
+    expect(invalid.scenes.map((scene) => scene.id)).toEqual(['tpdb-2']);
+  });
+
+  it('flags missing or malformed TPDB scene collections instead of a successful empty feed', async () => {
+    fetchMock
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: () => Promise.resolve({ meta: { total: 7 } }),
+      } as Response)
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: () => Promise.resolve({ meta: { total: 7 }, data: null }),
+      } as Response);
+
+    const config = {
+      baseUrl: 'http://tpdb.local',
+      apiKey: 'tok',
+      page: 1,
+      perPage: 25,
+      sort: 'DATE' as const,
+      direction: 'DESC' as const,
+    };
+
+    const missing = await adapter.getScenesBySort(config);
+    expect(missing).toEqual({ total: 7, scenes: [], incomplete: true });
+    expect(missing).not.toHaveProperty('totalKnown');
+
+    const nullData = await adapter.getScenesBySort(config);
+    expect(nullData).toEqual({
+      total: 7,
+      scenes: [],
+      incomplete: true,
+    });
+  });
+
+  it('flags TPDB rows lost to invalid normalization and count contradictions', async () => {
+    fetchMock
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: () =>
+          Promise.resolve({
+            meta: { total: 3 },
+            data: [
+              { id: 'tpdb-1', title: 'One' },
+              { id: 'tpdb-2' },
+              { title: 'Three' },
+            ],
+          }),
+      } as Response)
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: () =>
+          Promise.resolve({
+            meta: { total: 1 },
+            data: [
+              { id: 'tpdb-4', title: 'Four' },
+              { id: 'tpdb-5', title: 'Five' },
+            ],
+          }),
+      } as Response)
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: () => Promise.resolve({ meta: { total: 5 }, data: [] }),
+      } as Response);
+
+    const config = {
+      baseUrl: 'http://tpdb.local',
+      apiKey: 'tok',
+      page: 1,
+      perPage: 25,
+      sort: 'DATE' as const,
+      direction: 'DESC' as const,
+    };
+
+    const partial = await adapter.getScenesBySort(config);
+    expect(partial.total).toBe(3);
+    expect(partial.scenes.map((scene) => scene.id)).toEqual(['tpdb-1']);
+    expect(partial).toHaveProperty('incomplete', true);
+
+    const contradicting = await adapter.getScenesBySort(config);
+    expect(contradicting.total).toBe(1);
+    expect(contradicting.scenes.map((scene) => scene.id)).toEqual([
+      'tpdb-4',
+      'tpdb-5',
+    ]);
+    expect(contradicting).toHaveProperty('incomplete', true);
+
+    const emptyAgainstCount = await adapter.getScenesBySort(config);
+    expect(emptyAgainstCount.total).toBe(5);
+    expect(emptyAgainstCount).toHaveProperty('incomplete', true);
+  });
+
+  it('marks the thrown TPDB error timedOut when the request aborts on timeout', async () => {
+    fetchMock.mockRejectedValueOnce(
+      Object.assign(new Error('The operation was aborted'), {
+        name: 'AbortError',
+      }),
+    );
+
+    const error = await adapter
+      .getScenesBySort({
+        baseUrl: 'http://tpdb.local',
+        apiKey: 'tok',
+        page: 1,
+        perPage: 25,
+        sort: 'DATE',
+        direction: 'DESC',
+      })
+      .catch((failure: unknown) => failure);
+
+    expect(error).toBeInstanceOf(BadGatewayException);
+    expect((error as { timedOut?: boolean }).timedOut).toBe(true);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('recovers from a TPDB 429 without extra requests', async () => {
+    fetchMock
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 429,
+        headers: new Headers({ 'Retry-After': '5' }),
+        json: () => Promise.resolve({}),
+      } as Response)
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: () =>
+          Promise.resolve({
+            meta: { total: 1 },
+            data: [{ id: 'tpdb-recovered', title: 'Recovered' }],
+          }),
+      } as Response);
+
+    const config = {
+      baseUrl: 'http://tpdb.local',
+      apiKey: 'tok',
+      page: 1,
+      perPage: 25,
+      sort: 'DATE' as const,
+      direction: 'DESC' as const,
+    };
+
+    const limited = await adapter
+      .getScenesBySort(config)
+      .catch((error: unknown) => error);
+    expect(limited).toBeInstanceOf(TpdbRateLimitError);
+    expect((limited as TpdbRateLimitError).retryAfterMs).toBe(5_000);
+
+    const recovered = await adapter.getScenesBySort(config);
+    expect(recovered.total).toBe(1);
+    expect(recovered.scenes.map((scene) => scene.id)).toEqual([
+      'tpdb-recovered',
+    ]);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('rejects TPDB rows whose pagination metadata contradicts the request', async () => {
+    const rows = Array.from({ length: 24 }, (_, index) => ({
+      id: `tpdb-page-${index + 1}`,
+      title: `TPDB Page Scene ${index + 1}`,
+    }));
+    fetchMock
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: () =>
+          Promise.resolve({
+            meta: { total: 120, current_page: 3, per_page: 24 },
+            data: rows,
+          }),
+      } as Response)
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: () =>
+          Promise.resolve({
+            meta: { total: 120, current_page: '2', per_page: 25 },
+            data: rows,
+          }),
+      } as Response)
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: () =>
+          Promise.resolve({
+            meta: { total: 120, current_page: '2', per_page: '24' },
+            data: rows,
+          }),
+      } as Response)
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: () =>
+          Promise.resolve({
+            meta: { total: 48, current_page: '1', per_page: '25' },
+            data: rows,
+          }),
+      } as Response);
+
+    const config = {
+      baseUrl: 'http://tpdb.local',
+      apiKey: 'tok',
+      page: 2,
+      perPage: 24,
+      sort: 'DATE' as const,
+      direction: 'DESC' as const,
+    };
+
+    const wrongPage = await adapter.getScenesBySort(config);
+    expect(fetchMock.mock.calls[0]?.[0]).toBe(
+      'http://tpdb.local/scenes?page=2&per_page=24&sort=-date',
+    );
+    expect(wrongPage.total).toBe(120);
+    expect(wrongPage.scenes).toEqual([]);
+    expect(wrongPage).toHaveProperty('incomplete', true);
+
+    const wrongPerPage = await adapter.getScenesBySort(config);
+    expect(wrongPerPage.scenes).toEqual([]);
+    expect(wrongPerPage).toHaveProperty('incomplete', true);
+
+    const matchingStrings = await adapter.getScenesBySort(config);
+    expect(matchingStrings.scenes.map((scene) => scene.id)).toEqual(
+      rows.map((row) => row.id),
+    );
+    expect(matchingStrings).not.toHaveProperty('incomplete');
+
+    const clamped = await adapter.getScenesBySort({
+      ...config,
+      page: 1,
+      perPage: 48,
+    });
+    expect(fetchMock.mock.calls[3]?.[0]).toBe(
+      'http://tpdb.local/scenes?page=1&per_page=25&sort=-date',
+    );
+    expect(clamped.scenes).toHaveLength(24);
+    expect(clamped).not.toHaveProperty('incomplete');
+  });
+
+  it('flags impossible TPDB offsets, terminal overlap and empty mid-pages', async () => {
+    const makeRows = (rowCount: number) =>
+      Array.from({ length: rowCount }, (_, index) => ({
+        id: `tpdb-offset-${index + 1}`,
+        title: `Offset Scene ${index + 1}`,
+      }));
+    fetchMock
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: () =>
+          Promise.resolve({ meta: { total: 25 }, data: makeRows(10) }),
+      } as Response)
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: () => Promise.resolve({ meta: { total: 30 }, data: makeRows(2) }),
+      } as Response)
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: () => Promise.resolve({ meta: { total: 72 }, data: [] }),
+      } as Response)
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: () => Promise.resolve({ meta: { total: 72 }, data: [] }),
+      } as Response);
+
+    const baseConfig = {
+      baseUrl: 'http://tpdb.local',
+      apiKey: 'tok',
+      page: 2,
+      perPage: 24,
+      sort: 'DATE' as const,
+      direction: 'DESC' as const,
+    };
+
+    const overlap = await adapter.getScenesBySort(baseConfig);
+    expect(overlap.scenes).toHaveLength(10);
+    expect(overlap).toHaveProperty('incomplete', true);
+
+    const impossible = await adapter.getScenesBySort({
+      ...baseConfig,
+      page: 3,
+    });
+    expect(impossible.scenes).toHaveLength(2);
+    expect(impossible).toHaveProperty('incomplete', true);
+
+    const emptyMidPage = await adapter.getScenesBySort(baseConfig);
+    expect(emptyMidPage.total).toBe(72);
+    expect(emptyMidPage).toHaveProperty('incomplete', true);
+
+    const genuineTerminal = await adapter.getScenesBySort({
+      ...baseConfig,
+      page: 4,
+    });
+    expect(genuineTerminal).toEqual({ total: 72, scenes: [] });
+  });
+
+  it('carries incomplete and unknown totals through TPDB multi-performer merges', async () => {
+    const firstList = Array.from({ length: 25 }, (_, index) => ({
+      id: `tpdb-multi-${index + 1}`,
+      title: `Multi Scene ${index + 1}`,
+    }));
+    const secondList = Array.from({ length: 25 }, (_, index) => ({
+      id: `tpdb-multi-${index + 16}`,
+      title: `Multi Scene ${index + 16}`,
+    }));
+    const pagePayload = (data: Array<{ id: string; title: string }>) => ({
+      ok: true,
+      status: 200,
+      json: () =>
+        Promise.resolve({
+          meta: { total: 100, current_page: 1, per_page: 25 },
+          data,
+        }),
+    });
+    fetchMock
+      .mockResolvedValueOnce(pagePayload(firstList) as Response)
+      .mockResolvedValueOnce(pagePayload(secondList) as Response)
+      .mockResolvedValueOnce(pagePayload(firstList) as Response)
+      .mockResolvedValueOnce(pagePayload(secondList) as Response)
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: () =>
+          Promise.resolve({
+            meta: { current_page: 1, per_page: 25 },
+            data: [{ id: 'tpdb-unknown-1', title: 'Unknown 1' }],
+          }),
+      } as Response)
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: () =>
+          Promise.resolve({
+            meta: { current_page: 1, per_page: 25 },
+            data: [{ id: 'tpdb-unknown-2', title: 'Unknown 2' }],
+          }),
+      } as Response);
+
+    const config = {
+      baseUrl: 'http://tpdb.local',
+      apiKey: 'tok',
+      page: 1,
+      perPage: 25,
+      sort: 'DATE' as const,
+      direction: 'DESC' as const,
+      performerIds: ['101', '102'],
+    };
+
+    const merged = await adapter.getScenesBySort(config);
+    expect(fetchMock.mock.calls[0]?.[0]).toBe(
+      'http://tpdb.local/scenes?page=1&per_page=25&sort=-date&performer_id=101',
+    );
+    expect(fetchMock.mock.calls[1]?.[0]).toBe(
+      'http://tpdb.local/scenes?page=1&per_page=25&sort=-date&performer_id=102',
+    );
+    expect(merged.total).toBe(40);
+    expect(merged.scenes).toHaveLength(25);
+    expect(merged).toHaveProperty('incomplete', true);
+    expect(merged).toHaveProperty('totalKnown', false);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    const intersected = await adapter.getScenesBySort({
+      ...config,
+      performerMode: 'AND' as const,
+    });
+    expect(intersected.total).toBe(10);
+    expect(intersected.scenes).toHaveLength(10);
+    expect(intersected).toHaveProperty('incomplete', true);
+    expect(intersected).toHaveProperty('totalKnown', false);
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+
+    const unknownTotal = await adapter.getScenesBySort(config);
+    expect(unknownTotal.total).toBe(2);
+    expect(unknownTotal).toHaveProperty('totalKnown', false);
+    expect(fetchMock).toHaveBeenCalledTimes(6);
+  });
+
+  it('preserves a TPDB Retry-After beyond two minutes and recovers', async () => {
+    const httpDate = new Date(Date.now() + 300_000).toUTCString();
+    fetchMock
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 429,
+        headers: new Headers({ 'Retry-After': '300' }),
+        json: () => Promise.resolve({}),
+      } as Response)
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 429,
+        headers: new Headers({ 'Retry-After': httpDate }),
+        json: () => Promise.resolve({}),
+      } as Response)
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: () =>
+          Promise.resolve({
+            meta: { total: 1 },
+            data: [{ id: 'tpdb-long-wait', title: 'Long Wait' }],
+          }),
+      } as Response);
+
+    const config = {
+      baseUrl: 'http://tpdb.local',
+      apiKey: 'tok',
+      page: 1,
+      perPage: 25,
+      sort: 'DATE' as const,
+      direction: 'DESC' as const,
+    };
+
+    const seconds = await adapter
+      .getScenesBySort(config)
+      .catch((error: unknown) => error);
+    expect(seconds).toBeInstanceOf(TpdbRateLimitError);
+    expect((seconds as TpdbRateLimitError).retryAfterMs).toBe(300_000);
+
+    const dated = await adapter
+      .getScenesBySort(config)
+      .catch((error: unknown) => error);
+    expect(dated).toBeInstanceOf(TpdbRateLimitError);
+    const dateDelay = (dated as TpdbRateLimitError).retryAfterMs;
+    expect(dateDelay).toBeGreaterThanOrEqual(295_000);
+    expect(dateDelay).toBeLessThanOrEqual(305_000);
+
+    const recovered = await adapter.getScenesBySort(config);
+    expect(recovered.scenes.map((scene) => scene.id)).toEqual([
+      'tpdb-long-wait',
+    ]);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  it('treats an unsafe TPDB total as unknown', async () => {
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: () =>
+        Promise.resolve({
+          meta: { total: 9_007_199_254_740_992 },
+          data: [{ id: 'tpdb-unsafe', title: 'Unsafe Total' }],
+        }),
+    } as Response);
+
+    const result = await adapter.getScenesBySort({
+      baseUrl: 'http://tpdb.local',
+      apiKey: 'tok',
+      page: 1,
+      perPage: 25,
+      sort: 'DATE',
+      direction: 'DESC',
+    });
+
+    expect(result.total).toBe(1);
+    expect(result).toHaveProperty('totalKnown', false);
+    expect(result.scenes.map((scene) => scene.id)).toEqual(['tpdb-unsafe']);
+  });
+
+  it('flags an absent TPDB performer count and scene count honestly', async () => {
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: () =>
+        Promise.resolve({
+          data: [{ id: 'perf-1', name: 'Unknown Count' }],
+        }),
+    } as Response);
+
+    const result = await adapter.getPerformersFeed({
+      baseUrl: 'http://tpdb.local',
+      apiKey: 'tok',
+      page: 1,
+      perPage: 24,
+    });
+
+    expect(result.total).toBe(1);
+    expect(result).toHaveProperty('totalKind', 'UNKNOWN');
+    expect(result.performers[0]).toMatchObject({
+      id: 'perf-1',
+      sceneCount: 0,
+      sceneCountKnown: false,
+    });
+  });
+
+  it('orders TPDB /sites by advertised NAME on a bounded pool before slicing', async () => {
+    fetchMock
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: () =>
+          Promise.resolve({
+            data: [
+              { id: 2, name: 'Zulu Site' },
+              { id: 1, name: 'Alpha Site' },
+            ],
+            meta: { total: 2, current_page: 1, per_page: 25 },
+          }),
+      } as Response)
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: () =>
+          Promise.resolve({
+            data: [
+              { id: 2, name: 'Zulu Site' },
+              { id: 1, name: 'Alpha Site' },
+            ],
+            meta: { total: 2, current_page: 1, per_page: 25 },
+          }),
+      } as Response);
+
+    const ascending = await adapter.getStudiosFeed({
+      baseUrl: 'http://tpdb.local',
+      apiKey: 'tok',
+      page: 1,
+      perPage: 2,
+      sort: 'NAME',
+      direction: 'ASC',
+    });
+    expect(fetchMock.mock.calls[0]?.[0]).toBe(
+      'http://tpdb.local/sites?page=1&per_page=25',
+    );
+    expect(ascending.studios.map((studio) => studio.id)).toEqual(['1', '2']);
+    expect(ascending.total).toBe(2);
+    expect(ascending).not.toHaveProperty('limited');
+
+    const descending = await adapter.getStudiosFeed({
+      baseUrl: 'http://tpdb.local',
+      apiKey: 'tok',
+      page: 1,
+      perPage: 2,
+      sort: 'NAME',
+      direction: 'DESC',
+    });
+    expect(descending.studios.map((studio) => studio.id)).toEqual(['2', '1']);
+  });
+
+  it('returns honest partial flags when the TPDB /sites NAME pool is capped', async () => {
+    const sites = Array.from({ length: 100 }, (_, index) => ({
+      id: index + 1,
+      name: `Site ${String(index + 1).padStart(3, '0')}`,
+    }));
+    fetchMock
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: () =>
+          Promise.resolve({
+            data: sites,
+            meta: { total: 250, current_page: 1, per_page: 100 },
+          }),
+      } as Response)
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: () =>
+          Promise.resolve({
+            data: sites.map((site) => ({
+              ...site,
+              id: site.id + 100,
+              name: site.name.replace('Site', 'Later'),
+            })),
+            meta: { total: 250, current_page: 2, per_page: 100 },
+          }),
+      } as Response);
+
+    const result = await adapter.getStudiosFeed({
+      baseUrl: 'http://tpdb.local',
+      apiKey: 'tok',
+      page: 1,
+      perPage: 24,
+      sort: 'NAME',
+      direction: 'ASC',
+    });
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(result.total).toBe(250);
+    expect(result.limited).toBe(true);
+    expect(result.totalKind).toBe('ESTIMATED');
+    expect(result.studios).toHaveLength(24);
+    expect(result.studios[0].name).toBe('Later 001');
+  });
+
+  it('stops sorted TPDB /sites paging when a page repeats known ids', async () => {
+    const sites = Array.from({ length: 25 }, (_, index) => ({
+      id: index + 1,
+      name: `Site ${String(index + 1).padStart(2, '0')}`,
+    }));
+    const transport = createFakeTransport(
+      [
+        {
+          method: 'GET',
+          path: '/sites',
+          handler: (request) => {
+            const page = Number(request.url.searchParams.get('page'));
+            return jsonResponse({
+              data: sites,
+              meta: { total: 300, current_page: page, per_page: 25 },
+            });
+          },
+        },
+      ],
+      { origin: 'http://tpdb.fixture' },
+    );
+    const originalFetch = global.fetch;
+    global.fetch = transport.fetch;
+    try {
+      const result = await adapter.getStudiosFeed({
+        baseUrl: 'http://tpdb.fixture',
+        apiKey: 'tok',
+        page: 1,
+        perPage: 24,
+        sort: 'NAME',
+        direction: 'ASC',
+      });
+
+      expect(transport.requests).toHaveLength(2);
+      expect(result.total).toBe(300);
+      expect(result.totalKind).toBe('ESTIMATED');
+      expect(result.limited).toBe(true);
+      expect(result.studios).toHaveLength(24);
+    } finally {
+      global.fetch = originalFetch;
+    }
+  });
+
+  it('rejects rows from an unrequested TPDB /sites page', async () => {
+    const sites = Array.from({ length: 25 }, (_, index) => ({
+      id: index + 1,
+      name: `Site ${String(index + 1).padStart(2, '0')}`,
+    }));
+    const transport = createFakeTransport(
+      [
+        {
+          method: 'GET',
+          path: '/sites',
+          handler: () =>
+            jsonResponse({
+              data: sites,
+              meta: { total: 300, current_page: 1, per_page: 25 },
+            }),
+        },
+      ],
+      { origin: 'http://tpdb.fixture' },
+    );
+    const originalFetch = global.fetch;
+    global.fetch = transport.fetch;
+    try {
+      const result = await adapter.getStudiosFeed({
+        baseUrl: 'http://tpdb.fixture',
+        apiKey: 'tok',
+        page: 1,
+        perPage: 24,
+        sort: 'NAME',
+        direction: 'ASC',
+      });
+
+      expect(transport.requests).toHaveLength(2);
+      expect(result.total).toBe(300);
+      expect(result.totalKind).toBe('ESTIMATED');
+      expect(result.limited).toBe(true);
+      expect(result.studios).toHaveLength(24);
+    } finally {
+      global.fetch = originalFetch;
+    }
+  });
+
+  it('marks a missing TPDB /sites total as unknown instead of exact zero', async () => {
+    const sites = Array.from({ length: 25 }, (_, index) => ({
+      id: index + 1,
+      name: `Site ${String(index + 1).padStart(2, '0')}`,
+    }));
+    const transport = createFakeTransport(
+      [
+        {
+          method: 'GET',
+          path: '/sites',
+          handler: (request) => {
+            const page = Number(request.url.searchParams.get('page'));
+            return jsonResponse({
+              data: page === 1 ? sites : [],
+              meta: { current_page: page, per_page: 25 },
+            });
+          },
+        },
+      ],
+      { origin: 'http://tpdb.fixture' },
+    );
+    const originalFetch = global.fetch;
+    global.fetch = transport.fetch;
+    try {
+      const result = await adapter.getStudiosFeed({
+        baseUrl: 'http://tpdb.fixture',
+        apiKey: 'tok',
+        page: 1,
+        perPage: 24,
+        sort: 'NAME',
+        direction: 'ASC',
+      });
+
+      expect(transport.requests).toHaveLength(2);
+      expect(result.total).toBe(25);
+      expect(result.totalKind).toBe('UNKNOWN');
+      expect(result).not.toHaveProperty('limited');
+      expect(result.studios).toHaveLength(24);
+    } finally {
+      global.fetch = originalFetch;
+    }
+  });
+
+  it('treats a short TPDB /sites page with a larger total as limited', async () => {
+    const sites = Array.from({ length: 10 }, (_, index) => ({
+      id: index + 1,
+      name: `Site ${String(index + 1).padStart(2, '0')}`,
+    }));
+    const transport = createFakeTransport(
+      [
+        {
+          method: 'GET',
+          path: '/sites',
+          handler: () =>
+            jsonResponse({
+              data: sites,
+              meta: { total: 300, current_page: 1, per_page: 25 },
+            }),
+        },
+      ],
+      { origin: 'http://tpdb.fixture' },
+    );
+    const originalFetch = global.fetch;
+    global.fetch = transport.fetch;
+    try {
+      const result = await adapter.getStudiosFeed({
+        baseUrl: 'http://tpdb.fixture',
+        apiKey: 'tok',
+        page: 1,
+        perPage: 24,
+        sort: 'NAME',
+        direction: 'ASC',
+      });
+
+      expect(transport.requests).toHaveLength(1);
+      expect(result.total).toBe(300);
+      expect(result.totalKind).toBe('ESTIMATED');
+      expect(result.limited).toBe(true);
+      expect(result.studios).toHaveLength(10);
+    } finally {
+      global.fetch = originalFetch;
+    }
+  });
+
+  it('flags contradictory TPDB /sites totals instead of trusting either', async () => {
+    const firstPage = Array.from({ length: 25 }, (_, index) => ({
+      id: index + 1,
+      name: `Site ${String(index + 1).padStart(2, '0')}`,
+    }));
+    const secondPage = Array.from({ length: 10 }, (_, index) => ({
+      id: index + 101,
+      name: `Later ${String(index + 1).padStart(2, '0')}`,
+    }));
+    const transport = createFakeTransport(
+      [
+        {
+          method: 'GET',
+          path: '/sites',
+          handler: (request) => {
+            const page = Number(request.url.searchParams.get('page'));
+            return jsonResponse({
+              data: page === 1 ? firstPage : secondPage,
+              meta: {
+                total: page === 1 ? 300 : 250,
+                current_page: page,
+                per_page: 25,
+              },
+            });
+          },
+        },
+      ],
+      { origin: 'http://tpdb.fixture' },
+    );
+    const originalFetch = global.fetch;
+    global.fetch = transport.fetch;
+    try {
+      const result = await adapter.getStudiosFeed({
+        baseUrl: 'http://tpdb.fixture',
+        apiKey: 'tok',
+        page: 1,
+        perPage: 24,
+        sort: 'NAME',
+        direction: 'ASC',
+      });
+
+      expect(transport.requests).toHaveLength(2);
+      expect(result.total).toBe(35);
+      expect(result.totalKind).toBe('UNKNOWN');
+      expect(result.limited).toBe(true);
+      expect(result.studios).toHaveLength(24);
+    } finally {
+      global.fetch = originalFetch;
+    }
+  });
+
+  it('keeps a genuine zero TPDB /sites total exact', async () => {
+    const transport = createFakeTransport(
+      [
+        {
+          method: 'GET',
+          path: '/sites',
+          handler: () =>
+            jsonResponse({
+              data: [],
+              meta: { total: 0, current_page: 1, per_page: 25 },
+            }),
+        },
+      ],
+      { origin: 'http://tpdb.fixture' },
+    );
+    const originalFetch = global.fetch;
+    global.fetch = transport.fetch;
+    try {
+      const result = await adapter.getStudiosFeed({
+        baseUrl: 'http://tpdb.fixture',
+        apiKey: 'tok',
+        page: 1,
+        perPage: 24,
+        sort: 'NAME',
+        direction: 'ASC',
+      });
+
+      expect(transport.requests).toHaveLength(1);
+      expect(result.total).toBe(0);
+      expect(result).not.toHaveProperty('totalKind');
+      expect(result).not.toHaveProperty('limited');
+      expect(result.studios).toEqual([]);
+    } finally {
+      global.fetch = originalFetch;
+    }
+  });
+
+  it('preserves TPDB created_at and updated_at so merged helper sorts use real timestamps', async () => {
+    const byPerformer: Record<string, unknown[]> = {
+      '101': [
+        {
+          id: 'scene-101-a',
+          title: 'Created First',
+          created_at: '2026-01-01T00:00:00.000Z',
+          updated_at: '2026-02-04T00:00:00.000Z',
+        },
+        {
+          id: 'scene-101-b',
+          title: 'Created Last',
+          created_at: '2026-01-05T00:00:00.000Z',
+          updated_at: '2026-02-01T00:00:00.000Z',
+        },
+      ],
+      '102': [
+        {
+          id: 'scene-102-a',
+          title: 'Created Second',
+          created_at: '2026-01-02T00:00:00.000Z',
+          updated_at: '2026-02-03T00:00:00.000Z',
+        },
+        {
+          id: 'scene-102-b',
+          title: 'Created Third',
+          created_at: '2026-01-04T00:00:00.000Z',
+          updated_at: '2026-02-02T00:00:00.000Z',
+        },
+      ],
+    };
+    const transport = createFakeTransport(
+      [
+        {
+          method: 'GET',
+          path: '/scenes',
+          handler: (request) => {
+            const performerId = request.url.searchParams.get('performer_id');
+            const data = byPerformer[performerId ?? ''] ?? [];
+            return jsonResponse({
+              data,
+              meta: { total: data.length, current_page: 1, per_page: 25 },
+            });
+          },
+        },
+      ],
+      { origin: 'http://tpdb.fixture' },
+    );
+    const originalFetch = global.fetch;
+    global.fetch = transport.fetch;
+    try {
+      const realAdapter = new TpdbAdapter();
+      const config = {
+        baseUrl: 'http://tpdb.fixture',
+        page: 1,
+        perPage: 10,
+        performerIds: ['101', '102'],
+      };
+
+      const createdAsc = await getTpdbFilteredScenes(realAdapter, {
+        ...config,
+        sort: 'CREATED_AT',
+        direction: 'ASC',
+      });
+      expect(createdAsc.scenes.map((scene) => scene.id)).toEqual([
+        'scene-101-a',
+        'scene-102-a',
+        'scene-102-b',
+        'scene-101-b',
+      ]);
+      expect(createdAsc).not.toHaveProperty('incomplete');
+
+      const updatedDesc = await getTpdbFilteredScenes(realAdapter, {
+        ...config,
+        sort: 'UPDATED_AT',
+        direction: 'DESC',
+      });
+      expect(updatedDesc.scenes.map((scene) => scene.id)).toEqual([
+        'scene-101-a',
+        'scene-102-a',
+        'scene-102-b',
+        'scene-101-b',
+      ]);
+      expect(updatedDesc.total).toBe(4);
+      expect(transport.requests).toHaveLength(4);
+    } finally {
+      global.fetch = originalFetch;
+    }
+  });
+
+  it('rejects a merged CREATED_AT/UPDATED_AT sort honestly when timestamps are absent', async () => {
+    const transport = createFakeTransport(
+      [
+        {
+          method: 'GET',
+          path: '/scenes',
+          handler: (request) => {
+            const performerId = request.url.searchParams.get('performer_id');
+            return jsonResponse({
+              data: [
+                {
+                  id: `scene-${performerId}`,
+                  title: `Scene ${performerId}`,
+                  // Deliberately no created_at/updated_at.
+                },
+              ],
+              meta: { total: 1, current_page: 1, per_page: 25 },
+            });
+          },
+        },
+      ],
+      { origin: 'http://tpdb.fixture' },
+    );
+    const originalFetch = global.fetch;
+    global.fetch = transport.fetch;
+    try {
+      const realAdapter = new TpdbAdapter();
+      const config = {
+        baseUrl: 'http://tpdb.fixture',
+        page: 1,
+        perPage: 10,
+        performerIds: ['101', '102'],
+        direction: 'ASC' as const,
+      };
+      await expect(
+        getTpdbFilteredScenes(realAdapter, {
+          ...config,
+          sort: 'CREATED_AT',
+        }),
+      ).rejects.toThrow(/createdAt/);
+      await expect(
+        getTpdbFilteredScenes(realAdapter, {
+          ...config,
+          sort: 'UPDATED_AT',
+        }),
+      ).rejects.toThrow(/updatedAt/);
+      // No fallback order and no partial page are returned on failure.
+      expect(transport.requests).toHaveLength(4);
+    } finally {
+      global.fetch = originalFetch;
+    }
   });
 });

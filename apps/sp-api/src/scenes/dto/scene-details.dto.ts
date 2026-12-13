@@ -42,6 +42,19 @@ export class SceneStashAvailabilityDto {
   copies!: SceneStashCopyDto[];
 }
 
+export type SceneStashCheckState =
+  | 'AVAILABLE'
+  | 'NOT_FOUND'
+  | 'NOT_CONFIGURED'
+  | 'INCOMPLETE'
+  | 'UNAVAILABLE';
+
+export class SceneStashCheckDto {
+  state!: SceneStashCheckState;
+  lastVerifiedAt!: string | null;
+  lastVerifiedAvailable!: boolean | null;
+}
+
 export class SceneWhisparrAvailabilityDto {
   exists!: boolean;
   viewUrl!: string;
@@ -69,6 +82,7 @@ export class SceneDetailsDto {
   sources?: CatalogProviderKey[];
   status!: SceneStatusDto;
   stash!: SceneStashAvailabilityDto | null;
+  stashCheck!: SceneStashCheckDto;
   whisparr!: SceneWhisparrAvailabilityDto | null;
   whisparrRequestable?: boolean;
   whisparrUnavailableReason?: string | null;

@@ -64,7 +64,28 @@ describe('Stash availability dialog', () => {
       .expectOne('/api/acquisition/scenes/scene-1/stash-availability')
       .flush({ ...result, state: 'UNAVAILABLE', matches: [] });
     fixture.detectChanges();
-    expect(document.querySelector('.app-review-dialog')?.textContent).toContain('Couldn’t verify');
+    expect(document.querySelector('.app-review-dialog')?.textContent).toContain('Stash unavailable');
+  });
+  it('labels an incomplete payload distinctly and never reports a false no-match', async () => {
+    const { fixture, component } = setup();
+    component.show();
+    http
+      .expectOne('/api/acquisition/scenes/scene-1/stash-availability')
+      .flush({
+        ...result,
+        state: 'INCOMPLETE',
+        matches: [],
+        summary:
+          'The Stash match lookup returned incomplete or malformed data. Availability is unknown; this does not mean the scene is missing.',
+      });
+    fixture.detectChanges();
+    await fixture.whenStable();
+
+    const text = document.querySelector('.app-review-dialog')?.textContent ?? '';
+    expect(text).toContain('Stash check incomplete');
+    expect(text).toContain('does not mean the scene is missing');
+    expect(text).not.toContain('No match found');
+    expect(text).not.toContain('Available in Stash');
   });
   it('cancels a previous scene lookup on scene changes', () => {
     const { fixture, component } = setup();

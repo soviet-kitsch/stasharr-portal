@@ -47,6 +47,9 @@
 
       @if (loadError()) {
         <p-message severity="warn" styleClass="state-message">{{ loadError() }}</p-message>
+        <button pButton type="button" data-testid="overview-retry" (click)="retry()">
+          Retry readiness check
+        </button>
       }
     </section>
   }

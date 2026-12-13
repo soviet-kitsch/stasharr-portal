@@ -7,11 +7,7 @@ describe('App', () => {
   beforeEach(async () => {
     await TestBed.configureTestingModule({
       imports: [App],
-      providers: [
-        provideRouter([]),
-        MessageService,
-        ConfirmationService,
-      ],
+      providers: [provideRouter([]), MessageService, ConfirmationService],
     }).compileComponents();
   });
 
@@ -29,5 +25,23 @@ describe('App', () => {
     fixture.detectChanges();
 
     expect(navigateSpy).not.toHaveBeenCalled();
+  });
+
+  it('groups the global display controls under one accessible name outside the routed content', () => {
+    const fixture = TestBed.createComponent(App);
+    fixture.detectChanges();
+
+    const globalControls = fixture.nativeElement.querySelector(
+      '.global-controls',
+    ) as HTMLElement | null;
+
+    expect(globalControls?.getAttribute('role')).toBe('group');
+    expect(globalControls?.getAttribute('aria-label')).toBe('Display controls');
+    expect(
+      globalControls?.querySelectorAll(
+        'app-theme-toggle, app-fullscreen-toggle, app-image-obscuration-toggle',
+      ),
+    ).toHaveLength(3);
+    expect(globalControls?.closest('main')).toBeNull();
   });
 });

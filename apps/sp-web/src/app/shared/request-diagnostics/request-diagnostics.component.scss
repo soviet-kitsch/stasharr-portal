@@ -8,6 +8,16 @@ h3 {
   margin-top: 0;
   font-size: 1.1rem;
 }
+h3:focus {
+  outline: none;
+}
+.diagnostic-limits {
+  border: 1px solid var(--p-content-border-color);
+  border-radius: 0.3rem;
+  padding: 0.55rem 0.65rem;
+  color: var(--text-muted);
+  font-size: 0.85rem;
+}
 h4 {
   margin: 0;
 }
@@ -75,8 +85,14 @@ summary {
 .attempt {
   padding: 0.65rem 0;
 }
-.attempt summary small {
+.attempt > summary > small,
+.attempt-state,
+.candidate-verdict {
   display: block;
+}
+.attempt-state {
+  font-size: 0.85rem;
+  font-weight: normal;
 }
 .candidate {
   margin: 0.5rem 0;
@@ -88,7 +104,8 @@ summary {
   font-weight: normal;
   font-size: 0.85rem;
 }
-.candidate summary p {
+.candidate-verdict {
+  margin-top: 0.25rem;
   color: var(--text-muted);
 }
 .recovery-notice {

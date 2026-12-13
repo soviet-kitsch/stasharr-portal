@@ -206,24 +206,48 @@
       class="section controls-shell app-section-panel app-control-shell"
       aria-label="Studio scene filters"
     >
-      <h2>Scenes</h2>
-      @if (studio.childStudios.length > 0 || includeChildStudios()) {
-        <label class="studio-network-toggle">
-          <input
-            #includeChildStudiosToggle
-            type="checkbox"
-            [checked]="includeChildStudios()"
-            (change)="setIncludeChildStudios(includeChildStudiosToggle.checked)"
-          />
-          Include child studios
-        </label>
+      <h2 #scenesHeading tabindex="-1">Scenes</h2>
+      @if (discovery().notice; as notice) {
+        <p role="status">{{ notice }}</p>
+      }
+      @if (sceneSelectionNotice(); as notice) {
+        <p role="status">
+          {{ notice.message }}
+          <a
+            class="discovery-link"
+            [routerLink]="[]"
+            [queryParams]="notice.actionQueryParams"
+            queryParamsHandling="merge"
+          >
+            {{ notice.actionLabel }}
+          </a>
+        </p>
+      }
+      @if (trendingChoices().length) {
+        <nav class="discovery-scope" aria-label="Trending by source">
+          @for (choice of trendingChoices(); track choice.source) {
+            <a
+              class="discovery-link"
+              [routerLink]="[]"
+              [queryParams]="{ sort: 'TRENDING', source: choice.source }"
+              queryParamsHandling="merge"
+              [attr.aria-current]="
+                sceneSelection().source === choice.source && sceneSelection().sort === 'TRENDING'
+                  ? 'true'
+                  : null
+              "
+            >
+              {{ choice.label }} Trending
+            </a>
+          }
+        </nav>
       }
       <div class="controls-row app-control-grid">
         <label class="control-field app-control-field">
           <span class="app-control-label">Source</span>
           <p-select
             inputId="studio-scenes-source"
-            [ngModel]="selectedSource()"
+            [ngModel]="sceneSelection().source"
             (ngModelChange)="onSceneSourceChanged($event)"
             [options]="sourceOptions()"
             optionLabel="label"
@@ -237,9 +261,9 @@
           <div class="sort-with-direction app-control-inline">
             <p-select
               inputId="studio-scenes-sort"
-              [ngModel]="sceneSort()"
+              [ngModel]="sceneSelection().sort"
               (ngModelChange)="onSceneSortChanged($event)"
-              [options]="sceneSortOptions"
+              [options]="sceneSortOptions()"
               optionLabel="label"
               optionValue="value"
               [appendTo]="'body'"
@@ -250,6 +274,7 @@
               class="sort-direction-toggle app-sort-direction-toggle"
               [attr.aria-label]="sceneSortDirectionToggleLabel()"
               [attr.title]="sceneSortDirectionToggleLabel()"
+              [disabled]="discovery().capabilities !== null && sceneSelection().sort === 'TRENDING'"
               (click)="toggleSceneSortDirection()"
             >
               <i [class]="sceneSortDirectionIconClass()" aria-hidden="true"></i>
@@ -263,7 +288,7 @@
             inputId="studio-scenes-favorites"
             [ngModel]="selectedFavorites()"
             (ngModelChange)="onFavoritesChanged($event)"
-            [options]="favoritesOptions"
+            [options]="favoritesOptions()"
             optionLabel="label"
             optionValue="value"
             [appendTo]="'body'"
@@ -272,12 +297,28 @@
         </label>
       </div>
 
+      @if (sceneBounds()?.networkStudios === false) {
+        @if (studio.childStudios.length > 0) {
+          <small>Child-studio expansion is unavailable for {{ sceneSourceLabel() }}.</small>
+        }
+      } @else if (studio.childStudios.length > 0 || includeChildStudios()) {
+        <label class="studio-network-toggle">
+          <input
+            #includeChildStudiosToggle
+            type="checkbox"
+            [checked]="includeChildStudios()"
+            (change)="setIncludeChildStudios(includeChildStudiosToggle.checked)"
+          />
+          Include child studios
+        </label>
+      }
+
       <div class="filter-grid">
         <div class="filter-panel performer-filter">
           <span class="app-control-label">Performers in Scene</span>
           <app-performer-picker
-            [source]="selectedSource()"
-            [studioId]="studioSelection()"
+            [source]="sceneSelection().source"
+            [studioId]="sceneBounds()?.networkStudios === false ? studioId() : studioSelection()"
             [selected]="selectedPerformers()"
             (selectionChange)="onPerformersChanged($event)"
           />
@@ -286,12 +327,18 @@
             ariaLabel="Performer match mode"
             [ngModel]="selectedPerformerMode()"
             (ngModelChange)="onPerformerModeChanged($event)"
-            [options]="performerMatchOptions"
+            [options]="performerMatchOptions()"
             optionLabel="label"
             optionValue="value"
             [appendTo]="'body'"
             panelStyleClass="app-overlay-panel"
           />
+          @if (sceneBounds(); as bounds) {
+            <small
+              >{{ sceneSourceLabel() }} supports up to {{ bounds.maxPerformers }} performer
+              filters.</small
+            >
+          }
           <small>{{
             selectedPerformerMode() === 'AND'
               ? 'Scenes featuring every selected performer at this studio.'
@@ -303,11 +350,15 @@
             <span class="app-control-label">Tags</span>
             <div class="tag-input-row app-control-inline">
               <p-multiselect
+                #tagPicker
                 inputId="studio-scenes-tags"
+                [selectionLimit]="sceneBounds()?.maxTags"
                 [ngModel]="tagSelectedIdsModel()"
                 (ngModelChange)="onTagSelectionChanged($event)"
                 (onFilter)="onTagFilterChanged($event.filter)"
+                (onPanelShow)="onTagFilterPanelShow(tagPicker, $event)"
                 (onPanelHide)="onTagFilterPanelHide()"
+                [panelStyle]="tagPanelStyle"
                 [filter]="true"
                 [filterValue]="tagSearchTerm()"
                 filterPlaceHolder="Search scene tags"
@@ -324,13 +375,17 @@
                 panelStyleClass="app-overlay-panel"
                 placeholder="Select tags"
                 scrollHeight="16rem"
-              />
+              >
+                <ng-template #item let-option>
+                  <span class="tag-option-label">{{ option.label }}</span>
+                </ng-template>
+              </p-multiselect>
               <p-select
                 class="tag-mode-select"
                 inputId="studio-scenes-tag-mode"
                 [ngModel]="selectedTagMode()"
                 (ngModelChange)="onTagMatchModeChanged($event)"
-                [options]="tagMatchOptions"
+                [options]="tagMatchOptions()"
                 optionLabel="label"
                 optionValue="value"
                 [appendTo]="'body'"
@@ -340,9 +395,102 @@
           </label>
         </div>
       </div>
+
+      @if (discovery().capabilities) {
+        <div class="discovery-scope" aria-label="Scene filters in use">
+          @if (sceneSelection().source !== 'ALL') {
+            <button
+              type="button"
+              class="discovery-chip"
+              (click)="clearSceneSource(); scenesHeading.focus()"
+              [attr.aria-label]="'Remove source filter ' + sceneSourceLabel()"
+            >
+              {{ sceneSourceLabel() }} <span aria-hidden="true">&times;</span>
+            </button>
+          }
+          @if (sceneSelection().sort !== 'DATE' || sceneSortDirection() !== 'DESC') {
+            <button
+              type="button"
+              class="discovery-chip"
+              (click)="clearSceneSort(); scenesHeading.focus()"
+              [attr.aria-label]="'Reset sort for ' + sceneSourceLabel()"
+            >
+              {{ sceneSourceLabel() }} · Sort: {{ sceneSortLabel() }}
+              <span aria-hidden="true">&times;</span>
+            </button>
+          }
+
+          @for (performer of selectedPerformers(); track performer.id) {
+            <button
+              type="button"
+              class="discovery-chip"
+              (click)="removePerformerChip(performer.id); scenesHeading.focus()"
+              [attr.aria-label]="
+                'Remove performer filter ' + performer.name + ' from ' + sceneSourceLabel()
+              "
+            >
+              {{ sceneSourceLabel() }} · Performer: {{ performer.name }}
+              <span aria-hidden="true">&times;</span>
+            </button>
+          }
+          @if (selectedFavorites() !== 'NONE') {
+            <button
+              type="button"
+              class="discovery-chip"
+              (click)="onFavoritesChanged('NONE'); scenesHeading.focus()"
+              [attr.aria-label]="'Remove favorites filter for ' + sceneSourceLabel()"
+            >
+              {{ sceneSourceLabel() }} · Favorites: {{ selectedFavorites() }}
+              <span aria-hidden="true">&times;</span>
+            </button>
+          }
+          @if (includeChildStudios()) {
+            <button
+              type="button"
+              class="discovery-chip"
+              (click)="setIncludeChildStudios(false); scenesHeading.focus()"
+              [attr.aria-label]="'Remove child-studio expansion for ' + sceneSourceLabel()"
+            >
+              {{ sceneSourceLabel() }} · Child studios <span aria-hidden="true">&times;</span>
+            </button>
+          }
+          @for (tag of selectedTags(); track tag.id) {
+            <button
+              type="button"
+              class="discovery-chip"
+              (click)="removeTagChip(tag.id); scenesHeading.focus()"
+              [attr.aria-label]="'Remove tag filter ' + tag.name + ' from ' + sceneSourceLabel()"
+            >
+              {{ sceneSourceLabel() }} · Tag: {{ tag.name }} <span aria-hidden="true">&times;</span>
+            </button>
+          }
+        </div>
+      }
     </section>
 
-    @if (loadingScenes()) {
+    @if (scenesPage() > 0) {
+      <p class="discovery-count" role="status">
+        Total scenes: {{ scenesCountText() }}.
+        @if (scenesLimited()) {
+          Partial results.
+        }
+      </p>
+    }
+
+    @if (sceneSelection().unavailable) {
+      <p role="status">
+        {{ sceneSelection().reason ?? 'No configured source can show scenes here.' }}
+      </p>
+    } @else if (sceneFilterIssues().length > 0) {
+      <div role="status" class="discovery-count">
+        <p>{{ sceneSourceLabel() }} cannot use this filter selection.</p>
+        <ul>
+          @for (issue of sceneFilterIssues(); track issue) {
+            <li>{{ issue }}</li>
+          }
+        </ul>
+      </div>
+    } @else if (loadingScenes()) {
       <div class="app-blocking-loader" role="status" aria-live="polite">
         <p-progressspinner
           styleClass="app-blocking-spinner"
@@ -354,7 +502,7 @@
     } @else if (scenesError()) {
       <p-message severity="error" styleClass="app-page-message">{{ scenesError() }}</p-message>
       <button pButton type="button" (click)="retryInitialScenesLoad()">Retry</button>
-    } @else if (!hasScenes()) {
+    } @else if (!hasScenes() && !loadMoreScenesPaused()) {
       <p class="state">No scenes found for this studio and filters.</p>
     } @else {
       <section class="grid">
@@ -371,11 +519,25 @@
           />
         }
       </section>
+    }
 
+    @if (
+      !loadingScenes() &&
+      !scenesError() &&
+      !sceneSelection().unavailable &&
+      !sceneFilterIssues().length
+    ) {
       <div #loadMoreSentinel class="load-sentinel"></div>
 
       @if (loadingMoreScenes()) {
         <p class="state">Loading more studio scenes...</p>
+      }
+
+      @if (loadMoreScenesPaused()) {
+        <div class="load-more-paused">
+          <p class="state">No new results on this page.</p>
+          <button pButton type="button" (click)="continueLoadMoreScenes()">Load next page</button>
+        </div>
       }
 
       @if (loadMoreScenesError()) {
@@ -383,7 +545,9 @@
           <p-message severity="error" styleClass="app-inline-message">
             {{ loadMoreScenesError() }}
           </p-message>
-          <button pButton type="button" (click)="retryLoadMoreScenes()">Retry</button>
+          <button pButton type="button" (click)="retryLoadMoreScenes()">
+            {{ scenesCursorExpired() ? 'Reload feed' : 'Retry' }}
+          </button>
         </div>
       }
     }

@@ -1,11 +1,48 @@
 <main>
   <header>
-    <h1>Performers</h1>
+    <h1 #browseHeading tabindex="-1">Performers</h1>
     <p>Performer feed from the catalog provider configured for this instance.</p>
-    @if (!loading() && !error()) {
-      <p class="state">Total performers: {{ total() }}</p>
+    @if (!feedUnavailable() && !scopeNotice() && page() > 0 && !loading() && !error()) {
+      <p class="state">
+        Total performers: {{ totalLabel() }}
+        @if (limited()) {
+          <span class="partial-marker">Partial list</span>
+        }
+      </p>
     }
   </header>
+
+  @if (capabilityNotice(); as notice) {
+    <p class="discovery-notice" role="status">{{ notice }}</p>
+  }
+  @if (selectionNotice(); as notice) {
+    <p class="discovery-notice" role="status">
+      {{ notice.message }}
+      @if (notice.actionLabel && notice.actionQueryParams) {
+        <a
+          class="discovery-notice-link"
+          [routerLink]="[]"
+          [queryParams]="notice.actionQueryParams"
+          queryParamsHandling="merge"
+          >{{ notice.actionLabel }}</a
+        >
+      }
+    </p>
+  }
+  @if (scopeNotice(); as notice) {
+    <p class="discovery-notice" role="status">
+      {{ notice.message }}
+      @if (notice.actionLabel && notice.actionQueryParams) {
+        <a
+          class="discovery-notice-link"
+          [routerLink]="[]"
+          [queryParams]="notice.actionQueryParams"
+          queryParamsHandling="merge"
+          >{{ notice.actionLabel }}</a
+        >
+      }
+    </p>
+  }
 
   <section class="controls-shell" aria-label="Performers controls">
     <div class="controls-header">
@@ -20,67 +57,6 @@
       </button>
     </div>
     <div class="controls-row">
-      <label class="control-field">
-        <span>Filter Performer Name</span>
-        <input
-          pInputText
-          type="text"
-          [ngModel]="nameFilter()"
-          placeholder="Search performer name"
-          (ngModelChange)="onNameFilterChanged($event)"
-        />
-      </label>
-
-      <label class="control-field studio-field">
-        <span>Studio Filter</span>
-        <p-select
-          inputId="performers-studios"
-          [ngModel]="selectedStudioId()"
-          (ngModelChange)="onStudioSelectionChanged($event)"
-          (onFilter)="onStudioFilterChanged($event.filter)"
-          (onPanelHide)="onStudioFilterChanged('')"
-          [filter]="true"
-          [filterValue]="studioSearchTerm()"
-          filterPlaceHolder="Search studios"
-          [loading]="studioSearchLoading()"
-          [fluid]="true"
-          [options]="studioSelectOptions()"
-          [group]="true"
-          optionGroupLabel="label"
-          optionGroupChildren="items"
-          optionLabel="label"
-          optionValue="value"
-          [showClear]="true"
-          [emptyMessage]="studioSelectEmptyMessage()"
-          [emptyFilterMessage]="studioSelectEmptyMessage()"
-          [resetFilterOnHide]="true"
-          [appendTo]="'body'"
-          panelStyleClass="app-overlay-panel"
-          placeholder="Any studio"
-          scrollHeight="16rem"
-        />
-        <small class="filter-note"
-          >Matches the selected studio only; choose a child studio separately.</small
-        >
-        @if (studioSearchError()) {
-          <small class="error" role="status">{{ studioSearchError() }}</small>
-        }
-      </label>
-
-      <label class="control-field">
-        <span>Gender</span>
-        <p-select
-          inputId="performers-gender"
-          [ngModel]="selectedGender()"
-          (ngModelChange)="onGenderChanged($event)"
-          [options]="genderOptions"
-          optionLabel="label"
-          optionValue="value"
-          [appendTo]="'body'"
-          panelStyleClass="app-overlay-panel"
-        />
-      </label>
-
       <div class="control-field">
         <span>Sort By</span>
         <div class="sort-with-direction">
@@ -106,19 +82,28 @@
         </div>
       </div>
 
-      <label class="control-field favorites-field">
-        <span>Favorites Only</span>
-        <div class="favorites-toggle-row">
-          <p-toggleswitch
-            inputId="performers-favorites-only"
-            [ngModel]="favoritesOnly()"
-            (ngModelChange)="onFavoritesOnlyChanged($event)"
-          />
-          <label class="favorites-toggle-label" for="performers-favorites-only">
-            Show favorites only
-          </label>
+      @if (favoritesFilterAvailable()) {
+        <label class="control-field favorites-field">
+          <span>Favorites Only</span>
+          <div class="favorites-toggle-row">
+            <p-toggleswitch
+              inputId="performers-favorites-only"
+              [ngModel]="favoritesOnly()"
+              (ngModelChange)="onFavoritesOnlyChanged($event)"
+            />
+            <label class="favorites-toggle-label" for="performers-favorites-only">
+              Show favorites only
+            </label>
+          </div>
+        </label>
+      } @else {
+        <div class="control-field favorites-field is-unavailable">
+          <span>Favorites Only</span>
+          <small class="filter-note" role="status"
+            >{{ sourceLabel() }} performer lists have no favourites filter.</small
+          >
         </div>
-      </label>
+      }
 
       @if (showSourceFilter()) {
         <label class="control-field">
@@ -135,7 +120,162 @@
           />
         </label>
       }
+      <label class="control-field">
+        <span>Filter Performer Name</span>
+        <input
+          pInputText
+          type="text"
+          [ngModel]="nameFilter()"
+          placeholder="Search performer name"
+          (ngModelChange)="onNameFilterChanged($event)"
+        />
+      </label>
+
+      @if (studioFilterAvailable()) {
+        <label class="control-field studio-field">
+          <span>Studio Filter</span>
+          <p-select
+            inputId="performers-studios"
+            [ngModel]="selectedStudioId()"
+            (ngModelChange)="onStudioSelectionChanged($event)"
+            (onFilter)="onStudioFilterChanged($event.filter)"
+            (onPanelHide)="onStudioFilterChanged('')"
+            [filter]="true"
+            [filterValue]="studioSearchTerm()"
+            filterPlaceHolder="Search studios"
+            [loading]="studioSearchLoading()"
+            [fluid]="true"
+            [options]="studioSelectOptions()"
+            [group]="true"
+            optionGroupLabel="label"
+            optionGroupChildren="items"
+            optionLabel="label"
+            optionValue="value"
+            [showClear]="true"
+            [emptyMessage]="studioSelectEmptyMessage()"
+            [emptyFilterMessage]="studioSelectEmptyMessage()"
+            [resetFilterOnHide]="true"
+            [appendTo]="'body'"
+            panelStyleClass="app-overlay-panel"
+            placeholder="Any studio"
+            scrollHeight="16rem"
+          />
+          <small class="filter-note"
+            >Matches the selected studio only; choose a child studio separately.</small
+          >
+          @if (studioSearchError()) {
+            <small class="error" role="status">{{ studioSearchError() }}</small>
+          }
+        </label>
+      } @else {
+        <div class="control-field studio-field is-unavailable">
+          <span>Studio Filter</span>
+          <small class="filter-note" role="status"
+            >{{ sourceLabel() }} performer lists do not filter by studio.</small
+          >
+        </div>
+      }
+
+      @if (genderFilterAvailable()) {
+        <label class="control-field">
+          <span>Gender</span>
+          <p-select
+            inputId="performers-gender"
+            [ngModel]="selectedGender()"
+            (ngModelChange)="onGenderChanged($event)"
+            [options]="genderOptions"
+            optionLabel="label"
+            optionValue="value"
+            [appendTo]="'body'"
+            panelStyleClass="app-overlay-panel"
+          />
+        </label>
+      }
     </div>
+    @if (
+      nameFilter().trim() ||
+      selectedGender() !== 'NONE' ||
+      selectedStudioId() ||
+      selectedSort() !== 'NAME' ||
+      selectedDirection() !== 'ASC' ||
+      favoritesOnly() ||
+      selectedSource() !== defaultSourceValue()
+    ) {
+      <div class="active-scope" aria-label="Active performer filters">
+        @if (selectedSource() !== defaultSourceValue()) {
+          <button
+            type="button"
+            class="scope-chip"
+            [attr.aria-label]="'Remove source filter ' + sourceLabel()"
+            (click)="removeSourceFilter(); browseHeading.focus()"
+          >
+            <span class="scope-chip-label">Source · {{ sourceLabel() }}</span>
+            <i class="pi pi-times" aria-hidden="true"></i>
+          </button>
+        }
+        @if (nameFilter().trim()) {
+          <button
+            type="button"
+            class="scope-chip"
+            [attr.aria-label]="'Remove name filter ' + nameFilter().trim()"
+            (click)="removeNameFilter(); browseHeading.focus()"
+          >
+            <span class="scope-chip-label"
+              >{{ sourceLabel() }} · Name · {{ nameFilter().trim() }}</span
+            >
+            <i class="pi pi-times" aria-hidden="true"></i>
+          </button>
+        }
+        @if (selectedGender() !== 'NONE') {
+          <button
+            type="button"
+            class="scope-chip"
+            [attr.aria-label]="'Remove gender filter'"
+            (click)="removeGenderFilter(); browseHeading.focus()"
+          >
+            <span class="scope-chip-label"
+              >{{ sourceLabel() }} · Gender · {{ selectedGender() }}</span
+            >
+            <i class="pi pi-times" aria-hidden="true"></i>
+          </button>
+        }
+        @if (selectedStudio(); as studio) {
+          <button
+            type="button"
+            class="scope-chip"
+            [attr.aria-label]="'Remove studio filter ' + studio.label"
+            (click)="removeStudioFilter(); browseHeading.focus()"
+          >
+            <span class="scope-chip-label">{{ sourceLabel() }} · Studio · {{ studio.label }}</span>
+            <i class="pi pi-times" aria-hidden="true"></i>
+          </button>
+        }
+        @if (selectedSort() !== 'NAME' || selectedDirection() !== 'ASC') {
+          <button
+            type="button"
+            class="scope-chip"
+            [attr.aria-label]="'Remove sort ' + sortLabel()"
+            (click)="removeSortFilter(); browseHeading.focus()"
+          >
+            <span class="scope-chip-label"
+              >{{ sourceLabel() }} · Sort · {{ sortLabel() }} {{ selectedDirection() }}</span
+            >
+            <i class="pi pi-times" aria-hidden="true"></i>
+          </button>
+        }
+        @if (favoritesOnly()) {
+          <button
+            type="button"
+            class="scope-chip"
+            aria-label="Remove favorites only filter"
+            (click)="removeFavoritesFilter(); browseHeading.focus()"
+          >
+            <span class="scope-chip-label">{{ sourceLabel() }} · Favorites</span>
+            <i class="pi pi-times" aria-hidden="true"></i>
+          </button>
+        }
+      </div>
+    }
     @if (selectedSort() === 'POPULARITY') {
       <p class="filter-note popularity-note">Based on community fingerprint submissions.</p>
     }
@@ -153,7 +293,7 @@
   } @else if (error()) {
     <p-message severity="error" styleClass="app-page-message">{{ error() }}</p-message>
     <button pButton type="button" class="retry-button" (click)="retryInitialLoad()">Retry</button>
-  } @else if (!hasItems()) {
+  } @else if (!feedUnavailable() && !scopeNotice() && !hasItems() && !loadMorePaused()) {
     <p class="state">No performers are available for the current filters.</p>
   } @else {
     <section class="performer-grid">
@@ -168,18 +308,21 @@
           ></a>
 
           @if (item.source !== 'STASH') {
-          <button
-            type="button"
-            class="favorite-star"
-            [class.is-favorite]="item.isFavorite"
-            [disabled]="favoriteToggleBusy(item.id)"
-            [attr.aria-busy]="favoriteToggleBusy(item.id)"
-            [attr.aria-label]="favoriteToggleLabel(item.isFavorite)"
-            [title]="favoriteToggleLabel(item.isFavorite)"
-            (click)="togglePerformerFavorite($event, item)"
-          >
-            <i [class]="item.isFavorite ? 'pi pi-star-fill' : 'pi pi-star'" aria-hidden="true"></i>
-          </button>
+            <button
+              type="button"
+              class="favorite-star"
+              [class.is-favorite]="item.isFavorite"
+              [disabled]="favoriteToggleBusy(item.id)"
+              [attr.aria-busy]="favoriteToggleBusy(item.id)"
+              [attr.aria-label]="favoriteToggleLabel(item.isFavorite)"
+              [title]="favoriteToggleLabel(item.isFavorite)"
+              (click)="togglePerformerFavorite($event, item)"
+            >
+              <i
+                [class]="item.isFavorite ? 'pi pi-star-fill' : 'pi pi-star'"
+                aria-hidden="true"
+              ></i>
+            </button>
           }
 
           @if (item.cardImageUrl || item.imageUrl) {
@@ -201,7 +344,7 @@
               @if (formattedGender(item.gender); as gender) {
                 <p class="performer-gender">{{ gender }}</p>
               }
-              <p class="performer-scene-count">Scenes: {{ item.sceneCount }}</p>
+              <p class="performer-scene-count">{{ sceneCountLabel(item) }}</p>
               @if (performerSourceLabel(item); as sourceLabel) {
                 <span class="performer-source-badge">{{ sourceLabel }}</span>
               }
@@ -210,11 +353,22 @@
         </article>
       }
     </section>
+  }
 
+  @if (!feedUnavailable() && !scopeNotice() && !loading() && !error()) {
     <div #loadMoreSentinel class="load-sentinel"></div>
 
     @if (loadingMore()) {
       <p class="state">Loading more performers...</p>
+    }
+
+    @if (loadMorePaused()) {
+      <div class="load-more-paused">
+        <p class="state">No new results on this page.</p>
+        <button pButton type="button" class="retry-button" (click)="continueLoadMore()">
+          Load next page
+        </button>
+      </div>
     }
 
     @if (loadMoreError()) {

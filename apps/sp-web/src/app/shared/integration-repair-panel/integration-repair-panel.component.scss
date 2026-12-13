@@ -4,17 +4,22 @@
 
 .repair-card {
   border: 1px solid var(--surface-panel-border);
-  border-radius: 16px;
-  padding: 1rem;
+  border-radius: 14px;
+  padding: 0.9rem;
   background: var(--surface-panel-background);
   box-shadow: var(--surface-panel-shadow);
   display: grid;
-  gap: 0.8rem;
+  gap: 0.6rem;
+  min-width: 0;
 }
 
 h2,
 p {
   margin: 0;
+}
+
+h2 {
+  overflow-wrap: anywhere;
 }
 
 .card-head,
@@ -25,6 +30,14 @@ p {
   gap: 0.75rem;
 }
 
+.card-head {
+  flex-wrap: wrap;
+}
+
+.card-head > div {
+  min-width: 0;
+}
+
 .eyebrow {
   font-size: 0.72rem;
   letter-spacing: 0.08em;
@@ -33,28 +46,107 @@ p {
 }
 
 .card-summary {
-  font-size: 0.98rem;
+  font-size: 0.95rem;
+  line-height: 1.45;
 }
 
 .meta,
 .health-meta,
 .action-hint {
   color: var(--text-muted);
+  font-size: 0.84rem;
+  line-height: 1.45;
 }
 
-.health-meta,
+.card-summary,
+.meta,
+.health-meta p,
+.action-hint {
+  overflow-wrap: anywhere;
+}
+
+.health-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.15rem 0.9rem;
+}
+
 form {
   display: grid;
-  gap: 0.32rem;
+  gap: 0.6rem;
 }
 
-form {
-  gap: 0.75rem;
+.provider-facts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.3rem;
+  margin: 0;
+}
+
+.provider-fact {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 0.3rem;
+  min-width: 0;
+  padding: 0.2rem 0.5rem;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-elevated);
+  font-size: 0.78rem;
+  line-height: 1.3;
+}
+
+.provider-fact dt {
+  color: var(--text-muted);
+  font-weight: 600;
+}
+
+.provider-fact dd {
+  margin: 0;
+  color: var(--text-primary);
+  font-weight: 700;
+  overflow-wrap: anywhere;
+}
+
+.provider-fact.is-good {
+  border-color: var(--tone-success-border);
+  background: var(--tone-success-background);
+}
+
+.provider-fact.is-good dd {
+  color: var(--tone-success-text);
+}
+
+.provider-fact.is-warn {
+  border-color: var(--tone-warning-border);
+  background: var(--tone-warning-background);
+}
+
+.provider-fact.is-warn dd {
+  color: var(--tone-warning-text);
+}
+
+.provider-fact.is-danger {
+  border-color: var(--tone-danger-border);
+  background: var(--tone-danger-background);
+}
+
+.provider-fact.is-danger dd {
+  color: var(--tone-danger-text);
 }
 
 .actions {
   justify-content: flex-start;
   flex-wrap: wrap;
+}
+
+.actions button {
+  min-height: 2.75rem;
+}
+
+.actions button:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
 }
 
 .state-badge {

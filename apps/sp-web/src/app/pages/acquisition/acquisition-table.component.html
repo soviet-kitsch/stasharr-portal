@@ -1,6 +1,6 @@
 <main class="app-page-shell">
   <header class="app-page-header">
-    <div>
+    <div class="page-heading">
       <h1>Acquisition</h1>
       <p class="app-page-lede">Track requests and resolve blockers.</p>
     </div>
@@ -18,82 +18,100 @@
     @for (stage of stages; track stage.id) {
       <button
         class="app-baseline-button"
-        [class.active]="this.stage === stage.id"
-        [attr.aria-pressed]="this.stage === stage.id"
+        [class.active]="draftStage === stage.id"
+        [attr.aria-pressed]="draftStage === stage.id"
         (click)="chooseStage(stage.id)"
       >
-        {{ stage.label }} <strong>{{ count(stage.id) }}</strong>
+        {{ stage.label }} <strong>{{ count(stage.id) ?? '—' }}</strong>
       </button>
     }
   </nav>
   <form class="filters" (ngSubmit)="apply()">
-    <div class="compact-filters">
-      <label
-        >Stage
-        <select name="stage" [(ngModel)]="stage" (ngModelChange)="apply()">
-          @for (item of stages; track item.id) {
-            <option [value]="item.id">{{ item.label }} ({{ count(item.id) }})</option>
-          }
-        </select></label
-      >
-      <label
-        >Status
-        <select name="blocker" [(ngModel)]="blocker" (ngModelChange)="apply()">
-          <option value="">All statuses</option>
-          @for (item of blockers; track item.id) {
-            <option [value]="item.id">
-              {{ item.label }} ({{ data()?.blockerCounts?.[item.id] ?? 0 }})
-            </option>
-          }
-        </select></label
-      >
-    </div>
-    <label
+    <label class="stage-field"
+      >Stage
+      <select name="stage" [(ngModel)]="draftStage">
+        @for (item of stages; track item.id) {
+          <option [value]="item.id">{{ item.label }} ({{ count(item.id) ?? '—' }})</option>
+        }
+      </select></label
+    >
+    <label class="status-field"
+      >Status
+      <select name="blocker" [(ngModel)]="draftBlocker">
+        <option value="">All statuses</option>
+        @for (item of blockers; track item.id) {
+          <option [value]="item.id">{{ item.label }} ({{ blockerCount(item.id) ?? '—' }})</option>
+        }
+      </select></label
+    >
+    <label class="search-field"
       >Search scenes, studios or performers
-      <input type="search" name="q" [(ngModel)]="q" maxlength="160" placeholder="Search requests"
+      <input
+        type="search"
+        name="q"
+        [(ngModel)]="draftQ"
+        maxlength="160"
+        placeholder="Search requests"
     /></label>
-    <label
+    <label class="sort-field"
       >Sort
-      <select name="sort" [(ngModel)]="sort" (ngModelChange)="apply()">
+      <select name="sort" [(ngModel)]="draftSort">
         <option value="ATTENTION">Needs attention first</option>
         <option value="OLDEST">Oldest request</option>
         <option value="ACTIVITY">Latest activity</option>
       </select></label
     >
     <button class="app-baseline-button" type="submit">Apply</button>
+    <p class="filter-hint">
+      Filters apply together on Apply. Diagnostic attempts are labelled in Item History.
+    </p>
   </form>
-  <nav class="blocker-filters" aria-label="Request blockers">
-    @for (item of blockers; track item.id) {
-      <button
-        class="app-baseline-button small"
-        [class.active]="blocker === item.id"
-        [attr.aria-pressed]="blocker === item.id"
-        (click)="chooseBlocker(item.id)"
-      >
-        {{ item.label }} {{ data()?.blockerCounts?.[item.id] ?? 0 }}
-      </button>
-    }
-  </nav>
-  <p class="muted">
-    History is captured automatically. Diagnostic searches are labelled separately.
-  </p>
   @if (message()) {
     <p role="status">{{ message() }}</p>
   }
+  @if (loadError(); as loadError) {
+    <p role="alert" class="load-error">
+      {{ loadError }}
+      <button
+        type="button"
+        class="app-baseline-button small"
+        [disabled]="loading()"
+        (click)="retryLoad()"
+      >
+        Retry
+      </button>
+    </p>
+  }
   <div class="selection-bar">
-    <span>{{ selected().length }} selected</span
+    <span
+      >{{ selected().length }} selected
+      @if (offPageCount() === 1) {
+        · 1 on another page
+      } @else if (offPageCount() > 1) {
+        · {{ offPageCount() }} on other pages
+      }</span
     ><button
       class="app-baseline-button small"
       [disabled]="selecting() || loading() || !data()?.total"
       (click)="selectAll()"
     >
-      {{ selecting() ? 'Selecting…' : 'Select all matching (' + (data()?.total ?? 0) + ')' }}
+      {{ selectAllLabel() }}
     </button>
     @if (selected().length) {
       <button class="app-baseline-button small" (click)="clear()">Clear selection</button>
     }
   </div>
-  <app-request-batch-actions [scenes]="selected()" (finished)="actionsFinished()" />
+  @if (selectionChanged()) {
+    <p role="status" class="selection-warning">
+      The acquisition queue changed since these requests were selected. Review the selection before
+      acting.
+    </p>
+  }
+  <app-request-batch-actions
+    [scenes]="selected()"
+    [verifySelection]="verifySelection"
+    (finished)="actionsFinished()"
+  />
   <div class="table-wrap" [attr.aria-busy]="loading()">
     <table>
       <caption class="sr-only">
@@ -101,14 +119,16 @@
       </caption>
       <thead>
         <tr>
-          <th>
-            <input
-              type="checkbox"
-              aria-label="Select this page"
-              [checked]="pageSelected()"
-              [disabled]="selecting() || loading()"
-              (change)="togglePage()"
-            />
+          <th class="select">
+            <label class="checkbox-target">
+              <input
+                type="checkbox"
+                aria-label="Select this page"
+                [checked]="pageSelected()"
+                [disabled]="selecting() || loading()"
+                (change)="togglePage()"
+              />
+            </label>
           </th>
           <th>Scene</th>
           <th class="stage">Stage</th>
@@ -120,14 +140,16 @@
       <tbody>
         @for (row of data()?.items ?? []; track row.id) {
           <tr>
-            <td>
-              <input
-                type="checkbox"
-                [attr.aria-label]="'Select ' + row.title"
-                [checked]="selectedRow(row.id)"
-                [disabled]="selecting() || loading()"
-                (change)="toggle(row)"
-              />
+            <td class="select">
+              <label class="checkbox-target">
+                <input
+                  type="checkbox"
+                  [attr.aria-label]="'Select ' + row.title"
+                  [checked]="selectedRow(row.id)"
+                  [disabled]="selecting() || loading()"
+                  (change)="toggle(row)"
+                />
+              </label>
             </td>
             <td class="scene">
               <div class="scene-summary">
@@ -172,14 +194,28 @@
                 </div>
               </div>
             </td>
-            <td class="stage">{{ label(row.status.state) }}</td>
+            <td class="stage">
+              <span class="stage-chip" [attr.data-state]="row.status.state">{{
+                label(row.status.state)
+              }}</span>
+            </td>
             <td class="status">
-              <strong [attr.data-code]="row.diagnostics.code">{{ row.diagnostics.label }}</strong
-              ><small>{{ row.diagnostics.detail }}</small
-              ><small
-                >Checked
-                {{ row.checkedAt ? (row.checkedAt | date: 'short') : 'not yet confirmed' }}</small
-              >
+              <span class="stage-chip" [attr.data-state]="row.status.state">{{
+                label(row.status.state)
+              }}</span>
+              <strong class="cause-label" [attr.data-code]="row.diagnostics.code">{{
+                row.diagnostics.label
+              }}</strong>
+              @if (row.diagnostics.detail) {
+                <small class="cause">{{ row.diagnostics.detail }}</small>
+              }
+              @if (isCheckMissing(row)) {
+                <small class="freshness is-missing">No check recorded yet</small>
+              } @else {
+                <small class="freshness">
+                  <time [attr.datetime]="row.checkedAt">{{ checkedLabel(row) }}</time>
+                </small>
+              }
             </td>
             <td class="activity">
               <time>{{ row.activityAt | date: 'short' }}</time
@@ -193,6 +229,7 @@
                   [condition]="row.reconciliation?.condition ?? null"
                   [searchEnabled]="row.status.state !== 'IMPORT_PENDING'"
                   [compact]="true"
+                  [inspectionLead]="true"
                   [whisparrViewUrl]="row.whisparrViewUrl"
                   [hydraAvailable]="!!data()?.hydraConfigured"
                   [importReviewAvailable]="row.status.state === 'IMPORT_PENDING'"
@@ -203,8 +240,14 @@
           </tr>
         } @empty {
           <tr>
-            <td colspan="6">
-              {{ loading() ? 'Loading requests…' : 'No requests match these filters.' }}
+            <td colspan="6" class="empty-cell">
+              @if (loading()) {
+                Loading requests…
+              } @else if (loadError()) {
+                Requests could not be loaded for this scope.
+              } @else {
+                No requests match these filters.
+              }
             </td>
           </tr>
         }
@@ -218,7 +261,7 @@
       (click)="navigate(page - 1)"
     >
       Previous</button
-    ><span>Page {{ page }} · {{ data()?.total ?? 0 }} matching</span
+    ><span>Page {{ page }} · {{ matchingLabel() }}</span
     ><button
       class="app-baseline-button"
       [disabled]="!data()?.hasMore || loading()"

@@ -6,7 +6,10 @@ import {
   normalizeComparableText,
   sceneSourcePriority,
 } from '../providers/catalog/catalog-dedup.util';
-import { CatalogProviderService } from '../providers/catalog/catalog-provider.service';
+import {
+  CatalogProviderService,
+  type ConfiguredCatalogProvider,
+} from '../providers/catalog/catalog-provider.service';
 import {
   decodeCatalogEntityId,
   encodeCatalogEntityId,
@@ -17,9 +20,15 @@ import {
 import { StashdbSortDirection } from '../providers/stashdb/stashdb.adapter';
 import {
   StashdbAdapter,
+  StashdbStudioFeedItem,
   StashdbStudiosFeedResult,
 } from '../providers/stashdb/stashdb.adapter';
 import { TpdbAdapter } from '../providers/tpdb/tpdb.adapter';
+import {
+  buildDirectoryCapabilities,
+  requireSupportedChoice,
+} from '../performers/directory-capabilities.util';
+import type { DiscoveryCapabilitySource } from '../discover/discovery-capabilities';
 import { StudioDetailsDto } from './dto/studio-details.dto';
 import { StudioFeedResponseDto } from './dto/studio-feed-response.dto';
 import { StudioSort } from './dto/studios-query.dto';
@@ -31,6 +40,8 @@ export class StudiosService {
   private static readonly DEFAULT_PER_PAGE = 24;
   private static readonly DEFAULT_SORT: StudioSort = 'NAME';
   private static readonly DEFAULT_DIRECTION: StashdbSortDirection = 'ASC';
+  private static readonly TPDB_FAVORITE_POOL_MAX = 100;
+  private static readonly TPDB_FAVORITE_CONCURRENCY = 5;
 
   constructor(
     private readonly catalogProviderService: CatalogProviderService,
@@ -53,31 +64,83 @@ export class StudiosService {
   ): Promise<StudioFeedResponseDto> {
     if (filters?.source) return this.browseStudios(page, perPage, filters);
 
-    const { providerKey, baseUrl, apiKey } =
+    const provider =
       await this.catalogProviderService.getConfiguredCatalogProvider();
+    const sort = filters?.sort ?? StudiosService.DEFAULT_SORT;
+    const capabilities = await this.loadDirectoryCapabilities(provider, [
+      provider,
+    ]);
+    requireSupportedChoice(capabilities, 'STUDIOS', provider.providerKey, sort);
 
-    const studios = await this.stashdbAdapter.getStudiosFeed({
-      baseUrl,
-      apiKey,
-      page,
-      perPage,
-      name: filters?.name,
-      sort: filters?.sort ?? StudiosService.DEFAULT_SORT,
-      direction: filters?.direction ?? StudiosService.DEFAULT_DIRECTION,
-      favoritesOnly: filters?.favoritesOnly === true,
-    });
-    const networkFavorites = await this.prisma.studioNetworkFavorite.findMany({
-      where: {
-        provider: providerKey,
-        studioId: { in: studios.studios.map(({ id }) => id) },
-      },
-      select: { studioId: true },
-    });
-    const networkFavoriteIds = new Set(networkFavorites.map(({ studioId }) => studioId));
+    let studios: StashdbStudiosFeedResult;
+    let catalogFavoriteIds = new Set<string>();
+    if (provider.providerKey === 'TPDB') {
+      const favoriteRows =
+        (await this.prisma.catalogFavorite?.findMany?.({
+          where: { provider: 'TPDB', entityType: 'STUDIO' },
+          select: { entityId: true },
+        })) ?? [];
+      catalogFavoriteIds = new Set(
+        favoriteRows.map(({ entityId }) => entityId),
+      );
+      if (filters?.favoritesOnly === true) {
+        studios = await this.getTpdbFavoriteStudios(
+          provider,
+          {
+            page,
+            perPage,
+            name: filters?.name,
+            direction: filters?.direction ?? StudiosService.DEFAULT_DIRECTION,
+          },
+          [...catalogFavoriteIds],
+        );
+      } else if (!this.tpdbAdapter) {
+        studios = { total: 0, studios: [], totalKind: 'UNKNOWN' };
+      } else {
+        studios = await this.tpdbAdapter.getStudiosFeed({
+          baseUrl: provider.baseUrl,
+          apiKey: provider.apiKey,
+          page,
+          perPage,
+          name: filters?.name,
+          sort: 'NAME',
+          direction: filters?.direction ?? StudiosService.DEFAULT_DIRECTION,
+        });
+        studios.studios = studios.studios.map((studio) => ({
+          ...studio,
+          isFavorite: catalogFavoriteIds.has(studio.id),
+        }));
+      }
+    } else {
+      studios = await this.stashdbAdapter.getStudiosFeed({
+        baseUrl: provider.baseUrl,
+        apiKey: provider.apiKey,
+        page,
+        perPage,
+        name: filters?.name,
+        sort,
+        direction: filters?.direction ?? StudiosService.DEFAULT_DIRECTION,
+        favoritesOnly: filters?.favoritesOnly === true,
+      });
+    }
 
-    const hasMore = page * perPage < studios.total;
+    const networkFavoriteIds =
+      provider.providerKey === 'TPDB'
+        ? new Set<string>()
+        : new Set(
+            (
+              await this.prisma.studioNetworkFavorite.findMany({
+                where: {
+                  provider: provider.providerKey,
+                  studioId: { in: studios.studios.map(({ id }) => id) },
+                },
+                select: { studioId: true },
+              })
+            ).map(({ studioId }) => studioId),
+          );
 
-    return {
+    const hasMore = page * perPage < (studios.reachableTotal ?? studios.total);
+    const response: StudioFeedResponseDto = {
       total: studios.total,
       page,
       perPage,
@@ -93,6 +156,13 @@ export class StudiosService {
         childStudios: studio.childStudios,
       })),
     };
+    if (studios.totalKind && studios.totalKind !== 'EXACT') {
+      response.totalKind = studios.totalKind;
+    }
+    if (studios.limited) {
+      response.limited = true;
+    }
+    return response;
   }
 
   private async browseStudios(
@@ -128,12 +198,30 @@ export class StudiosService {
         ? await this.catalogProviderService.getStashSource()
         : null;
     const combined = catalogs.length + Number(!!stash) > 1;
-    const usePrefix = combined && page * perPage <= 100;
+    const prefixLimit = 100;
+    const usePrefix = combined && page * perPage <= prefixLimit;
+    const nextUsesPrefix = combined && (page + 1) * perPage <= prefixLimit;
     const query = {
       ...filters,
       page: usePrefix ? 1 : page,
-      perPage: usePrefix ? Math.min((page + 1) * perPage, 100) : perPage,
+      perPage: usePrefix
+        ? Math.min((page + 1) * perPage, prefixLimit)
+        : perPage,
     };
+
+    if (source !== 'STASH' && primary) {
+      const capabilitySource: DiscoveryCapabilitySource = source ?? 'ALL';
+      const capabilities = await this.loadDirectoryCapabilities(
+        primary,
+        catalogs,
+      );
+      requireSupportedChoice(
+        capabilities,
+        'STUDIOS',
+        capabilitySource,
+        query.sort ?? StudiosService.DEFAULT_SORT,
+      );
+    }
 
     const sources = await Promise.allSettled([
       ...catalogs.map(async (provider) => {
@@ -142,7 +230,7 @@ export class StudiosService {
           if (!this.tpdbAdapter)
             return {
               source: key,
-              result: { total: 0, studios: [] },
+              result: { total: 0, studios: [], reachableTotal: 0 },
               networkIds: new Set<string>(),
             };
           const favorites = await this.prisma.catalogFavorite.findMany({
@@ -156,7 +244,11 @@ export class StudiosService {
             ? await this.getTpdbFavoriteStudios(provider, query, [
                 ...favoriteIds,
               ])
-            : await this.tpdbAdapter.getStudiosFeed({ ...provider, ...query });
+            : await this.tpdbAdapter.getStudiosFeed({
+                ...provider,
+                ...query,
+                sort: 'NAME',
+              });
           result.studios = result.studios.map((studio) => ({
             ...studio,
             isFavorite: favoriteIds.has(studio.id),
@@ -203,10 +295,17 @@ export class StudiosService {
     const byName = new Map<string, StudioFeedItemDto>();
     let duplicates = 0;
     let total = 0;
+    let hasLaterSourcePage = false;
     for (const group of groups.sort(
       (a, b) => sceneSourcePriority(a.source) - sceneSourcePriority(b.source),
     )) {
       total += group.result.total;
+      const reachable =
+        'reachableTotal' in group.result &&
+        typeof group.result.reachableTotal === 'number'
+          ? group.result.reachableTotal
+          : group.result.total;
+      if (page * perPage < reachable) hasLaterSourcePage = true;
       for (const studio of group.result.studios) {
         const key = group.source;
         const identity = `${normalizeComparableText(studio.name)}|${normalizeComparableText(studio.parentStudio?.name)}`;
@@ -257,13 +356,37 @@ export class StudiosService {
     }
     const offset = usePrefix ? (page - 1) * perPage : 0;
     total -= duplicates;
-    return {
+    const response: StudioFeedResponseDto = {
       total,
       page,
       perPage,
-      hasMore: page * perPage < total,
+      // Beyond the merged prefix, page N is read separately from each source.
+      hasMore:
+        hasLaterSourcePage || (nextUsesPrefix && items.length > page * perPage),
       items: items.slice(offset, offset + perPage),
     };
+    const unknownTotals = groups.some(
+      (group) =>
+        'totalKind' in group.result && group.result.totalKind === 'UNKNOWN',
+    );
+    const estimatedTotals = groups.some(
+      (group) =>
+        'totalKind' in group.result && group.result.totalKind === 'ESTIMATED',
+    );
+    if (unknownTotals) {
+      response.totalKind = 'UNKNOWN';
+    } else if (estimatedTotals || combined) {
+      response.totalKind = 'ESTIMATED';
+    }
+    if (
+      groups.some(
+        (group) => 'limited' in group.result && group.result.limited === true,
+      ) ||
+      (usePrefix && !nextUsesPrefix)
+    ) {
+      response.limited = true;
+    }
+    return response;
   }
 
   private async getTpdbFavoriteStudios(
@@ -276,30 +399,105 @@ export class StudiosService {
     },
     ids: string[],
   ): Promise<StashdbStudiosFeedResult> {
-    const details = await Promise.allSettled(
-      ids.map((id) => this.tpdbAdapter!.getStudioById(id, provider)),
+    const uniqueIds = [
+      ...new Set(ids.map((id) => id.trim()).filter((id) => id.length > 0)),
+    ];
+    if (uniqueIds.length === 0) {
+      return { total: 0, studios: [], totalKind: 'EXACT' };
+    }
+    const poolIds = uniqueIds.slice(0, StudiosService.TPDB_FAVORITE_POOL_MAX);
+    const limited = uniqueIds.length > poolIds.length;
+    const search = query.name?.trim().toLowerCase() ?? '';
+    const byId = new Map<string, StashdbStudioFeedItem>();
+    let failures = 0;
+
+    await this.runWithConcurrency(
+      poolIds,
+      StudiosService.TPDB_FAVORITE_CONCURRENCY,
+      async (id) => {
+        try {
+          const studio = await this.tpdbAdapter!.getStudioById(id, provider);
+          if (search && !studio.name.toLowerCase().includes(search)) {
+            return;
+          }
+          if (!byId.has(studio.id)) {
+            byId.set(studio.id, {
+              ...studio,
+              isFavorite: true,
+              canFavoriteNetwork: false,
+            });
+          }
+        } catch {
+          failures += 1;
+        }
+      },
     );
-    const studios = details
-      .flatMap((entry) => (entry.status === 'fulfilled' ? [entry.value] : []))
-      .filter(({ name }) =>
-        name.toLowerCase().includes(query.name?.trim().toLowerCase() ?? ''),
-      )
-      .sort(
-        (a, b) =>
-          a.name.localeCompare(b.name) * (query.direction === 'DESC' ? -1 : 1),
-      )
-      .map((studio) => ({
-        ...studio,
-        isFavorite: true,
-        canFavoriteNetwork: false,
-      }));
-    return {
+
+    const direction = query.direction === 'DESC' ? -1 : 1;
+    const studios = [...byId.values()].sort(
+      (left, right) =>
+        left.name.localeCompare(right.name) * direction ||
+        left.id.localeCompare(right.id),
+    );
+    const offset = (query.page - 1) * query.perPage;
+    const result: StashdbStudiosFeedResult = {
       total: studios.length,
-      studios: studios.slice(
-        (query.page - 1) * query.perPage,
-        query.page * query.perPage,
-      ),
+      studios: studios.slice(offset, offset + query.perPage),
     };
+    if (limited || failures > 0) {
+      result.totalKind = 'UNKNOWN';
+    }
+    if (limited) {
+      result.limited = true;
+    }
+    return result;
+  }
+
+  private async getStashSourceOrNull() {
+    if (!this.catalogProviderService.getStashSource) {
+      return null;
+    }
+    try {
+      return await this.catalogProviderService.getStashSource();
+    } catch {
+      return null;
+    }
+  }
+
+  private async loadDirectoryCapabilities(
+    primary: ConfiguredCatalogProvider,
+    providers: readonly ConfiguredCatalogProvider[],
+  ) {
+    const stash = await this.getStashSourceOrNull();
+    return buildDirectoryCapabilities({
+      primarySource: primary.providerKey,
+      configuredCatalogSources: providers.map(
+        (provider) => provider.providerKey,
+      ),
+      stashConfigured: stash !== null,
+    });
+  }
+
+  private async runWithConcurrency<T>(
+    items: readonly T[],
+    limit: number,
+    worker: (item: T) => Promise<void>,
+  ): Promise<void> {
+    let next = 0;
+    const runners = Array.from(
+      { length: Math.min(Math.max(limit, 1), items.length) },
+      async () => {
+        while (true) {
+          const index = next;
+          next += 1;
+          if (index >= items.length) {
+            return;
+          }
+          await worker(items[index]);
+        }
+      },
+    );
+    await Promise.all(runners);
   }
 
   async getStudioById(studioId: string): Promise<StudioDetailsDto> {

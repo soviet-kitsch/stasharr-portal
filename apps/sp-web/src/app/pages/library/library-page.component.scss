@@ -7,6 +7,7 @@
   --library-accent-border: color-mix(in srgb, var(--focus-ring) 48%, transparent);
   --library-accent-bg: color-mix(in srgb, var(--focus-ring) 16%, var(--surface-elevated));
   --library-accent-text: color-mix(in srgb, var(--focus-ring) 82%, var(--text-primary));
+  --library-group-divider: color-mix(in srgb, var(--border-strong) 46%, transparent);
 }
 
 h1,
@@ -38,7 +39,8 @@ a {
 
 .controls-shell {
   margin-top: 0.9rem;
-  --app-section-padding: 0.75rem;
+  --app-section-padding: 0.7rem;
+  --app-section-gap: 0.55rem;
   --app-section-radius: 10px;
 }
 
@@ -49,21 +51,33 @@ a {
   align-items: start;
 }
 
+.control-field--source,
+.control-field--sort {
+  grid-column: span 3;
+}
+
 .control-field--query {
-  grid-column: span 4;
+  grid-column: span 6;
+}
+
+.controls-secondary {
+  display: grid;
+  grid-template-columns: repeat(12, minmax(0, 1fr));
+  gap: 0.6rem;
+  align-items: start;
+}
+
+.controls-secondary[hidden] {
+  display: none;
 }
 
 .control-field--studio,
 .control-field--tag {
-  grid-column: span 3;
-}
-
-.control-field--sort {
-  grid-column: span 2;
+  grid-column: span 4;
 }
 
 .control-field--favorites {
-  grid-column: 1 / -1;
+  grid-column: span 4;
 }
 
 .tag-input-row {
@@ -79,47 +93,53 @@ a {
 
 .sort-direction-toggle,
 .reset-filters-button,
+.filters-toggle,
 .filter-toggle,
 .filter-chip,
 .retry-button {
   font: inherit;
 }
 
-.local-favorites-toggles {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.45rem;
-}
-
+.filters-toggle,
+.reset-filters-button,
 .filter-toggle {
-  min-height: 2.5rem;
+  padding: 0.38rem 0.68rem;
   border-radius: 999px;
   border: 1px solid var(--button-border);
   background: var(--button-bg);
   color: var(--button-text);
-  padding: 0.38rem 0.68rem;
   font-size: 0.74rem;
   font-weight: 700;
   letter-spacing: 0.02em;
   cursor: pointer;
 }
 
+.filters-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+}
+
+.filter-toggle {
+  min-height: 2.5rem;
+}
+
+.filters-toggle[aria-expanded='true'],
 .filter-toggle.is-active {
   border-color: var(--library-accent-border);
   background: var(--library-accent-bg);
   color: var(--library-accent-text);
 }
 
-.reset-filters-button {
-  padding: 0.38rem 0.68rem;
-  border-radius: 999px;
-  border: 1px solid var(--button-border);
-  background: var(--button-bg);
-  color: var(--button-text);
-  font-size: 0.74rem;
+.filters-count {
+  color: inherit;
   font-weight: 700;
-  letter-spacing: 0.02em;
-  cursor: pointer;
+}
+
+.local-favorites-toggles {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
 }
 
 .reset-filters-button:disabled {
@@ -137,6 +157,7 @@ a {
   flex-wrap: wrap;
   align-items: center;
   gap: 0.45rem 0.5rem;
+  min-width: 0;
 }
 
 .active-filters-label {
@@ -151,6 +172,7 @@ a {
   display: flex;
   flex-wrap: wrap;
   gap: 0.45rem;
+  min-width: 0;
 }
 
 .filter-chip {
@@ -161,8 +183,12 @@ a {
   display: inline-flex;
   align-items: center;
   gap: 0.35rem;
+  max-width: 100%;
   padding: 0.28rem 0.58rem;
   font-size: 0.78rem;
+  line-height: 1.35;
+  text-align: start;
+  overflow-wrap: anywhere;
   cursor: pointer;
 }
 
@@ -170,11 +196,35 @@ a {
   font-size: 0.72rem;
 }
 
+// The studio/tag multiselect panels append to <body>, so the unique panel class
+// is styled globally while staying namespaced to the Library. The inline panel
+// style bounds the width; these rules keep long option labels wrapping.
+::ng-deep .library-overlay-panel {
+  max-width: calc(100vw - 2rem);
+
+  :is(.p-multiselect-option, .p-multiselect-item) {
+    min-width: 0;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+}
+
+.library-overlay-option {
+  min-width: 0;
+  flex: 1 1 auto;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 .state-shell {
   margin-top: 0.9rem;
   --app-state-padding: 1rem;
   --app-state-radius: 10px;
   --app-state-gap: 0.65rem;
+}
+
+.error-shell {
+  border-color: color-mix(in srgb, var(--danger) 36%, var(--border-subtle));
 }
 
 .primary-link,
@@ -207,11 +257,120 @@ a {
   padding: 0.36rem 0.64rem;
 }
 
+.result-group {
+  margin-top: 1rem;
+  min-width: 0;
+}
+
+.result-group + .result-group {
+  margin-top: 1.35rem;
+  padding-top: 1.1rem;
+  border-top: 1px solid var(--library-group-divider);
+}
+
+.group-header {
+  display: grid;
+  gap: 0.18rem;
+  margin-bottom: 0.65rem;
+  min-width: 0;
+}
+
+.group-header h2 {
+  font-size: 1rem;
+  font-weight: 700;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.group-meta,
+.group-note {
+  color: var(--text-muted);
+  font-size: 0.78rem;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.group-note {
+  max-width: 72ch;
+}
+
 .grid {
-  margin-top: 0.9rem;
   display: grid;
   gap: 0.72rem;
   grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+}
+
+.grid app-scene-card {
+  container-type: inline-size;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+// Bound the shared card's inner boxes so extreme studio/title text wraps instead
+// of widening the overlay row or pushing the footer actions off the card.
+:host ::ng-deep .grid app-scene-card .media {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: auto 1fr;
+  width: 100%;
+  aspect-ratio: auto;
+  min-height: 70cqi;
+
+  @media (max-width: 560px) {
+    min-height: 62.5cqi;
+  }
+
+  .thumbnail {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+  }
+
+  > * {
+    min-width: 0;
+  }
+
+  .media-top,
+  .media-bottom {
+    position: relative;
+  }
+
+  .media-top,
+  .media-top-right {
+    flex-wrap: wrap;
+  }
+
+  .studio-badge.text-badge {
+    max-width: 54cqi;
+    height: auto;
+    min-height: var(--scene-card-text-badge-height);
+    white-space: normal;
+  }
+
+  .media-top-right,
+  .studio-badge-link,
+  .top-badge {
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .media-footer {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .media-title,
+  .media-meta-row {
+    min-width: 0;
+  }
+
+  .media-title {
+    overflow-wrap: anywhere;
+  }
+
+  .media-bottom {
+    grid-row: 2;
+    align-self: end;
+  }
 }
 
 .load-sentinel {
@@ -232,7 +391,12 @@ a {
   margin-top: 0.5rem;
 }
 
+.load-more-paused {
+  margin-top: 0.5rem;
+}
+
 .reset-filters-button:focus-visible,
+.filters-toggle:focus-visible,
 .filter-toggle:focus-visible,
 .filter-chip:focus-visible,
 .primary-link:focus-visible,
@@ -243,24 +407,39 @@ a {
 }
 
 @media (max-width: 1180px) {
-  .control-field--query,
   .control-field--studio,
-  .control-field--tag,
-  .control-field--sort {
+  .control-field--tag {
     grid-column: span 6;
+  }
+
+  .control-field--favorites {
+    grid-column: 1 / -1;
   }
 }
 
-@media (max-width: 760px) {
-  .page-alert {
-    flex-direction: column;
-    align-items: stretch;
+@media (max-width: 900px) {
+  .controls-row {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.22fr);
   }
 
-  .control-field--query,
+  .control-field--source {
+    grid-column: 1;
+  }
+
+  .control-field--sort {
+    grid-column: 2;
+  }
+
+  .control-field--query {
+    grid-column: 1 / -1;
+  }
+
+  .controls-secondary {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
   .control-field--studio,
   .control-field--tag,
-  .control-field--sort,
   .control-field--favorites {
     grid-column: 1 / -1;
   }
@@ -270,9 +449,43 @@ a {
   }
 }
 
+@media (max-width: 900px), (pointer: coarse) {
+  .controls-shell {
+    --app-control-height: 2.75rem;
+  }
+
+  .reset-filters-button,
+  .filters-toggle,
+  .filter-toggle,
+  .filter-chip,
+  .retry-button,
+  .primary-link,
+  .secondary-link {
+    min-height: 2.75rem;
+  }
+}
+
+@media (max-width: 760px) {
+  .page-alert {
+    flex-direction: column;
+    align-items: stretch;
+  }
+}
+
 @media (max-width: 560px) {
   .grid {
     grid-template-columns: 1fr;
     gap: 0.65rem;
+  }
+}
+
+@media (max-width: 379px) {
+  .controls-row {
+    grid-template-columns: 1fr;
+  }
+
+  .control-field--source,
+  .control-field--sort {
+    grid-column: 1 / -1;
   }
 }

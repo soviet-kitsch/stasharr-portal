@@ -1,15 +1,94 @@
 :host {
   display: block;
   min-height: 100dvh;
+  min-width: 0;
   color: var(--text-primary);
+
+  /* Settings-scoped contrast tokens: keep Aura type/surfaces, fix label legibility. */
+  --settings-link-text: #17558c;
+  --p-button-primary-background: #047857;
+  --p-button-primary-hover-background: #036b4f;
+  --p-button-primary-active-background: #02543d;
+  --p-button-primary-border-color: #047857;
+  --p-button-primary-hover-border-color: #036b4f;
+  --p-button-primary-active-border-color: #02543d;
+  --p-button-primary-color: #ffffff;
+  --p-button-primary-hover-color: #ffffff;
+  --p-button-primary-active-color: #ffffff;
+  --p-button-text-primary-color: #047857;
+  --p-button-text-primary-hover-background: color-mix(in srgb, #047857 8%, transparent);
+  --p-button-text-primary-active-background: color-mix(in srgb, #047857 10%, transparent);
+  --p-message-info-background: #e8f1fb;
+  --p-message-info-border-color: #a9c9e8;
+  --p-message-info-color: #1c4f85;
+  --p-message-success-background: #ecfdf3;
+  --p-message-success-border-color: #a7d9b7;
+  --p-message-success-color: #0b6b3a;
+  --p-message-warn-background: #fefce9;
+  --p-message-warn-border-color: #d9b45c;
+  --p-message-warn-color: #7a4d00;
+  --p-message-error-background: #fdf2f2;
+  --p-message-error-border-color: #e7b0ab;
+  --p-message-error-color: #b42318;
+}
+
+:host-context([data-theme='dark']) {
+  --settings-link-text: var(--tone-info-text);
+  --p-button-primary-background: #6ee7b7;
+  --p-button-primary-hover-background: #a7f3d0;
+  --p-button-primary-active-background: #d1fae5;
+  --p-button-primary-border-color: #6ee7b7;
+  --p-button-primary-hover-border-color: #a7f3d0;
+  --p-button-primary-active-border-color: #d1fae5;
+  --p-button-primary-color: #06281a;
+  --p-button-primary-hover-color: #06281a;
+  --p-button-primary-active-color: #06281a;
+  --p-button-text-primary-color: #6ee7b7;
+  --p-button-text-primary-hover-background: color-mix(in srgb, #6ee7b7 10%, transparent);
+  --p-button-text-primary-active-background: color-mix(in srgb, #6ee7b7 14%, transparent);
+  --p-message-info-background: #1a3350;
+  --p-message-info-border-color: #4b7fb5;
+  --p-message-info-color: #bfdbfe;
+  --p-message-success-background: #123a29;
+  --p-message-success-border-color: #3f8a63;
+  --p-message-success-color: #a7f3d0;
+  --p-message-warn-background: #3d2e12;
+  --p-message-warn-border-color: #8a6a2f;
+  --p-message-warn-color: #fde68a;
+  --p-message-error-background: #3d1c1f;
+  --p-message-error-border-color: #a85a5f;
+  --p-message-error-color: #fecaca;
+}
+
+/* Keep long diagnostics and message internals inside their panels. */
+:host ::ng-deep .p-message {
+  min-width: 0;
+  max-width: 100%;
+}
+
+:host ::ng-deep .p-message-content-wrapper,
+:host ::ng-deep .p-message-content {
+  min-width: 0;
+}
+
+:host ::ng-deep .p-message-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+/* Settings links (nav and About) keep the same accessible accent in both themes. */
+:host ::ng-deep .link-list a {
+  color: var(--settings-link-text);
 }
 
 .settings-shell {
   max-width: min(1220px, 96vw);
   margin: 0 auto;
-  padding: 1.2rem 1rem 1.8rem;
+  padding: 0.9rem 0.9rem 1.5rem;
   display: grid;
-  gap: 1rem;
+  gap: 0.7rem;
+  min-width: 0;
 }
 
 h1,
@@ -19,68 +98,108 @@ p {
 
 .shell-head {
   display: grid;
-  gap: 0.35rem;
-  padding: 1.15rem 1.2rem;
-  border-radius: 22px;
+  gap: 0.3rem;
+  padding: 0.85rem 0.95rem;
+  border-radius: 14px;
   border: 1px solid var(--surface-panel-hero-border);
   background: var(--surface-panel-hero-background);
 }
 
 .shell-copy {
   display: grid;
-  gap: 0.35rem;
+  gap: 0.2rem;
   max-width: 58rem;
+  min-width: 0;
+}
+
+.shell-copy h1 {
+  font-size: clamp(1.3rem, 1.1rem + 0.7vw, 1.65rem);
+  line-height: 1.2;
+  overflow-wrap: anywhere;
 }
 
 .eyebrow {
-  font-size: 0.76rem;
+  font-size: 0.72rem;
   font-weight: 700;
-  letter-spacing: 0.12em;
+  letter-spacing: 0.1em;
   text-transform: uppercase;
   color: var(--text-muted);
 }
 
-.shell-copy p:last-child {
+.shell-lede {
   color: var(--text-muted);
+  font-size: 0.9rem;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
 }
 
 .settings-nav {
   display: flex;
   flex-wrap: wrap;
-  gap: 0.6rem;
+  gap: 0.4rem;
+  min-width: 0;
 }
 
 .settings-nav-link {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-height: 2.5rem;
-  padding: 0.65rem 1rem;
+  min-height: 2.75rem;
+  padding: 0.45rem 0.85rem;
   border-radius: 999px;
   border: 1px solid var(--border-subtle);
   background: color-mix(in srgb, var(--surface-elevated) 88%, transparent);
   color: var(--text-primary);
   text-decoration: none;
   font-weight: 700;
+  font-size: 0.9rem;
+  line-height: 1.2;
+  text-align: center;
+  overflow-wrap: anywhere;
   transition:
     border-color 140ms ease,
-    background-color 140ms ease,
-    transform 140ms ease;
+    background-color 140ms ease;
 }
 
 .settings-nav-link:hover {
   border-color: var(--border-strong);
-  transform: translateY(-1px);
+}
+
+.settings-nav-link:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
 }
 
 .settings-nav-link.active {
   border-color: var(--tone-info-border);
   background: var(--tone-info-background);
-  color: var(--tone-info-text);
+  color: var(--settings-link-text);
 }
 
 @media (max-width: 640px) {
   .settings-shell {
-    padding-inline: 0.85rem;
+    padding-inline: 0.7rem;
+  }
+}
+
+@media (max-width: 420px) {
+  .settings-shell {
+    padding: 0.75rem 0.6rem 1.2rem;
+  }
+
+  .settings-nav {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0.35rem;
+  }
+
+  .settings-nav-link {
+    padding-inline: 0.4rem;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .settings-nav-link {
+    transition: none;
   }
 }

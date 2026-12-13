@@ -1,5 +1,7 @@
 import {
+  BadGatewayException,
   BadRequestException,
+  GoneException,
   Injectable,
   Logger,
   Optional,
@@ -16,9 +18,9 @@ import {
   deduplicateScenes,
   linkedSceneSources,
   normalizeComparableText,
-  sceneSourcePriority,
   type CatalogEntityRef,
   type DeduplicatableScene,
+  type DeduplicatedSceneResult,
 } from '../providers/catalog/catalog-dedup.util';
 import {
   CatalogProviderService,
@@ -35,17 +37,35 @@ import {
   type DiscoverySource,
   type DiscoverySourceFilter,
 } from '../providers/catalog/catalog-provider.util';
-import { StashAdapter } from '../providers/stash/stash.adapter';
+import {
+  StashAdapter,
+  StashAvailabilityIncompleteException,
+} from '../providers/stash/stash.adapter';
 import {
   StashdbAdapter,
-  StashdbScene,
   StashdbSceneDetails,
   StashdbTrendingScenesResult,
 } from '../providers/stashdb/stashdb.adapter';
 import { withStashImageSize } from '../providers/stashdb/stashdb-image-url.util';
 import { TpdbAdapter } from '../providers/tpdb/tpdb.adapter';
+import {
+  buildDiscoveryCapabilities,
+  DISCOVERY_CAPABILITY_SORT_LABELS,
+  DISCOVERY_CAPABILITY_SOURCE_LABELS,
+  findDiscoveryCapabilityChoice,
+  type DiscoveryCapabilitiesInput,
+} from '../discover/discovery-capabilities';
+import {
+  getTpdbFilteredScenes,
+  TPDB_FILTERED_SCENES_LIMITS,
+  type TpdbFilteredScenesFavorites,
+} from '../discover/tpdb-filtered-scenes';
 import { TpdbTrendingService } from '../tpdb-trending/tpdb-trending.service';
-import type { TpdbTrendingStatus } from '../tpdb-trending/tpdb-trending.types';
+import type {
+  SceneWithTrendingEvidence,
+  TpdbTrendingEvidence,
+  TpdbTrendingStatus,
+} from '../tpdb-trending/tpdb-trending.types';
 import { WhisparrAdapter } from '../providers/whisparr/whisparr.adapter';
 import {
   SceneStatusDto,
@@ -55,29 +75,112 @@ import { SceneStatusService } from '../scene-status/scene-status.service';
 import {
   SceneDetailsDto,
   SceneStashAvailabilityDto,
+  SceneStashCheckDto,
+  SceneStashCheckState,
+  SceneStashCopyDto,
   SceneWhisparrAvailabilityDto,
 } from './dto/scene-details.dto';
 import { SceneTagOptionDto } from './dto/scene-tag-option.dto';
-import { ScenesFeedItemDto, ScenesFeedResponseDto } from './dto/scenes-feed.dto';
+import {
+  ScenesFeedCoverageReason,
+  ScenesFeedItemDto,
+  ScenesFeedResponseDto,
+} from './dto/scenes-feed.dto';
 import {
   SceneFavoritesFilter,
   SceneFeedSort,
   SceneTagMatchMode,
   SortDirection,
 } from './dto/scenes-query.dto';
+import {
+  SCENES_COMBINED_LIMITS,
+  ScenesFeedCursorStore,
+  combinedFeedCoverage,
+  combinedFeedFingerprint,
+  combinedFeedHasMore,
+  combinedFeedRowSignature,
+  combinedFeedRowSourceSignature,
+  combinedFeedRowUrls,
+  combinedFeedSourceRef,
+  compareCombinedFeedRows,
+  parseCombinedFeedSourceSignature,
+  summarizeCombinedFeed,
+  withCombinedFeedTimeout,
+  type CombinedFeedCursorState,
+  type CombinedFeedRow,
+  type CombinedFeedSourceFailure,
+  type CombinedFeedSourceState,
+  type ScenesFeedOptions,
+} from './scenes-combined-feed';
 
 interface SourcedScene extends DeduplicatableScene {
   sequenceIndex: number;
   localItem?: LibrarySceneFeedItemDto;
+  trendingEvidence?: TpdbTrendingEvidence;
+}
+
+interface ProviderScenesFeedResult extends StashdbTrendingScenesResult {
+  scenes: SceneWithTrendingEvidence[];
+  trendingStatus?: TpdbTrendingStatus;
+}
+
+interface CombinedFetchBudget {
+  remaining: number;
+  perSource: Map<string, number>;
+  deadline: number;
+}
+
+interface CombinedFeedRequest {
+  page: number;
+  perPage: number;
+  sort: SceneFeedSort;
+  direction: SortDirection;
+  tagIds: string[];
+  tagMode: SceneTagMatchMode;
+  favorites?: SceneFavoritesFilter;
+  studioIds: string[];
+  performerIds: string[];
+  performerMode: SceneTagMatchMode;
+  source?: DiscoverySourceFilter;
+  studioIdentity?: { name: string; parentName?: string };
+  primary: ConfiguredCatalogProvider;
+  providers: ConfiguredCatalogProvider[];
+  includeStash: boolean;
+  resolveStudioIds: (provider: ConfiguredCatalogProvider) => Promise<string[]>;
+  fetchLocal: (
+    page: number,
+    perPage: number,
+  ) => Promise<{
+    total: number;
+    items: LibrarySceneFeedItemDto[];
+    hasMore: boolean;
+  } | null>;
+}
+
+type SceneFeedSelection = Pick<
+  CombinedFeedRequest,
+  'sort' | 'tagIds' | 'tagMode' | 'studioIds' | 'performerIds' | 'performerMode'
+>;
+
+const NETWORK_STUDIO_PREFIX = /^network:/i;
+
+interface LegacyLocalFeed {
+  total: number;
+  items: LibrarySceneFeedItemDto[];
+  hasMore: boolean;
 }
 
 @Injectable()
 export class ScenesService {
   private static readonly DEFAULT_PAGE = 1;
   private static readonly DEFAULT_PER_PAGE = 24;
-  private static readonly MAX_MULTI_PROVIDER_WINDOW = 100;
 
   private readonly logger = new Logger(ScenesService.name);
+  private readonly combinedFeedCursors = new ScenesFeedCursorStore();
+  private readonly combinedFeedInflight = new Map<
+    string,
+    Promise<ScenesFeedResponseDto>
+  >();
 
   constructor(
     private readonly integrationsService: IntegrationsService,
@@ -95,7 +198,7 @@ export class ScenesService {
   async getScenesFeed(
     page = ScenesService.DEFAULT_PAGE,
     perPage = ScenesService.DEFAULT_PER_PAGE,
-    sort: SceneFeedSort = 'TRENDING',
+    requestedSort?: SceneFeedSort,
     direction: SortDirection = 'DESC',
     tagIds: string[] = [],
     tagMode: SceneTagMatchMode = 'OR',
@@ -105,12 +208,29 @@ export class ScenesService {
     performerMode: SceneTagMatchMode = 'OR',
     source?: DiscoverySourceFilter,
     studioIdentity?: { name: string; parentName?: string },
+    options: ScenesFeedOptions = {},
   ): Promise<ScenesFeedResponseDto> {
-    if (source === 'STASH' && sort === 'POPULARITY') {
+    const sort = requestedSort ?? (source === 'STASH' ? 'DATE' : 'TRENDING');
+    const requestedCursor = options.cursor?.trim();
+    if (options.retryFailed === true && !requestedCursor) {
       throw new BadRequestException(
-        'Select StashDB or FansDB to sort scenes by popularity.',
+        'Retrying failed scenes feed sources requires an explicit cursor.',
       );
     }
+    if (requestedCursor && source === 'STASH') {
+      throw new GoneException(
+        'This scenes feed cursor belongs to the combined feed and cannot be used with the local Stash source. Reload the feed.',
+      );
+    }
+
+    const selection: SceneFeedSelection = {
+      sort,
+      tagIds: this.normalizeIds(tagIds),
+      tagMode,
+      studioIds: this.normalizeIds(studioIds),
+      performerIds: this.normalizeIds(performerIds),
+      performerMode,
+    };
 
     const localFeed = async (targetPage: number, targetPerPage: number) => {
       if (!this.libraryScenes) return null;
@@ -118,13 +238,19 @@ export class ScenesService {
         ids
           .filter((id) => id.startsWith('stash:'))
           .map((id) => id.slice('stash:'.length));
-      const localTagIds = localIds(tagIds);
-      let localStudioIds = studioIds.flatMap((id) =>
-        id.startsWith('network:stash:')
-          ? [`network:${id.slice('network:stash:'.length)}`]
+      const localTagIds = localIds(selection.tagIds);
+      let localStudioIds = selection.studioIds.flatMap((id) =>
+        NETWORK_STUDIO_PREFIX.test(id)
+          ? localIds([id.replace(NETWORK_STUDIO_PREFIX, '')]).map(
+              (localId) => `network:${localId}`,
+            )
           : localIds([id]),
       );
-      if (studioIdentity && studioIds.length === 1 && !localStudioIds.length) {
+      if (
+        studioIdentity &&
+        selection.studioIds.length === 1 &&
+        !localStudioIds.length
+      ) {
         const stash = await this.catalogProviderService.getStashSource();
         if (stash) {
           const studios = await this.stashAdapter.browseStudios(stash, {
@@ -135,22 +261,23 @@ export class ScenesService {
           const match = this.findStudioMatch(studios.studios, studioIdentity);
           if (match)
             localStudioIds = [
-              studioIds[0].startsWith('network:')
+              NETWORK_STUDIO_PREFIX.test(selection.studioIds[0])
                 ? `network:${match.id}`
                 : match.id,
             ];
         }
       }
-      const localPerformerIds = localIds(performerIds);
+      const localPerformerIds = localIds(selection.performerIds);
       if (
-        (tagIds.length &&
+        (selection.tagIds.length &&
           (!localTagIds.length ||
-            (tagMode === 'AND' && localTagIds.length !== tagIds.length))) ||
-        (studioIds.length && !localStudioIds.length) ||
-        (performerIds.length &&
+            (tagMode === 'AND' &&
+              localTagIds.length !== selection.tagIds.length))) ||
+        (selection.studioIds.length && !localStudioIds.length) ||
+        (selection.performerIds.length &&
           (!localPerformerIds.length ||
             (performerMode === 'AND' &&
-              localPerformerIds.length !== performerIds.length)))
+              localPerformerIds.length !== selection.performerIds.length)))
       ) {
         return null;
       }
@@ -170,6 +297,13 @@ export class ScenesService {
     };
 
     if (source === 'STASH') {
+      // The local route can return an empty feed without a connected Stash.
+      // Apply its query rules without adding a configuration dependency.
+      this.assertSceneQuery('STASH', selection, {
+        primarySource: null,
+        configuredCatalogSources: [],
+        stashConfigured: true,
+      });
       const local = await localFeed(page, perPage);
       return {
         total: local?.total ?? 0,
@@ -184,22 +318,15 @@ export class ScenesService {
       catalogSourceFilter(source),
     );
     const includeStash = source === 'ALL' && !!this.libraryScenes;
-    if (sort === 'POPULARITY') {
-      if (providers.length !== 1 || includeStash) {
-        throw new BadRequestException(
-          'Select StashDB or FansDB to sort scenes by popularity.',
-        );
-      }
-      if (providers[0].providerKey === 'TPDB') {
-        throw new BadRequestException(
-          'ThePornDB does not support sorting scenes by popularity.',
-        );
-      }
-    }
+    const normalizedStudioIds = selection.studioIds;
+    const isCombinedFeed =
+      source === 'ALL' || (!source && providers.length > 1);
+    // Older ALL requests could use popularity when there was just one catalog
+    // to rank and no local feed. Validate that route as the single source.
+    const routesSingleProvider =
+      !isCombinedFeed ||
+      (sort === 'POPULARITY' && providers.length === 1 && !includeStash);
 
-    const normalizedTagIds = this.normalizeIds(tagIds);
-    const normalizedStudioIds = this.normalizeIds(studioIds);
-    const normalizedPerformerIds = this.normalizeIds(performerIds);
     const resolveStudioIds = async (provider: ConfiguredCatalogProvider) => {
       if (!studioIdentity || normalizedStudioIds.length !== 1)
         return normalizedStudioIds;
@@ -229,195 +356,1210 @@ export class ScenesService {
         primary.providerKey,
       );
       return [
-        normalizedStudioIds[0].startsWith('network:') ? `network:${id}` : id,
+        NETWORK_STUDIO_PREFIX.test(normalizedStudioIds[0])
+          ? `network:${id}`
+          : id,
       ];
     };
 
-    if (providers.length === 1 && !includeStash) {
+    if (requestedCursor && routesSingleProvider) {
+      throw new GoneException(
+        'This scenes feed cursor belongs to the combined feed and cannot be used with this source. Reload the feed.',
+      );
+    }
+
+    if (routesSingleProvider) {
+      this.assertSceneQuery(providers[0].providerKey, selection, {
+        primarySource: primary.providerKey,
+        configuredCatalogSources: [providers[0].providerKey],
+        stashConfigured: false,
+      });
       return this.getSingleProviderScenesFeed(
         providers[0],
         primary.providerKey,
         {
           page,
           perPage,
-          sort,
+          ...selection,
           direction,
-          tagIds: normalizedTagIds,
-          tagMode,
           favorites,
           studioIds: await resolveStudioIds(providers[0]),
-          performerIds: normalizedPerformerIds,
-          performerMode,
         },
       );
     }
 
-    const fetchWindow = Math.min(
-      Math.max(page * perPage + perPage, 48),
-      ScenesService.MAX_MULTI_PROVIDER_WINDOW,
+    return this.getCombinedScenesFeed(
+      {
+        page,
+        perPage,
+        ...selection,
+        direction,
+        favorites,
+        source,
+        studioIdentity,
+        primary,
+        providers,
+        includeStash,
+        resolveStudioIds,
+        fetchLocal: (targetPage, targetPerPage) =>
+          localFeed(targetPage, targetPerPage),
+      },
+      options,
     );
-    const fetchPage = page * perPage <= ScenesService.MAX_MULTI_PROVIDER_WINDOW ? 1 : page;
-    const fetchPerPage =
-      fetchPage === 1 ? fetchWindow : perPage;
+  }
 
-    const catalogResults = Promise.allSettled(
-      providers.map(async (provider) =>
-        this.fetchProviderScenesFeed(provider, primary.providerKey, {
-          page: fetchPage,
-          perPage: fetchPerPage,
-          sort,
-          direction,
-          tagIds: normalizedTagIds,
-          tagMode,
-          favorites,
-          studioIds: await resolveStudioIds(provider),
-          performerIds: normalizedPerformerIds,
-          performerMode,
-        }),
-      ),
+  private combinedCursorExpired(): GoneException {
+    return new GoneException(
+      'This scenes feed cursor expired. Reload the feed to continue.',
     );
-    const [results, localOutcome] = await Promise.all([
-      catalogResults,
-      Promise.allSettled(
-        includeStash ? [localFeed(fetchPage, fetchPerPage)] : [],
-      ),
-    ]);
-    const local =
-      localOutcome[0]?.status === 'fulfilled' ? localOutcome[0].value : null;
-    if (localOutcome[0]?.status === 'rejected')
-      this.logger.warn('Failed to query Stash scenes for the combined feed.');
+  }
 
-    const successful: Array<{
-      provider: ConfiguredCatalogProvider;
-      result: StashdbTrendingScenesResult;
-    }> = [];
-    let primaryError: unknown = null;
-    let firstError: unknown = null;
-
-    results.forEach((outcome, index) => {
-      const provider = providers[index];
-      if (outcome.status === 'fulfilled') {
-        successful.push({ provider, result: outcome.value });
-        return;
-      }
-      if (!firstError) {
-        firstError = outcome.reason;
-      }
-      if (provider.providerKey === primary.providerKey) {
-        primaryError = outcome.reason;
-      }
-      this.logger.warn(
-        `Failed to query scenes feed from ${provider.providerKey}: ${
-          outcome.reason instanceof Error
-            ? outcome.reason.message
-            : 'unknown error'
-        }`,
-      );
-    });
-
-    if (successful.length === 0 && !local) {
-      throw primaryError ?? firstError;
-    }
-
-    const sourcedItems: SourcedScene[] = [];
-    let rawTotalSum = 0;
-    let rawReturnedCount = 0;
-    for (const entry of successful) {
-      rawTotalSum += entry.result.total;
-      rawReturnedCount += entry.result.scenes.length;
-      entry.result.scenes.forEach((scene, index) => {
-        sourcedItems.push({
-          rawId: scene.id,
-          title: scene.title,
-          details: scene.details,
-          imageUrl: scene.imageUrl,
-          studioId: scene.studioId,
-          studioName: scene.studioName,
-          studioImageUrl: scene.studioImageUrl,
-          date: scene.date,
-          releaseDate: scene.releaseDate,
-          productionDate: scene.productionDate,
-          duration: scene.duration,
-          source: entry.provider.providerKey,
-          sourceUrls: scene.sourceUrls,
-          performerNames: scene.performerNames,
-          sequenceIndex: index,
-        });
+  private async getCombinedScenesFeed(
+    params: CombinedFeedRequest,
+    options: ScenesFeedOptions,
+  ): Promise<ScenesFeedResponseDto> {
+    const cursor = options.cursor?.trim();
+    // A continuation must match a feed we already validated. Check its
+    // identity first so changed filters or providers still get a 410.
+    if (!cursor) {
+      this.assertSceneQuery('ALL', params, {
+        primarySource: params.primary.providerKey,
+        configuredCatalogSources: params.providers.map(
+          ({ providerKey }) => providerKey,
+        ),
+        stashConfigured: params.includeStash,
       });
     }
-    if (local) {
-      rawTotalSum += local.total;
-      rawReturnedCount += local.items.length;
-      local.items.forEach((item, index) =>
-        sourcedItems.push({
-          rawId: item.id,
-          title: item.title,
-          details: item.description,
-          imageUrl: item.imageUrl,
-          studioId: item.studioId,
-          studioName: item.studio,
-          studioImageUrl: item.studioImageUrl,
-          date: item.releaseDate,
-          releaseDate: item.releaseDate,
-          productionDate: null,
-          duration: item.duration,
-          source: 'STASH',
-          sequenceIndex: index,
-          localItem: item,
-        }),
+
+    const fingerprint = combinedFeedFingerprint({
+      sort: params.sort,
+      direction: params.direction,
+      perPage: params.perPage,
+      tagIds: params.tagIds,
+      tagMode: params.tagMode,
+      favorites: params.favorites,
+      studioIds: params.studioIds,
+      performerIds: params.performerIds,
+      performerMode: params.performerMode,
+      source: params.source,
+      studioIdentity: params.studioIdentity,
+      providers: params.providers.map(({ providerKey, baseUrl }) => ({
+        providerKey,
+        baseUrl,
+      })),
+      includeStash: params.includeStash,
+    });
+
+    if (cursor) {
+      if (cursor.length > 256) {
+        throw this.combinedCursorExpired();
+      }
+      const state = this.combinedFeedCursors.get(cursor);
+      if (!state) {
+        throw this.combinedCursorExpired();
+      }
+      return this.serveCombinedCursor(
+        state,
+        params,
+        fingerprint,
+        options.retryFailed === true,
       );
     }
 
-    const allSourceRefs = sourcedItems
-      .map((item) => buildSceneSourceRef(item.source, item.rawId))
+    const hint = this.combinedFeedCursors.readLegacy(fingerprint);
+    if (hint && hint.nextPage === params.page) {
+      const hinted = this.combinedFeedCursors.get(hint.token);
+      if (hinted) {
+        return this.serveCombinedCursor(
+          hinted,
+          params,
+          fingerprint,
+          options.retryFailed === true,
+        );
+      }
+    }
+
+    if (params.page === 1) {
+      const state = await this.createCombinedFeedState(params, fingerprint);
+      return this.serveCombinedCursor(
+        state,
+        params,
+        fingerprint,
+        options.retryFailed === true,
+      );
+    }
+
+    const offset = (params.page - 1) * params.perPage;
+    if (offset >= SCENES_COMBINED_LIMITS.maxLegacyDepthRows) {
+      throw new GoneException(
+        'This page is beyond the supported legacy scenes feed depth. Reload the feed.',
+      );
+    }
+
+    return this.scanLegacyCombinedFeed(params, fingerprint);
+  }
+
+  private async serveCombinedCursor(
+    state: CombinedFeedCursorState,
+    params: CombinedFeedRequest,
+    fingerprint: string,
+    retryFailed: boolean,
+  ): Promise<ScenesFeedResponseDto> {
+    if (state.fingerprint !== fingerprint) {
+      throw new GoneException(
+        'This scenes feed cursor does not match the requested filters. Reload the feed.',
+      );
+    }
+    if (state.primaryProviderKey !== params.primary.providerKey) {
+      throw new GoneException(
+        'This scenes feed cursor was issued for a different primary provider. Reload the feed.',
+      );
+    }
+    if (params.page !== state.nextPage) {
+      throw new GoneException(
+        'This scenes feed cursor belongs to a different page. Reload the feed.',
+      );
+    }
+
+    const cached = retryFailed ? state.responseRetry : state.responseNormal;
+    if (cached) {
+      return cached;
+    }
+
+    const key = `${state.token}|${retryFailed ? 'retry' : 'normal'}`;
+    const inflight = this.combinedFeedInflight.get(key);
+    if (inflight) {
+      return inflight;
+    }
+
+    const task = (async () => {
+      const budget = this.createCombinedFetchBudget();
+      const { response, nextState } = await this.produceCombinedPage(
+        state,
+        params,
+        retryFailed,
+        budget,
+      );
+      this.commitCombinedContinuation(
+        state,
+        response,
+        nextState,
+        fingerprint,
+        retryFailed,
+      );
+      return response;
+    })();
+
+    this.combinedFeedInflight.set(key, task);
+    try {
+      return await task;
+    } finally {
+      this.combinedFeedInflight.delete(key);
+    }
+  }
+
+  private async scanLegacyCombinedFeed(
+    params: CombinedFeedRequest,
+    fingerprint: string,
+  ): Promise<ScenesFeedResponseDto> {
+    const budget = this.createCombinedFetchBudget(
+      SCENES_COMBINED_LIMITS.maxLegacyFetchesPerRequest,
+    );
+    let state = await this.createCombinedFeedState(params, fingerprint);
+    let produced: {
+      response: ScenesFeedResponseDto;
+      nextState: CombinedFeedCursorState;
+    } | null = null;
+
+    for (let page = 1; page <= params.page; page += 1) {
+      produced = await this.produceCombinedPage(state, params, false, budget);
+      state = produced.nextState;
+    }
+
+    const response = produced!.response;
+    this.commitCombinedContinuation(
+      null,
+      response,
+      state,
+      fingerprint,
+      false,
+      false,
+    );
+    return response;
+  }
+
+  private createCombinedFetchBudget(
+    total: number = SCENES_COMBINED_LIMITS.maxFetchesPerRequest,
+  ): CombinedFetchBudget {
+    return {
+      remaining: total,
+      perSource: new Map<string, number>(),
+      deadline:
+        this.combinedFeedCursors.now() + SCENES_COMBINED_LIMITS.fetchTimeoutMs,
+    };
+  }
+
+  private combinedSourcePageSize(perPage: number): number {
+    return Math.max(1, Math.min(perPage, 25));
+  }
+
+  private async createCombinedFeedState(
+    params: CombinedFeedRequest,
+    fingerprint: string,
+  ): Promise<CombinedFeedCursorState> {
+    const now = this.combinedFeedCursors.now();
+    const state: CombinedFeedCursorState = {
+      version: 1,
+      token: this.combinedFeedCursors.nextToken(),
+      fingerprint,
+      nextPage: 1,
+      perPage: params.perPage,
+      sort: params.sort,
+      direction: params.direction,
+      primaryProviderKey: params.primary.providerKey,
+      providerKeys: params.providers.map((provider) => provider.providerKey),
+      includeStash: params.includeStash,
+      sources: [],
+      seenRefs: [],
+      seenUrls: [],
+      seenSignatures: [],
+      seenGroups: [],
+      dedupRemoved: 0,
+      emittedCount: 0,
+      limited: false,
+      terminal: false,
+      createdAt: now,
+      lastUsedAt: now,
+    };
+
+    for (const provider of params.providers) {
+      let resolvedStudioIds = params.studioIds;
+      let excludedReason: ScenesFeedCoverageReason | undefined;
+      if (provider.providerKey === 'TPDB' && !this.tpdbAdapter) {
+        excludedReason = 'UNSUPPORTED';
+      } else {
+        let excluded = this.combinedProviderExcluded(
+          provider,
+          params,
+          resolvedStudioIds,
+        );
+        if (
+          excluded &&
+          params.studioIdentity &&
+          params.studioIds.length === 1
+        ) {
+          try {
+            resolvedStudioIds = await withCombinedFeedTimeout(
+              params.resolveStudioIds(provider),
+              SCENES_COMBINED_LIMITS.fetchTimeoutMs,
+            );
+          } catch {
+            resolvedStudioIds = params.studioIds;
+          }
+          excluded = this.combinedProviderExcluded(
+            provider,
+            params,
+            resolvedStudioIds,
+          );
+        }
+        if (excluded) {
+          excludedReason = 'FILTER';
+        }
+      }
+
+      state.sources.push({
+        source: provider.providerKey,
+        providerKey: provider.providerKey,
+        initialised: false,
+        nextPage: 1,
+        buffer: [],
+        fetchedCount: 0,
+        exhausted: !!excludedReason,
+        total: 0,
+        totalKnown: false,
+        lastPageFull: false,
+        resolvedStudioIds: [...resolvedStudioIds],
+        ...(excludedReason
+          ? { excludedReason, degradedReason: undefined }
+          : {}),
+      });
+    }
+
+    if (params.includeStash) {
+      state.sources.push({
+        source: 'STASH',
+        providerKey: null,
+        initialised: false,
+        nextPage: 1,
+        buffer: [],
+        fetchedCount: 0,
+        exhausted: false,
+        total: 0,
+        totalKnown: false,
+        lastPageFull: false,
+        resolvedStudioIds: [],
+      });
+    }
+
+    return state;
+  }
+
+  private combinedProviderExcluded(
+    provider: ConfiguredCatalogProvider,
+    params: CombinedFeedRequest,
+    studioIds: string[],
+  ): boolean {
+    const primaryKey = params.primary.providerKey;
+    return (
+      this.partitionIdsForProvider(
+        params.tagIds,
+        provider.providerKey,
+        primaryKey,
+      ).excludedByOtherProvider ||
+      this.partitionStudioIdsForProvider(
+        studioIds,
+        provider.providerKey,
+        primaryKey,
+      ).excludedByOtherProvider ||
+      this.partitionIdsForProvider(
+        params.performerIds,
+        provider.providerKey,
+        primaryKey,
+      ).excludedByOtherProvider
+    );
+  }
+
+  private cloneCombinedState(
+    state: CombinedFeedCursorState,
+  ): CombinedFeedCursorState {
+    const { responseNormal, responseRetry, ...rest } = state;
+    void responseNormal;
+    void responseRetry;
+    return structuredClone(rest) as CombinedFeedCursorState;
+  }
+
+  private async produceCombinedPage(
+    state: CombinedFeedCursorState,
+    params: CombinedFeedRequest,
+    retryFailed: boolean,
+    budget: CombinedFetchBudget,
+  ): Promise<{
+    response: ScenesFeedResponseDto;
+    nextState: CombinedFeedCursorState;
+  }> {
+    const working = this.cloneCombinedState(state);
+    working.nextPage = state.nextPage;
+
+    const now = this.combinedFeedCursors.now();
+    for (const source of working.sources) {
+      const failure = source.failure;
+      if (!failure || typeof failure.cooldownUntil !== 'number') {
+        continue;
+      }
+      const remaining = failure.cooldownUntil - now;
+      if (remaining > 0) {
+        // Passive pages must report the wait left on the absolute deadline, not
+        // restart the originally reported delay.
+        failure.retryAfterMs = remaining;
+      } else {
+        delete failure.retryAfterMs;
+      }
+    }
+
+    if (working.terminal && (!retryFailed || working.limited)) {
+      return this.produceTerminalCombinedPage(working, params);
+    }
+
+    if (!retryFailed) {
+      const sourcesToInitialise = working.sources.filter(
+        (source) => !source.initialised && !source.excludedReason,
+      );
+      await Promise.all(
+        sourcesToInitialise.map((source) =>
+          this.attemptCombinedSourceFetch(source, params, budget),
+        ),
+      );
+      const results = await this.selectCombinedFeedResults(
+        working,
+        params,
+        budget,
+        null,
+        true,
+      );
+      return this.buildCombinedPage(working, params, results);
+    }
+
+    const retrySources = working.sources.filter(
+      (source) => !source.excludedReason && source.failure?.retryable,
+    );
+    for (const source of retrySources) {
+      await this.attemptCombinedSourceFetch(source, params, budget);
+    }
+    const retryKeys = new Set(retrySources.map((source) => source.source));
+    const results = await this.selectCombinedFeedResults(
+      working,
+      params,
+      budget,
+      retryKeys,
+      false,
+    );
+    return this.buildCombinedPage(working, params, results);
+  }
+
+  private produceTerminalCombinedPage(
+    state: CombinedFeedCursorState,
+    params: CombinedFeedRequest,
+  ): {
+    response: ScenesFeedResponseDto;
+    nextState: CombinedFeedCursorState;
+  } {
+    const totals = summarizeCombinedFeed(
+      state.sources,
+      state.emittedCount,
+      state.dedupRemoved,
+      state.limited,
+    );
+    const nextState = this.cloneCombinedState(state);
+    nextState.token = this.combinedFeedCursors.nextToken();
+    nextState.nextPage = state.nextPage + 1;
+    nextState.terminal = true;
+    const response: ScenesFeedResponseDto = {
+      total: totals.total,
+      page: state.nextPage,
+      perPage: params.perPage,
+      hasMore: false,
+      items: [],
+      totalKind: totals.totalKind,
+      nextCursor: nextState.token,
+      coverage: combinedFeedCoverage(state.sources),
+      ...(totals.limited || state.limited ? { limited: true } : {}),
+    };
+    return { response, nextState };
+  }
+
+  private async selectCombinedFeedResults(
+    state: CombinedFeedCursorState,
+    params: CombinedFeedRequest,
+    budget: CombinedFetchBudget,
+    restrictSources: ReadonlySet<DiscoverySource> | null,
+    allowRefill: boolean,
+  ): Promise<DeduplicatedSceneResult<CombinedFeedRow>[]> {
+    const activeSources = state.sources.filter(
+      (source) =>
+        !source.excludedReason &&
+        (!restrictSources || restrictSources.has(source.source)),
+    );
+    const seenRefs = new Set(state.seenRefs);
+    const seenUrls = new Set(state.seenUrls);
+    const seenQualifiedSignatures = new Set(state.seenSignatures);
+    const seenSignatureSources = new Map<string, Set<DiscoverySource>>();
+    for (const entry of seenQualifiedSignatures) {
+      const parsed = parseCombinedFeedSourceSignature(entry);
+      if (!parsed) {
+        continue;
+      }
+      const owners = seenSignatureSources.get(parsed.signature) ?? new Set();
+      owners.add(parsed.source);
+      seenSignatureSources.set(parsed.signature, owners);
+    }
+    const seenGroups = new Set(state.seenGroups);
+    const selected: DeduplicatedSceneResult<CombinedFeedRow>[] = [];
+    /**
+     * A title/date/studio match only proves duplication across sources. The
+     * same provider repeating every comparable field still shows distinct ids.
+     */
+    const signatureSeenFromOtherSource = (
+      signatures: ReadonlySet<string>,
+      sources: ReadonlySet<DiscoverySource>,
+    ): boolean => {
+      for (const signature of signatures) {
+        const owners = seenSignatureSources.get(signature);
+        if (!owners) {
+          continue;
+        }
+        for (const owner of owners) {
+          if (!sources.has(owner)) {
+            return true;
+          }
+        }
+      }
+      return false;
+    };
+
+    for (let iteration = 0; iteration < 16; iteration += 1) {
+      if (selected.length >= params.perPage) {
+        break;
+      }
+
+      let progressed = false;
+      if (allowRefill) {
+        for (const source of activeSources) {
+          if (
+            source.buffer.length > 0 ||
+            source.exhausted ||
+            source.failure ||
+            !source.initialised
+          ) {
+            continue;
+          }
+          const beforeFetched = source.fetchedCount;
+          const beforeFailure = source.failure;
+          const beforeExhausted = source.exhausted;
+          await this.attemptCombinedSourceFetch(source, params, budget);
+          if (
+            source.fetchedCount !== beforeFetched ||
+            source.failure !== beforeFailure ||
+            source.exhausted !== beforeExhausted
+          ) {
+            progressed = true;
+          }
+        }
+      }
+
+      const pool = activeSources.flatMap((source) => source.buffer);
+      if (pool.length === 0) {
+        break;
+      }
+
+      const poolByRef = new Map(
+        pool.map((row) => [combinedFeedSourceRef(row), row]),
+      );
+      const refs = [...poolByRef.keys()];
+      const { crossRefGroups } = await this.loadLibrarySceneCrossRefs(refs);
+      const deduped = deduplicateScenes(pool, crossRefGroups);
+
+      const identities = deduped.map((result) => {
+        const resultRefs = result.matchedRefs
+          .map((ref) => buildSceneSourceRef(ref.provider, ref.rawId))
+          .filter((ref): ref is string => !!ref);
+        const rows = resultRefs
+          .map((ref) => poolByRef.get(ref))
+          .filter((row): row is CombinedFeedRow => !!row);
+        const urls = new Set<string>();
+        const signatures = new Set<string>();
+        const sourceSignatures = new Set<string>();
+        const sources = new Set<DiscoverySource>();
+        for (const row of [...rows, result.scene]) {
+          sources.add(row.source);
+          for (const url of combinedFeedRowUrls(row)) {
+            urls.add(url);
+          }
+          // Use the catalog matcher's minimum evidence for the studio shortcut.
+          // A title and date alone cannot identify a scene across providers.
+          if (
+            row.source === 'STASH' ||
+            normalizeComparableText(row.title).length < 4 ||
+            normalizeComparableText(row.studioName).length < 3
+          ) {
+            continue;
+          }
+          const signature = combinedFeedRowSignature(row);
+          if (signature) {
+            signatures.add(signature);
+          }
+          const sourceSignature = combinedFeedRowSourceSignature(row);
+          if (sourceSignature) {
+            sourceSignatures.add(sourceSignature);
+          }
+        }
+        const groups = new Set<string>();
+        for (const ref of resultRefs) {
+          const group = crossRefGroups.get(ref);
+          if (group) {
+            groups.add(group);
+          }
+        }
+        const isSeen =
+          resultRefs.some((ref) => seenRefs.has(ref)) ||
+          [...urls].some((url) => seenUrls.has(url)) ||
+          signatureSeenFromOtherSource(signatures, sources) ||
+          [...groups].some((group) => seenGroups.has(group));
+        return {
+          result,
+          refs: resultRefs,
+          urls,
+          sources,
+          signatures,
+          sourceSignatures,
+          groups,
+          isSeen,
+        };
+      });
+
+      identities.sort((a, b) =>
+        compareCombinedFeedRows(params.sort, params.direction)(
+          a.result.scene,
+          b.result.scene,
+        ),
+      );
+
+      const roundConsumed = new Set<string>();
+      const initialBySource = new Map<DiscoverySource, number>(
+        activeSources.map((source) => [source.source, source.buffer.length]),
+      );
+      const remainingBySource = new Map<DiscoverySource, number>(
+        initialBySource,
+      );
+      const needsRefill = (): boolean =>
+        activeSources.some(
+          (source) =>
+            (initialBySource.get(source.source) ?? 0) > 0 &&
+            (remainingBySource.get(source.source) ?? 0) === 0 &&
+            !source.exhausted &&
+            !source.failure,
+        );
+      const consumeIdentity = (identity: (typeof identities)[number]) => {
+        for (const ref of identity.refs) {
+          if (roundConsumed.has(ref)) {
+            continue;
+          }
+          roundConsumed.add(ref);
+          const row = poolByRef.get(ref);
+          if (!row) {
+            continue;
+          }
+          remainingBySource.set(
+            row.source,
+            Math.max(0, (remainingBySource.get(row.source) ?? 0) - 1),
+          );
+        }
+      };
+      const isIdentitySeen = (identity: (typeof identities)[number]) =>
+        identity.isSeen ||
+        identity.refs.some((ref) => seenRefs.has(ref)) ||
+        [...identity.urls].some((url) => seenUrls.has(url)) ||
+        signatureSeenFromOtherSource(identity.signatures, identity.sources) ||
+        [...identity.groups].some((group) => seenGroups.has(group));
+
+      let pickedThisRound = 0;
+      let refillPending = false;
+      for (const identity of identities) {
+        if (isIdentitySeen(identity)) {
+          consumeIdentity(identity);
+          state.dedupRemoved += identity.refs.length;
+          // The consumed seen rows may have been a source's last buffered head:
+          // refill before letting a lower-priority old row go out.
+          if (needsRefill()) {
+            refillPending = true;
+            break;
+          }
+          continue;
+        }
+
+        consumeIdentity(identity);
+        for (const ref of identity.refs) {
+          if (!seenRefs.has(ref)) {
+            seenRefs.add(ref);
+            state.seenRefs.push(ref);
+          }
+        }
+        for (const url of identity.urls) {
+          if (!seenUrls.has(url)) {
+            seenUrls.add(url);
+            state.seenUrls.push(url);
+          }
+        }
+        for (const entry of identity.sourceSignatures) {
+          if (seenQualifiedSignatures.has(entry)) {
+            continue;
+          }
+          seenQualifiedSignatures.add(entry);
+          state.seenSignatures.push(entry);
+          const parsed = parseCombinedFeedSourceSignature(entry);
+          if (!parsed) {
+            continue;
+          }
+          const owners =
+            seenSignatureSources.get(parsed.signature) ?? new Set();
+          owners.add(parsed.source);
+          seenSignatureSources.set(parsed.signature, owners);
+        }
+        for (const group of identity.groups) {
+          if (!seenGroups.has(group)) {
+            seenGroups.add(group);
+            state.seenGroups.push(group);
+          }
+        }
+        state.dedupRemoved += Math.max(0, identity.refs.length - 1);
+        selected.push(identity.result);
+        pickedThisRound += 1;
+
+        if (selected.length >= params.perPage) {
+          break;
+        }
+        // Never emit past the point where a source emptied while it still has
+        // more upstream pages: refill it first so the head merge stays sorted.
+        if (needsRefill()) {
+          break;
+        }
+      }
+
+      for (const source of activeSources) {
+        source.buffer = source.buffer.filter(
+          (row) => !roundConsumed.has(combinedFeedSourceRef(row)),
+        );
+      }
+
+      if (pickedThisRound === 0 && !progressed && !refillPending) {
+        break;
+      }
+    }
+
+    if (
+      selected.length < params.perPage &&
+      activeSources.some(
+        (source) =>
+          !source.exhausted && !source.failure && source.buffer.length === 0,
+      )
+    ) {
+      state.limited = true;
+    }
+
+    return selected;
+  }
+
+  private async attemptCombinedSourceFetch(
+    source: CombinedFeedSourceState,
+    params: CombinedFeedRequest,
+    budget: CombinedFetchBudget,
+  ): Promise<void> {
+    const now = this.combinedFeedCursors.now();
+    if (source.failure?.cooldownUntil && source.failure.cooldownUntil > now) {
+      source.failure.retryAfterMs = source.failure.cooldownUntil - now;
+      return;
+    }
+    if (source.providerKey) {
+      await this.fetchCombinedProviderSource(source, params, budget);
+    } else {
+      await this.fetchCombinedLocalSource(source, params, budget);
+    }
+  }
+
+  private consumeCombinedFetchBudget(
+    source: CombinedFeedSourceState,
+    budget: CombinedFetchBudget,
+  ): boolean {
+    if (
+      budget.remaining <= 0 ||
+      this.combinedFeedCursors.now() >= budget.deadline
+    ) {
+      return false;
+    }
+    const used = budget.perSource.get(source.source) ?? 0;
+    if (used >= SCENES_COMBINED_LIMITS.maxFetchesPerSourcePerRequest) {
+      return false;
+    }
+    budget.remaining -= 1;
+    budget.perSource.set(source.source, used + 1);
+    return true;
+  }
+
+  private async fetchCombinedProviderSource(
+    source: CombinedFeedSourceState,
+    params: CombinedFeedRequest,
+    budget: CombinedFetchBudget,
+  ): Promise<void> {
+    if (!this.consumeCombinedFetchBudget(source, budget)) {
+      this.markCombinedSourceLimited(source);
+      return;
+    }
+    const provider = params.providers.find(
+      (candidate) => candidate.providerKey === source.providerKey,
+    );
+    if (!provider) {
+      source.failure = { reason: 'UNAVAILABLE', retryable: true };
+      source.initialised = true;
+      return;
+    }
+
+    const pageNumber = Math.max(1, source.nextPage);
+    const pageSize = this.combinedSourcePageSize(params.perPage);
+    const timeout = Math.max(
+      1,
+      budget.deadline - this.combinedFeedCursors.now(),
+    );
+
+    try {
+      const result = await withCombinedFeedTimeout(
+        this.fetchProviderScenesFeed(provider, params.primary.providerKey, {
+          page: pageNumber,
+          perPage: pageSize,
+          sort: params.sort,
+          direction: params.direction,
+          tagIds: params.tagIds,
+          tagMode: params.tagMode,
+          favorites: params.favorites,
+          studioIds: source.resolvedStudioIds,
+          performerIds: params.performerIds,
+          performerMode: params.performerMode,
+        }),
+        timeout,
+      );
+      const advance = this.applyCombinedProviderResult(
+        source,
+        provider.providerKey,
+        result,
+        pageSize,
+      );
+      if (!source.failure && advance) {
+        source.nextPage = pageNumber + 1;
+      }
+    } catch (error) {
+      source.failure = this.classifyCombinedFailure(error);
+      this.logger.warn(
+        `Combined scenes feed omitted ${source.source} for this page.`,
+      );
+    } finally {
+      source.initialised = true;
+    }
+  }
+
+  /**
+   * Applies one provider page. Returns false when the offset must not advance
+   * because the payload cannot reach a known positive total (for example an
+   * empty or malformed page): that source stops with INCOMPLETE coverage so the
+   * original mismatch is not skipped by scanning further pages.
+   */
+  private applyCombinedProviderResult(
+    source: CombinedFeedSourceState,
+    providerKey: ConfiguredCatalogProvider['providerKey'],
+    result: ProviderScenesFeedResult,
+    pageSize: number,
+  ): boolean {
+    const scenes = Array.isArray(result?.scenes) ? result.scenes : [];
+    const baseRank = source.fetchedCount;
+    const rows: SourcedScene[] = scenes.map((scene, index) => ({
+      rawId: scene.id,
+      title: scene.title,
+      details: scene.details,
+      imageUrl: scene.imageUrl,
+      studioId: scene.studioId,
+      studioName: scene.studioName,
+      studioImageUrl: scene.studioImageUrl,
+      date: scene.date,
+      releaseDate: scene.releaseDate,
+      productionDate: scene.productionDate,
+      duration: scene.duration,
+      source: providerKey,
+      sourceUrls: scene.sourceUrls,
+      performerNames: scene.performerNames,
+      ...(scene.trendingEvidence
+        ? { trendingEvidence: scene.trendingEvidence }
+        : {}),
+      sequenceIndex: baseRank + index,
+    }));
+
+    source.buffer.push(...rows);
+    source.fetchedCount += rows.length;
+    const reportedTotal =
+      typeof result?.total === 'number' && Number.isFinite(result.total)
+        ? Math.max(0, Math.trunc(result.total))
+        : null;
+    source.total = reportedTotal ?? source.total;
+    source.totalKnown =
+      reportedTotal !== null &&
+      (result as { totalKnown?: unknown }).totalKnown !== false;
+    source.lastPageFull = rows.length >= pageSize;
+
+    if (source.totalKnown && source.fetchedCount < source.total) {
+      if (rows.length === 0) {
+        source.exhausted = true;
+        source.degradedReason ??= 'INCOMPLETE';
+        source.failure = undefined;
+        return false;
+      }
+    }
+
+    source.exhausted = source.totalKnown
+      ? source.fetchedCount >= source.total
+      : !source.lastPageFull;
+
+    if ((result as { incomplete?: unknown }).incomplete === true) {
+      source.degradedReason = 'INCOMPLETE';
+    }
+    const trendingState = result?.trendingStatus?.state;
+    if (trendingState === 'BUILDING') {
+      source.degradedReason ??= 'BUILDING';
+    } else if (trendingState === 'STALE') {
+      source.degradedReason ??= 'STALE';
+    } else if (trendingState === 'FAILED') {
+      source.failure = { reason: 'UNAVAILABLE', retryable: true };
+      source.exhausted = false;
+      return false;
+    }
+
+    source.failure = undefined;
+    return true;
+  }
+
+  private async fetchCombinedLocalSource(
+    source: CombinedFeedSourceState,
+    params: CombinedFeedRequest,
+    budget: CombinedFetchBudget,
+  ): Promise<void> {
+    if (!this.consumeCombinedFetchBudget(source, budget)) {
+      this.markCombinedSourceLimited(source);
+      return;
+    }
+    const pageNumber = Math.max(1, source.nextPage);
+    const pageSize = this.combinedSourcePageSize(params.perPage);
+    const timeout = Math.max(
+      1,
+      budget.deadline - this.combinedFeedCursors.now(),
+    );
+
+    try {
+      const feed: LegacyLocalFeed | null = await withCombinedFeedTimeout(
+        params.fetchLocal(pageNumber, pageSize),
+        timeout,
+      );
+      if (!feed) {
+        source.excludedReason = 'FILTER';
+        source.exhausted = true;
+        return;
+      }
+      const baseRank = source.fetchedCount;
+      const rows: CombinedFeedRow[] = feed.items.map((item, index) => ({
+        rawId: item.id,
+        title: item.title,
+        details: item.description,
+        imageUrl: item.imageUrl,
+        studioId: item.studioId,
+        studioName: item.studio,
+        studioImageUrl: item.studioImageUrl,
+        date: item.releaseDate,
+        releaseDate: item.releaseDate,
+        productionDate: null,
+        duration: item.duration,
+        source: 'STASH',
+        sequenceIndex: baseRank + index,
+        localItem: item,
+      }));
+      source.buffer.push(...rows);
+      source.fetchedCount += rows.length;
+      source.total =
+        typeof feed.total === 'number' && Number.isFinite(feed.total)
+          ? Math.max(0, Math.trunc(feed.total))
+          : source.fetchedCount;
+      source.totalKnown = true;
+      source.lastPageFull = rows.length >= pageSize;
+      source.exhausted =
+        feed.hasMore === false || source.fetchedCount >= source.total;
+      // Only real local fallback rows make TRENDING partially unsupported; an
+      // empty local library must not turn a healthy empty feed into a fault.
+      if (params.sort === 'TRENDING' && rows.length > 0) {
+        source.degradedReason ??= 'UNSUPPORTED';
+      }
+      source.failure = undefined;
+      source.nextPage = pageNumber + 1;
+    } catch (error) {
+      source.failure = this.classifyCombinedFailure(error);
+      this.logger.warn('Failed to query Stash scenes for the combined feed.');
+    } finally {
+      source.initialised = true;
+    }
+  }
+
+  private markCombinedSourceLimited(source: CombinedFeedSourceState): void {
+    source.limited = true;
+    source.degradedReason ??= 'LIMIT';
+    source.initialised = true;
+  }
+
+  private classifyCombinedFailure(error: unknown): CombinedFeedSourceFailure {
+    const retryAfterMs = readCombinedRetryAfterMs(error);
+    if (retryAfterMs !== undefined) {
+      return {
+        reason: 'RATE_LIMITED',
+        retryable: true,
+        ...(typeof retryAfterMs === 'number'
+          ? {
+              retryAfterMs,
+              cooldownUntil:
+                this.combinedFeedCursors.now() + Math.max(0, retryAfterMs),
+            }
+          : {}),
+      };
+    }
+    if (isCombinedTimeoutError(error)) {
+      return { reason: 'TIMEOUT', retryable: true };
+    }
+    if (hasCombinedFlag(error, 'incomplete')) {
+      return { reason: 'INCOMPLETE', retryable: true };
+    }
+    return { reason: 'UNAVAILABLE', retryable: true };
+  }
+
+  private async buildCombinedPage(
+    state: CombinedFeedCursorState,
+    params: CombinedFeedRequest,
+    results: DeduplicatedSceneResult<CombinedFeedRow>[],
+  ): Promise<{
+    response: ScenesFeedResponseDto;
+    nextState: CombinedFeedCursorState;
+  }> {
+    const winners = results.map((result) => result.scene);
+    const winnerRefs = results
+      .flatMap((result) =>
+        result.matchedRefs.map((ref) =>
+          buildSceneSourceRef(ref.provider, ref.rawId),
+        ),
+      )
       .filter((ref): ref is string => !!ref);
-    const { crossRefGroups, stashOwnedRefs, membership } =
-      await this.loadLibrarySceneCrossRefs(allSourceRefs);
+    const { stashOwnedRefs, membership } =
+      await this.loadLibrarySceneCrossRefs(winnerRefs);
 
-    const deduped = deduplicateScenes(sourcedItems, crossRefGroups);
-    const removedDuplicates = Math.max(0, rawReturnedCount - deduped.length);
-    const sorted = this.sortDedupedScenes(deduped, sort, direction);
-
-    const sliceStart = fetchPage === 1 ? (page - 1) * perPage : 0;
-    const pageWinners = sorted.slice(sliceStart, sliceStart + perPage);
-
-    const stashdbRawIds = pageWinners
-      .filter((entry) => entry.scene.source === 'STASHDB')
-      .map((entry) => entry.scene.rawId);
+    const stashdbRawIds = winners
+      .filter((scene) => scene.source === 'STASHDB')
+      .map((scene) => scene.rawId);
     const stashdbStatuses =
       stashdbRawIds.length > 0
         ? await this.sceneStatusService.resolveForScenes(stashdbRawIds)
         : new Map<string, SceneStatusDto>();
 
-    const total = Math.max(
-      deduped.length,
-      rawTotalSum - removedDuplicates,
+    const emittedCount = state.emittedCount + winners.length;
+    const totals = summarizeCombinedFeed(
+      state.sources,
+      emittedCount,
+      state.dedupRemoved,
+      state.limited,
     );
+    const hasMore = combinedFeedHasMore(state.sources);
 
-    return {
-      total,
-      page,
-      perPage,
-      hasMore: page * perPage < total,
-      items: pageWinners.map((entry) =>
+    if (this.shouldFailCombinedFeed(state, winners.length)) {
+      throw new BadGatewayException({
+        statusCode: 502,
+        message: 'No catalog source returned scenes for this feed.',
+        coverage: combinedFeedCoverage(state.sources),
+      });
+    }
+
+    const nextState = this.cloneCombinedState(state);
+    nextState.token = this.combinedFeedCursors.nextToken();
+    nextState.nextPage = state.nextPage + 1;
+    nextState.emittedCount = emittedCount;
+    nextState.terminal = !hasMore;
+
+    const response: ScenesFeedResponseDto = {
+      total: totals.total,
+      page: state.nextPage,
+      perPage: params.perPage,
+      hasMore,
+      items: results.map((result) =>
         this.toFeedDtoFromWinner(
-          entry.scene,
+          result.scene,
           [
             ...new Set([
-              ...entry.sources,
-              ...entry.matchedRefs.flatMap(
+              ...result.sources,
+              ...result.matchedRefs.flatMap(
                 ({ provider, rawId }) =>
                   membership.get(buildSceneSourceRef(provider, rawId) ?? '') ??
                   [],
               ),
             ]),
           ],
-          entry.matchedRefs,
-          primary.providerKey,
+          result.matchedRefs,
+          state.primaryProviderKey,
           stashdbStatuses,
           stashOwnedRefs,
         ),
       ),
+      totalKind: totals.totalKind,
+      nextCursor: nextState.token,
+      coverage: combinedFeedCoverage(state.sources),
+      ...(totals.limited || state.limited ? { limited: true } : {}),
+    };
+
+    return { response, nextState };
+  }
+
+  private shouldFailCombinedFeed(
+    state: CombinedFeedCursorState,
+    emittedThisPage: number,
+  ): boolean {
+    const relevantCatalogs = state.sources.filter(
+      (source) => !!source.providerKey && !source.excludedReason,
+    );
+    if (relevantCatalogs.length === 0) {
+      return false;
+    }
+    const allCatalogsFailed = relevantCatalogs.every(
+      (source) => !!source.failure,
+    );
+    if (!allCatalogsFailed || state.emittedCount > 0 || emittedThisPage > 0) {
+      return false;
+    }
+    const local = state.sources.find((source) => source.source === 'STASH');
+    const localEmpty =
+      !local ||
+      !!local.excludedReason ||
+      !!local.failure ||
+      local.fetchedCount === 0;
+    return localEmpty;
+  }
+
+  private commitCombinedContinuation(
+    state: CombinedFeedCursorState | null,
+    response: ScenesFeedResponseDto,
+    nextState: CombinedFeedCursorState,
+    fingerprint: string,
+    retryFailed: boolean,
+    cacheResponse = true,
+  ): void {
+    const stored = this.combinedFeedCursors.set(nextState);
+    if (!stored) {
+      const limitedTerminal = this.createLimitedTerminalState(nextState);
+      this.combinedFeedCursors.set(limitedTerminal);
+      response.nextCursor = limitedTerminal.token;
+      response.limited = true;
+      response.hasMore = false;
+      if (response.totalKind === 'EXACT') {
+        response.totalKind = 'ESTIMATED';
+      }
+    }
+
+    if (state && cacheResponse) {
+      if (retryFailed) {
+        state.responseRetry = response;
+      } else {
+        state.responseNormal = response;
+      }
+    }
+
+    // A selective retry continuation only covers the retried sources; sharing
+    // it as a page-only hint would skip the healthy sources' pending rows.
+    if (!retryFailed) {
+      this.combinedFeedCursors.rememberLegacy(
+        fingerprint,
+        nextState.nextPage,
+        response.nextCursor ?? nextState.token,
+      );
+    }
+  }
+
+  private createLimitedTerminalState(
+    state: CombinedFeedCursorState,
+  ): CombinedFeedCursorState {
+    const now = this.combinedFeedCursors.now();
+    return {
+      ...state,
+      token: this.combinedFeedCursors.nextToken(),
+      sources: state.sources.map((source) => ({
+        ...source,
+        buffer: [],
+        exhausted: true,
+        failure: source.failure ? { ...source.failure } : undefined,
+      })),
+      seenRefs: [],
+      seenUrls: [],
+      seenSignatures: [],
+      seenGroups: [],
+      limited: true,
+      terminal: true,
+      createdAt: now,
+      lastUsedAt: now,
+      responseNormal: undefined,
+      responseRetry: undefined,
     };
   }
 
@@ -539,9 +1681,16 @@ export class ScenesService {
     const whisparrRequestable = isWhisparrRequestableProvider(
       targetProvider.providerKey,
     );
-    const stash = await this.resolveStashAvailability(
+    const stashResult = await this.resolveStashAvailability(
       scene.id,
       targetProvider.providerKey,
+    );
+    const stash = stashResult.stash;
+    const stashCheck = await this.resolveStashCheck(
+      scene.id,
+      stashResult.state,
+      targetProvider.providerKey,
+      primary.providerKey,
     );
 
     const [status, studioFavorite, networkFavorite, whisparr] =
@@ -549,10 +1698,12 @@ export class ScenesService {
         whisparrRequestable
           ? this.sceneStatusService.resolveForScene(scene.id)
           : Promise.resolve<SceneStatusDto>(
-              stash?.exists ? { state: 'AVAILABLE' } : { state: 'NOT_REQUESTED' },
+              stash?.exists
+                ? { state: 'AVAILABLE' }
+                : { state: 'NOT_REQUESTED' },
             ),
         targetProvider.providerKey === 'TPDB' && scene.studioId
-          ? this.prisma.catalogFavorite?.findUnique?.({
+          ? (this.prisma.catalogFavorite?.findUnique?.({
               where: {
                 provider_entityType_entityId: {
                   provider: 'TPDB',
@@ -560,7 +1711,7 @@ export class ScenesService {
                   entityId: scene.studioId,
                 },
               },
-            }) ?? Promise.resolve(null)
+            }) ?? Promise.resolve(null))
           : Promise.resolve(null),
         targetProvider.providerKey !== 'TPDB' && scene.studioId
           ? this.prisma.studioNetworkFavorite.findUnique({
@@ -633,6 +1784,7 @@ export class ScenesService {
       sources: [targetProvider.providerKey],
       status,
       stash,
+      stashCheck,
       whisparr,
       whisparrRequestable,
       whisparrUnavailableReason: whisparrRequestable
@@ -737,11 +1889,22 @@ export class ScenesService {
       this.loadLibrarySceneCrossRefs(refs),
     ]);
 
+    const exact = scenes.totalKnown !== false && scenes.incomplete !== true;
+    const hasMore = exact
+      ? options.page * options.perPage < scenes.total
+      : scenes.scenes.length >= options.perPage;
+
     return {
       total: scenes.total,
       page: options.page,
       perPage: options.perPage,
-      hasMore: options.page * options.perPage < scenes.total,
+      hasMore,
+      ...(exact
+        ? {}
+        : {
+            totalKind: scenes.total > 0 ? 'ESTIMATED' : 'UNKNOWN',
+            limited: true,
+          }),
       ...('trendingStatus' in scenes && scenes.trendingStatus
         ? { trendingStatus: scenes.trendingStatus }
         : {}),
@@ -798,9 +1961,7 @@ export class ScenesService {
       performerIds: string[];
       performerMode: SceneTagMatchMode;
     },
-  ): Promise<
-    StashdbTrendingScenesResult & { trendingStatus?: TpdbTrendingStatus }
-  > {
+  ): Promise<ProviderScenesFeedResult> {
     const partitionedTags = this.partitionIdsForProvider(
       options.tagIds,
       provider.providerKey,
@@ -844,7 +2005,8 @@ export class ScenesService {
           favorites: options.favorites,
         });
         if (
-          result.trendingStatus.state === 'BUILDING' &&
+          (result.trendingStatus.state === 'BUILDING' ||
+            result.trendingStatus.state === 'FAILED') &&
           result.trendingStatus.trackedCount === 0
         ) {
           this.tpdbTrendingService.triggerRefreshIfDue('feed-request');
@@ -852,105 +2014,44 @@ export class ScenesService {
         return result;
       }
 
-      if (!this.tpdbAdapter) {
-        return { total: 0, scenes: [] };
-      }
-
-      if (options.favorites) {
-        const favoriteRows =
-          (await this.prisma.catalogFavorite?.findMany?.({
-            where: { provider: 'TPDB' },
-            select: { entityType: true, entityId: true },
-          })) ?? [];
-        const favPerformerIds = favoriteRows
-          .filter((row) => row.entityType === 'PERFORMER')
-          .map((row) => row.entityId);
-        const favStudioIds = favoriteRows
-          .filter((row) => row.entityType === 'STUDIO')
-          .map((row) => row.entityId);
-
-        if (
-          options.favorites === 'PERFORMER' &&
-          partitionedPerformers.matchingIds.length === 0
-        ) {
-          if (favPerformerIds.length === 0) {
-            return { total: 0, scenes: [] };
-          }
-          return this.tpdbAdapter.getScenesBySort({
-            baseUrl: provider.baseUrl,
-            apiKey: provider.apiKey,
-            page: options.page,
-            perPage: options.perPage,
-            sort: options.sort,
-            direction: options.direction,
-            studioIds: partitionedStudios.matchingIds,
-            performerIds: favPerformerIds,
-            performerMode: 'OR',
-            tagFilter:
-              partitionedTags.matchingIds.length > 0
-                ? {
-                    tagIds: partitionedTags.matchingIds,
-                    mode: options.tagMode,
-                  }
-                : undefined,
-          });
-        }
-
-        if (
-          options.favorites === 'STUDIO' &&
-          partitionedStudios.matchingIds.length === 0
-        ) {
-          if (favStudioIds.length === 0) {
-            return { total: 0, scenes: [] };
-          }
-          return this.tpdbAdapter.getScenesBySort({
-            baseUrl: provider.baseUrl,
-            apiKey: provider.apiKey,
-            page: options.page,
-            perPage: options.perPage,
-            sort: options.sort,
-            direction: options.direction,
-            studioIds: favStudioIds,
-            performerIds: partitionedPerformers.matchingIds,
-            performerMode: options.performerMode,
-            tagFilter:
-              partitionedTags.matchingIds.length > 0
-                ? {
-                    tagIds: partitionedTags.matchingIds,
-                    mode: options.tagMode,
-                  }
-                : undefined,
-          });
-        }
-
-        if (
-          options.favorites === 'ALL' &&
-          favPerformerIds.length === 0 &&
-          favStudioIds.length === 0
-        ) {
+      if (options.sort === 'TRENDING') {
+        // No ranked snapshot service is available, so keep the legacy native
+        // adapter request instead of claiming a filtered ranked order.
+        const adapter = this.tpdbAdapter;
+        if (!adapter) {
           return { total: 0, scenes: [] };
         }
+        return adapter.getScenesBySort({
+          baseUrl: provider.baseUrl,
+          apiKey: provider.apiKey,
+          page: options.page,
+          perPage: options.perPage,
+          sort: options.sort,
+          direction: options.direction,
+          studioIds: partitionedStudios.matchingIds,
+          ...(partitionedPerformers.matchingIds.length > 0
+            ? {
+                performerIds: partitionedPerformers.matchingIds,
+                performerMode: options.performerMode,
+              }
+            : {}),
+          tagFilter:
+            partitionedTags.matchingIds.length > 0
+              ? {
+                  tagIds: partitionedTags.matchingIds,
+                  mode: options.tagMode,
+                }
+              : undefined,
+        });
       }
 
-      return this.tpdbAdapter.getScenesBySort({
-        baseUrl: provider.baseUrl,
-        apiKey: provider.apiKey,
-        page: options.page,
-        perPage: options.perPage,
-        sort: options.sort,
-        direction: options.direction,
-        studioIds: partitionedStudios.matchingIds,
-        ...(partitionedPerformers.matchingIds.length > 0
-          ? {
-              performerIds: partitionedPerformers.matchingIds,
-              performerMode: options.performerMode,
-            }
-          : {}),
-        tagFilter:
-          partitionedTags.matchingIds.length > 0
-            ? { tagIds: partitionedTags.matchingIds, mode: options.tagMode }
-            : undefined,
-      });
+      return this.fetchFilteredTpdbScenes(
+        provider,
+        options,
+        partitionedTags.matchingIds,
+        partitionedStudios.matchingIds,
+        partitionedPerformers.matchingIds,
+      );
     }
 
     const networkFavorites =
@@ -970,7 +2071,11 @@ export class ScenesService {
       direction: options.direction,
       favorites: options.favorites,
       ...(networkFavorites.length
-        ? { favoriteNetworkIds: networkFavorites.map(({ studioId }) => studioId) }
+        ? {
+            favoriteNetworkIds: networkFavorites.map(
+              ({ studioId }) => studioId,
+            ),
+          }
         : {}),
       studioIds: partitionedStudios.matchingIds,
       ...(partitionedPerformers.matchingIds.length > 0
@@ -987,6 +2092,222 @@ export class ScenesService {
             }
           : undefined,
     });
+  }
+
+  private assertSceneQuery(
+    source: DiscoverySourceFilter,
+    selection: SceneFeedSelection,
+    input: DiscoveryCapabilitiesInput,
+  ): void {
+    const { sort, performerIds, performerMode, tagIds, tagMode, studioIds } =
+      selection;
+    const { primarySource } = input;
+    const label = DISCOVERY_CAPABILITY_SOURCE_LABELS[source];
+    const choice = findDiscoveryCapabilityChoice(
+      buildDiscoveryCapabilities(input),
+      'SCENES',
+      source,
+      sort,
+    );
+    if (!choice) {
+      throw new BadRequestException(`Unsupported scene sort for ${label}.`);
+    }
+    // The combined feed can replay its legacy interleave of native ranks.
+    // Its filter rules still apply when that sort is requested.
+    if (!choice.supported && !(source === 'ALL' && sort === 'TRENDING')) {
+      if (
+        source === 'ALL' &&
+        (sort === 'CREATED_AT' || sort === 'UPDATED_AT')
+      ) {
+        const label = sort === 'CREATED_AT' ? 'Creation time' : 'Update time';
+        throw new BadRequestException(
+          `${label} is per source and cannot be compared across All Sources. Use Release Date or Title, or choose one catalog source.`,
+        );
+      }
+      if (sort === 'POPULARITY' && source === 'ALL') {
+        throw new BadRequestException(
+          `${choice.reason} Select StashDB or FansDB to sort scenes by popularity.`,
+        );
+      }
+      if (sort === 'POPULARITY' && source === 'TPDB') {
+        const fallback = choice.fallback?.sort ?? 'DATE';
+        throw new BadRequestException(
+          `ThePornDB does not support sorting scenes by popularity. Use ${DISCOVERY_CAPABILITY_SORT_LABELS[fallback]}.`,
+        );
+      }
+      throw new BadRequestException(choice.reason);
+    }
+
+    const { filters } = choice;
+    const hasNetworkStudio = studioIds.some(
+      (id) =>
+        NETWORK_STUDIO_PREFIX.test(id) ||
+        (primarySource !== null &&
+          NETWORK_STUDIO_PREFIX.test(
+            decodeCatalogEntityId(id, primarySource).externalId,
+          )),
+    );
+    if (!filters.networkStudios && hasNetworkStudio) {
+      const restriction =
+        source === 'ALL' ? ' when ThePornDB is configured' : '';
+      throw new BadRequestException(
+        `${label} does not support network studios${restriction}. Choose an individual studio.`,
+      );
+    }
+
+    this.assertSceneAndSources(
+      performerMode,
+      performerIds,
+      'performers',
+      primarySource,
+    );
+    this.assertSceneAndSources(tagMode, tagIds, 'tags', primarySource);
+
+    const countSelections = (ids: string[]) =>
+      source === 'ALL' || source === 'STASH' || !primarySource
+        ? ids.length
+        : this.partitionIdsForProvider(ids, source, primarySource).matchingIds
+            .length;
+    const studioCount =
+      source === 'ALL' || source === 'STASH' || !primarySource
+        ? studioIds.length
+        : this.partitionStudioIdsForProvider(studioIds, source, primarySource)
+            .matchingIds.length;
+    const counts = [
+      [countSelections(performerIds), filters.maxPerformers, 'performer'],
+      [studioCount, filters.maxStudios, 'studio'],
+      [countSelections(tagIds), filters.maxTags, 'tag'],
+    ] as const;
+    for (const [count, max, noun] of counts) {
+      if (count > max) {
+        const limit = max === 1 ? `one ${noun}` : `${max} ${noun}s`;
+        throw new BadRequestException(
+          `${label} filtered scenes support at most ${limit}. Reduce the selection to ${limit}.`,
+        );
+      }
+    }
+  }
+
+  private assertSceneAndSources(
+    mode: SceneTagMatchMode,
+    ids: string[],
+    noun: 'performers' | 'tags',
+    primarySource: CatalogProviderKey | null,
+  ): void {
+    if (mode !== 'AND' || ids.length < 2) {
+      return;
+    }
+    const sources = new Set<DiscoverySource>();
+    for (const id of ids) {
+      if (id.startsWith('stash:')) {
+        sources.add('STASH');
+        continue;
+      }
+      // Local Stash ignores unqualified ids. Use a catalog key only to decode
+      // qualified ids when there is no primary catalog in this route.
+      const decoded = decodeCatalogEntityId(id, primarySource ?? 'STASHDB');
+      if (decoded.externalId && (primarySource || decoded.qualified)) {
+        sources.add(decoded.provider);
+      }
+    }
+    if (sources.size > 1) {
+      throw new BadRequestException(
+        `AND cannot match ${noun} across sources. Use OR or choose IDs from one source.`,
+      );
+    }
+  }
+
+  /**
+   * Ordinary ThePornDB scene queries go through the shared filtered helper so
+   * every filter is applied upstream or proven locally inside a fixed budget:
+   * one tag, one studio and one to four performers with AND/OR semantics,
+   * favorites intersected with explicit filters and applied before paging, and
+   * no silent use of only the first filter when a larger set is unsupported.
+   */
+  private async fetchFilteredTpdbScenes(
+    provider: ConfiguredCatalogProvider,
+    options: {
+      page: number;
+      perPage: number;
+      sort: SceneFeedSort;
+      direction: SortDirection;
+      tagIds: string[];
+      tagMode: SceneTagMatchMode;
+      favorites?: SceneFavoritesFilter;
+      studioIds: string[];
+      performerIds: string[];
+      performerMode: SceneTagMatchMode;
+    },
+    tagIds: string[],
+    studioIds: string[],
+    performerIds: string[],
+  ): Promise<StashdbTrendingScenesResult> {
+    if (!this.tpdbAdapter) {
+      return { total: 0, scenes: [] };
+    }
+    const unfiltered =
+      tagIds.length === 0 &&
+      studioIds.length === 0 &&
+      performerIds.length === 0 &&
+      !options.favorites;
+    if (unfiltered && options.perPage <= TPDB_FILTERED_SCENES_LIMITS.pageSize) {
+      // One unfiltered page below the provider limit is already exact: the
+      // adapter applies the native order, count and page slice. Keeping this
+      // path also preserves the combined feed's surplus-row buffering for an
+      // overfull upstream page that the filtered helper treats as malformed.
+      return this.tpdbAdapter.getScenesBySort({
+        baseUrl: provider.baseUrl,
+        apiKey: provider.apiKey,
+        page: options.page,
+        perPage: options.perPage,
+        sort: options.sort,
+        direction: options.direction,
+      });
+    }
+    const favorites = options.favorites
+      ? await this.loadTpdbFavoriteIds()
+      : undefined;
+
+    return getTpdbFilteredScenes(
+      this.tpdbAdapter,
+      {
+        baseUrl: provider.baseUrl,
+        apiKey: provider.apiKey,
+        page: options.page,
+        perPage: options.perPage,
+        sort: options.sort,
+        direction: options.direction,
+        ...(tagIds.length > 0
+          ? { tagFilter: { tagIds: [...tagIds], mode: options.tagMode } }
+          : {}),
+        ...(studioIds.length > 0 ? { studioIds: [...studioIds] } : {}),
+        ...(performerIds.length > 0
+          ? {
+              performerIds: [...performerIds],
+              performerMode: options.performerMode,
+            }
+          : {}),
+        ...(options.favorites ? { favorites: options.favorites } : {}),
+      },
+      favorites,
+    );
+  }
+
+  private async loadTpdbFavoriteIds(): Promise<TpdbFilteredScenesFavorites> {
+    const favoriteRows =
+      (await this.prisma.catalogFavorite?.findMany?.({
+        where: { provider: 'TPDB' },
+        select: { entityType: true, entityId: true },
+      })) ?? [];
+
+    return {
+      performerIds: favoriteRows
+        .filter((row) => row.entityType === 'PERFORMER')
+        .map((row) => row.entityId),
+      studioIds: favoriteRows
+        .filter((row) => row.entityType === 'STUDIO')
+        .map((row) => row.entityId),
+    };
   }
 
   private async resolveTargetProviders(source?: CatalogProviderKey): Promise<{
@@ -1083,43 +2404,6 @@ export class ScenesService {
     };
   }
 
-  private sortDedupedScenes(
-    items: Array<{
-      scene: SourcedScene;
-      sources: DiscoverySource[];
-      matchedRefs: CatalogEntityRef<DiscoverySource>[];
-    }>,
-    sort: SceneFeedSort,
-    direction: SortDirection,
-  ) {
-    const dir = direction === 'ASC' ? 1 : -1;
-    return [...items].sort((a, b) => {
-      if (sort === 'TITLE') {
-        const cmp = a.scene.title.localeCompare(b.scene.title);
-        if (cmp !== 0) return cmp * dir;
-      } else {
-        const aDate =
-          a.scene.releaseDate ?? a.scene.productionDate ?? a.scene.date ?? '';
-        const bDate =
-          b.scene.releaseDate ?? b.scene.productionDate ?? b.scene.date ?? '';
-        if (aDate !== bDate) {
-          if (!aDate) return 1;
-          if (!bDate) return -1;
-          return aDate.localeCompare(bDate) * dir;
-        }
-      }
-
-      if (a.scene.sequenceIndex !== b.scene.sequenceIndex) {
-        return a.scene.sequenceIndex - b.scene.sequenceIndex;
-      }
-
-      return (
-        sceneSourcePriority(a.scene.source) -
-        sceneSourcePriority(b.scene.source)
-      );
-    });
-  }
-
   private toFeedDtoFromWinner(
     scene: SourcedScene,
     sources: DiscoverySource[],
@@ -1158,7 +2442,11 @@ export class ScenesService {
     return this.toScenesFeedItem(
       {
         ...scene,
-        id: encodeCatalogEntityId(scene.source, scene.rawId, primaryProviderKey),
+        id: encodeCatalogEntityId(
+          scene.source,
+          scene.rawId,
+          primaryProviderKey,
+        ),
         studioId: scene.studioId
           ? encodeCatalogEntityId(
               scene.source,
@@ -1191,10 +2479,13 @@ export class ScenesService {
   private async resolveStashAvailability(
     stashId: string,
     activeCatalogProviderKey: CatalogProviderKey | null,
-  ): Promise<SceneStashAvailabilityDto | null> {
+  ): Promise<{
+    stash: SceneStashAvailabilityDto | null;
+    state: SceneStashCheckState;
+  }> {
     try {
       if (!activeCatalogProviderKey) {
-        return null;
+        return { stash: null, state: 'NOT_CONFIGURED' };
       }
 
       const integration = await this.integrationsService.findOne(
@@ -1205,12 +2496,12 @@ export class ScenesService {
         !integration.enabled ||
         integration.status !== IntegrationStatus.CONFIGURED
       ) {
-        return null;
+        return { stash: null, state: 'NOT_CONFIGURED' };
       }
 
       const baseUrl = integration.baseUrl?.trim();
       if (!baseUrl) {
-        return null;
+        return { stash: null, state: 'NOT_CONFIGURED' };
       }
 
       const copies = await this.stashAdapter.findScenesByStashId(
@@ -1227,19 +2518,83 @@ export class ScenesService {
         },
       );
 
+      // Only the public copy contract leaves this service. Fallback matches
+      // also carry SOURCE_IDENTITY evidence (file paths, sizes and source
+      // metadata) that must stay available to import review in the adapter
+      // result, not leak through the scene-details response.
+      const publicCopies: SceneStashCopyDto[] = copies.map((copy) => ({
+        id: copy.id,
+        viewUrl: copy.viewUrl,
+        width: copy.width,
+        height: copy.height,
+        label: copy.label,
+      }));
+
       return {
-        exists: copies.length > 0,
-        hasMultipleCopies: copies.length > 1,
-        copies,
+        stash: {
+          exists: publicCopies.length > 0,
+          hasMultipleCopies: publicCopies.length > 1,
+          copies: publicCopies,
+        },
+        state: publicCopies.length > 0 ? 'AVAILABLE' : 'NOT_FOUND',
       };
-    } catch {
-      return null;
+    } catch (error) {
+      return {
+        stash: null,
+        state:
+          error instanceof StashAvailabilityIncompleteException
+            ? 'INCOMPLETE'
+            : 'UNAVAILABLE',
+      };
     }
+  }
+
+  private async resolveStashCheck(
+    sceneId: string,
+    liveState: SceneStashCheckState,
+    targetProviderKey: CatalogProviderKey,
+    primaryProviderKey: CatalogProviderKey,
+  ): Promise<SceneStashCheckDto> {
+    let lastVerifiedAt: string | null = null;
+    let lastVerifiedAvailable: boolean | null = null;
+
+    if (targetProviderKey === primaryProviderKey) {
+      try {
+        const row = await this.prisma.sceneIndex?.findUnique?.({
+          where: { stashId: sceneId },
+          select: {
+            stashAvailable: true,
+            stashLastSyncedAt: true,
+          },
+        });
+        if (row?.stashLastSyncedAt) {
+          lastVerifiedAt = new Date(row.stashLastSyncedAt).toISOString();
+          lastVerifiedAvailable =
+            typeof row.stashAvailable === 'boolean' ? row.stashAvailable : null;
+        }
+      } catch {
+        // A cache read failure must not replace the live answer with absence.
+      }
+    }
+
+    if (liveState === 'AVAILABLE') {
+      // A live file-backed match wins over a stale negative cache entry.
+      if (lastVerifiedAvailable !== true) {
+        lastVerifiedAt = null;
+      }
+      lastVerifiedAvailable = true;
+    }
+
+    return {
+      state: liveState,
+      lastVerifiedAt,
+      lastVerifiedAvailable,
+    };
   }
 
   private toScenesFeedItem(
     scene: Pick<
-      StashdbScene,
+      SceneWithTrendingEvidence,
       | 'id'
       | 'title'
       | 'details'
@@ -1251,6 +2606,7 @@ export class ScenesService {
       | 'productionDate'
       | 'date'
       | 'duration'
+      | 'trendingEvidence'
     >,
     source: CatalogProviderKey,
     sources: DiscoverySource[],
@@ -1276,6 +2632,9 @@ export class ScenesService {
       sources,
       status,
       requestable,
+      ...(source === 'TPDB' && scene.trendingEvidence
+        ? { trendingEvidence: scene.trendingEvidence }
+        : {}),
     };
   }
 
@@ -1311,15 +2670,13 @@ export class ScenesService {
     }
     const matchingIds: string[] = [];
     for (const rawValue of ids) {
-      const isNetwork = rawValue.startsWith('network:');
-      const inner = isNetwork ? rawValue.slice('network:'.length) : rawValue;
+      const isNetwork = NETWORK_STUDIO_PREFIX.test(rawValue);
+      const inner = rawValue.replace(NETWORK_STUDIO_PREFIX, '');
       if (inner.startsWith('stash:')) continue;
       const decoded = decodeCatalogEntityId(inner, primaryProvider);
       if (decoded.provider === targetProvider && decoded.externalId) {
         matchingIds.push(
-          isNetwork && targetProvider !== 'TPDB'
-            ? `network:${decoded.externalId}`
-            : decoded.externalId,
+          isNetwork ? `network:${decoded.externalId}` : decoded.externalId,
         );
       }
     }
@@ -1384,4 +2741,30 @@ export class ScenesService {
       return null;
     }
   }
+}
+
+function readCombinedRetryAfterMs(error: unknown): number | null | undefined {
+  if (!error || typeof error !== 'object' || !('retryAfterMs' in error)) {
+    return undefined;
+  }
+  const value = (error as { retryAfterMs?: unknown }).retryAfterMs;
+  if (value === null) {
+    return null;
+  }
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return Math.max(0, value);
+  }
+  return undefined;
+}
+
+function isCombinedTimeoutError(error: unknown): boolean {
+  return hasCombinedFlag(error, 'timedOut');
+}
+
+function hasCombinedFlag(error: unknown, flag: string): boolean {
+  return (
+    !!error &&
+    typeof error === 'object' &&
+    (error as Record<string, unknown>)[flag] === true
+  );
 }

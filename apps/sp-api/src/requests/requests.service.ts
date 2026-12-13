@@ -12,7 +12,10 @@ import {
   Prisma,
 } from '@prisma/client';
 import { createHash, randomUUID } from 'node:crypto';
-import { StashAdapter } from '../providers/stash/stash.adapter';
+import {
+  StashAdapter,
+  StashAvailabilityIncompleteException,
+} from '../providers/stash/stash.adapter';
 import {
   RequestOperationsService,
   BeforeDispatch,
@@ -943,7 +946,9 @@ export class RequestsService {
           message:
             error instanceof ConflictException
               ? error.message
-              : 'Could not verify this scene. No action will be taken.',
+              : error instanceof StashAvailabilityIncompleteException
+                ? 'Stash availability is unknown. No action will be taken.'
+                : 'Could not verify this scene. No action will be taken.',
         });
       }
     }

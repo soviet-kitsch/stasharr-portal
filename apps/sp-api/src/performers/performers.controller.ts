@@ -1,8 +1,8 @@
 import { Body, Controller, Get, Param, Post, Query } from '@nestjs/common';
-import { DiscoverResponseDto } from '../discover/dto/discover-item.dto';
 import { PerformerDetailsDto } from './dto/performer-details.dto';
 import { PerformerFeedResponseDto } from './dto/performer-feed-response.dto';
 import { PerformerScenesQueryDto } from './dto/performer-scenes-query.dto';
+import { PerformerScenesResponseDto } from './dto/performer-scenes-response.dto';
 import { PerformerStudioOptionDto } from './dto/performer-studio-option.dto';
 import { PerformersQueryDto } from './dto/performers-query.dto';
 import { PerformerStudiosQueryDto } from './dto/performer-studios-query.dto';
@@ -47,7 +47,7 @@ export class PerformersController {
   getPerformerScenes(
     @Param('performerId') performerId: string,
     @Query() query: PerformerScenesQueryDto,
-  ): Promise<DiscoverResponseDto> {
+  ): Promise<PerformerScenesResponseDto> {
     return this.performersService.getPerformerScenes(
       performerId,
       query.page,

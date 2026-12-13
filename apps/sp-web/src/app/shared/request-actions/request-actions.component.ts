@@ -24,7 +24,7 @@ import { SceneRequestModalComponent } from '../scene-request-modal/scene-request
   styleUrl: './request-actions.component.scss',
   template: `
     <div class="request-actions">
-      <app-responsive-actions [actions]="rowActions" [compact]="compact" />
+      <app-responsive-actions [actions]="rowActions" [compact]="compact" [pinned]="pinnedKeys" />
     </div>
     @if (hydraAvailable) {
       <app-hydra-search [sceneId]="sceneId" [sceneTitle]="sceneTitle" [showTrigger]="false" />
@@ -37,7 +37,17 @@ import { SceneRequestModalComponent } from '../scene-request-modal/scene-request
       />
     }
     <app-stash-availability [sceneId]="sceneId" [sceneTitle]="sceneTitle" />
+    @if (inspectionLead) {
+      <app-request-diagnostics
+        #inspectionDetails
+        [inspectionOnly]="true"
+        [sceneId]="sceneId"
+        [sceneTitle]="sceneTitle"
+        [showTrigger]="false"
+      />
+    }
     <app-request-diagnostics
+      #managementDetails
       [sceneId]="sceneId"
       [sceneTitle]="sceneTitle"
       [showTrigger]="false"
@@ -72,14 +82,44 @@ export class RequestActionsComponent {
   @Input() compact = false;
   @Input() searchEnabled = true;
   @Input() whisparrViewUrl: string | null = null;
-  @ViewChild(RequestDiagnosticsComponent) protected details!: RequestDiagnosticsComponent;
+  @ViewChild('managementDetails')
+  protected details!: RequestDiagnosticsComponent;
+  @ViewChild('inspectionDetails')
+  private inspection?: RequestDiagnosticsComponent;
   @Input() hydraAvailable = false;
   @Input() importReviewAvailable = false;
+  /**
+   * Acquisition-only presentation: read-only Item History and Check Stash stay visible and
+   * labelled while every gated or mutating action moves to the More menu.
+   */
+  @Input() inspectionLead = false;
   @ViewChild(StashAvailabilityComponent) private availability?: StashAvailabilityComponent;
   @ViewChild(HydraSearchComponent) private hydra?: HydraSearchComponent;
   @ViewChild(ImportMatchReviewComponent) private matchReview?: ImportMatchReviewComponent;
+  private static readonly INSPECTION_KEYS = ['history', 'stash-availability'];
+  private static readonly NO_PINNED_KEYS: string[] = [];
+  protected get pinnedKeys(): string[] {
+    return this.inspectionLead
+      ? RequestActionsComponent.INSPECTION_KEYS
+      : RequestActionsComponent.NO_PINNED_KEYS;
+  }
   protected get rowActions(): RowAction[] {
     const actions: RowAction[] = [];
+    if (this.inspectionLead) {
+      actions.push({
+        key: 'history',
+        label: 'Item History',
+        icon: 'pi pi-history',
+        disabled: this.busy(),
+        run: (trigger) => this.inspection?.show(trigger),
+      });
+      actions.push({
+        key: 'stash-availability',
+        label: 'Check Stash availability',
+        icon: 'pi pi-check-circle',
+        run: (trigger) => this.availability?.show(trigger),
+      });
+    }
     if (this.tracked)
       actions.push({
         key: 'rerequest',
@@ -121,19 +161,29 @@ export class RequestActionsComponent {
         icon: 'pi pi-external-link',
         href: this.whisparrViewUrl,
       });
-    actions.push({
-      key: 'stash-availability',
-      label: 'Check Stash availability',
-      icon: 'pi pi-check-circle',
-      run: () => this.availability?.show(),
-    });
-    actions.push({
-      key: 'history',
-      label: 'Item History',
-      icon: 'pi pi-history',
-      disabled: this.busy(),
-      run: () => this.details.show(),
-    });
+    if (this.inspectionLead) {
+      actions.push({
+        key: 'manage',
+        label: 'Request details',
+        icon: 'pi pi-cog',
+        disabled: this.busy(),
+        run: (trigger) => this.details.show(trigger),
+      });
+    } else {
+      actions.push({
+        key: 'stash-availability',
+        label: 'Check Stash availability',
+        icon: 'pi pi-check-circle',
+        run: (trigger) => this.availability?.show(trigger),
+      });
+      actions.push({
+        key: 'history',
+        label: 'Item History',
+        icon: 'pi pi-history',
+        disabled: this.busy(),
+        run: (trigger) => this.details.show(trigger),
+      });
+    }
     if (this.tracked)
       actions.push({
         key: 'delete',

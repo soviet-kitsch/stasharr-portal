@@ -9,8 +9,15 @@ import {
   injectFeedStateMemory,
 } from '../../core/navigation/feed-state-memory';
 import {
+  FeedPaginationPolicy,
+  mergeFeedPage,
+  readFeedPageFailure,
+  unexpectedPageMessage,
+} from '../../core/navigation/feed-pagination';
+import {
   AfterViewInit,
   Component,
+  DestroyRef,
   ElementRef,
   OnDestroy,
   OnInit,
@@ -19,6 +26,7 @@ import {
   inject,
   signal,
 } from '@angular/core';
+import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { FormsModule } from '@angular/forms';
 import { RouterLink } from '@angular/router';
 import {
@@ -30,6 +38,7 @@ import {
   catchError,
   of,
   switchMap,
+  takeUntil,
   timer,
 } from 'rxjs';
 import { ButtonDirective } from 'primeng/button';
@@ -40,9 +49,7 @@ import { Select } from 'primeng/select';
 import { ToggleSwitch } from 'primeng/toggleswitch';
 import { ActivatedRoute, Router } from '@angular/router';
 import { DiscoverService } from '../../core/api/discover.service';
-import {
-  integrationLabel,
-} from '../../core/api/integrations.types';
+import { integrationLabel } from '../../core/api/integrations.types';
 import { SetupStatusStore } from '../../core/api/setup-status.store';
 import { AppNotificationsService } from '../../core/notifications/app-notifications.service';
 import {
@@ -50,8 +57,22 @@ import {
   PerformerGender,
   PerformerSort,
   PerformerStudioOption,
+  SceneFeedTotalKind,
   SortDirection,
 } from '../../core/api/discover.types';
+import {
+  discoveryFilterBounds,
+  discoverySelectionNotice,
+  discoverySortChoices,
+  discoverySourceChoices,
+  formatTotal,
+  readDiscoverySurface,
+  resolveDiscoverySelection,
+  supportsDiscoverySort,
+  type DiscoveryNotice,
+  type DiscoverySourceOption,
+} from './discovery-surface';
+import type { DiscoveryCapabilitySource } from '../../core/discovery/discovery-capabilities.types';
 
 type GenderOption = PerformerGender | 'NONE';
 interface StudioChip {
@@ -129,10 +150,18 @@ export class PerformersPageComponent implements OnInit, AfterViewInit, OnDestroy
   private readonly router = inject(Router);
   private readonly route = inject(ActivatedRoute);
   private readonly feedStateCache = inject(FeedStateCache);
-  private readonly feedMemory = injectFeedStateMemory<FeedState<PerformerFeedItem>>(() => ({
+  private readonly destroyRef = inject(DestroyRef);
+  private readonly pagination = new FeedPaginationPolicy();
+  private readonly discovery = readDiscoverySurface(this.route.snapshot?.data);
+  private readonly feedReset = new Subject<void>();
+  private readonly feedMemory = injectFeedStateMemory<
+    FeedState<PerformerFeedItem> & { totalKind: SceneFeedTotalKind; limited: boolean }
+  >(() => ({
     items: this.items(),
     page: this.page(),
     total: this.total(),
+    totalKind: this.totalKind(),
+    limited: this.limited(),
     hasMore: this.hasMore(),
   }));
   private readonly nameFilterTerms = new Subject<string>();
@@ -144,8 +173,8 @@ export class PerformersPageComponent implements OnInit, AfterViewInit, OnDestroy
   private sentinelElement: HTMLDivElement | null = null;
   private sentinelIntersecting = false;
   private feedVersion = 0;
-  private pendingReload = false;
   private hasHydratedFromUrl = false;
+  private destroyed = false;
 
   @ViewChild('loadMoreSentinel')
   set loadMoreSentinel(elementRef: ElementRef<HTMLDivElement> | undefined) {
@@ -169,6 +198,7 @@ export class PerformersPageComponent implements OnInit, AfterViewInit, OnDestroy
   protected readonly loadingMore = signal(false);
   protected readonly error = signal<string | null>(null);
   protected readonly loadMoreError = signal<string | null>(null);
+  protected readonly loadMorePaused = signal(false);
   protected readonly total = signal(0);
   protected readonly page = signal(0);
   protected readonly hasMore = signal(true);
@@ -182,13 +212,78 @@ export class PerformersPageComponent implements OnInit, AfterViewInit, OnDestroy
   );
   protected readonly favoritesOnly = signal(false);
   protected readonly selectedSource = signal<DiscoverySourceFilter>('ALL');
-  protected readonly sourceOptions = computed(() =>
-    discoverySourceOptions(this.setupStatusStore.status(), this.selectedSource()),
+  protected readonly capabilities = this.discovery.capabilities;
+  protected readonly capabilityNotice = signal<string | null>(this.discovery.notice);
+  protected readonly selectionNotice = signal<DiscoveryNotice | null>(null);
+  protected readonly feedUnavailable = computed(
+    () =>
+      this.capabilities !== null &&
+      !supportsDiscoverySort(
+        this.capabilities,
+        'PERFORMERS',
+        this.selectedSource(),
+        this.selectedSort(),
+      ),
   );
-  protected readonly availableSources = computed(() => this.sourceOptions().slice(1));
+  protected readonly totalKind = signal<SceneFeedTotalKind>('EXACT');
+  protected readonly limited = signal(false);
+  protected readonly sourceOptions = computed<
+    Array<DiscoverySourceOption | { label: string; value: DiscoverySourceFilter }>
+  >(() => {
+    const capabilityOptions = discoverySourceChoices(this.capabilities, 'PERFORMERS');
+    if (capabilityOptions) {
+      return capabilityOptions;
+    }
+    return discoverySourceOptions(this.setupStatusStore.status(), this.selectedSource());
+  });
+  protected readonly availableSources = computed(() =>
+    this.sourceOptions().filter((option) => option.value !== 'ALL'),
+  );
   protected readonly showSourceFilter = computed(
-    () => this.availableSources().length > 1 || this.selectedSource() !== 'ALL',
+    () =>
+      this.availableSources().length > 1 ||
+      (this.selectedSource() !== 'ALL' && this.capabilityAllowsSource(this.selectedSource())),
   );
+  private readonly filterBounds = computed(() =>
+    discoveryFilterBounds(
+      this.capabilities,
+      'PERFORMERS',
+      this.selectedSource() as DiscoveryCapabilitySource,
+      this.selectedSort(),
+    ),
+  );
+  protected readonly studioFilterAvailable = computed(() => this.filterBounds()?.studio !== false);
+  protected readonly genderFilterAvailable = computed(() => this.filterBounds()?.gender !== false);
+  protected readonly favoritesFilterAvailable = computed(
+    () => this.filterBounds()?.favorites.includes('PERFORMER') !== false,
+  );
+  protected readonly scopeNotice = computed((): DiscoveryNotice | null => {
+    if (!this.capabilities) {
+      return null;
+    }
+    if (!this.studioFilterAvailable() && this.selectedStudioId()) {
+      return {
+        message: `${this.sourceLabel()} performer lists have no studio filter. Clear the studio filter or choose another source.`,
+        actionLabel: 'Clear the studio filter',
+        actionQueryParams: { studio: null, studioName: null },
+      };
+    }
+    if (!this.genderFilterAvailable() && this.selectedGenderFilter()) {
+      return {
+        message: `${this.sourceLabel()} performer lists have no gender filter.`,
+        actionLabel: 'Clear the gender filter',
+        actionQueryParams: { gender: null },
+      };
+    }
+    if (!this.favoritesFilterAvailable() && this.favoritesOnly()) {
+      return {
+        message: `${this.sourceLabel()} performer lists have no favourites filter. Turn off favourites only or choose another source.`,
+        actionLabel: 'Turn off favourites only',
+        actionQueryParams: { fav: null },
+      };
+    }
+    return null;
+  });
   protected readonly selectedStudio = signal<StudioChip | null>(null);
   protected readonly selectedStudioId = signal<string | null>(null);
   protected readonly studioSearchTerm = signal('');
@@ -211,6 +306,9 @@ export class PerformersPageComponent implements OnInit, AfterViewInit, OnDestroy
   }
 
   ngOnDestroy(): void {
+    this.destroyed = true;
+    this.feedReset.next();
+    this.feedReset.complete();
     if (this.observer && this.sentinelElement) {
       this.observer.unobserve(this.sentinelElement);
     }
@@ -224,21 +322,141 @@ export class PerformersPageComponent implements OnInit, AfterViewInit, OnDestroy
     return this.items().length > 0;
   }
 
+  /** True when the server publishes at least one supported sort for the source. */
+  private capabilityAllowsSource(source: DiscoverySourceFilter): boolean {
+    const options = discoverySourceChoices(this.capabilities, 'PERFORMERS');
+    if (!options) {
+      return true;
+    }
+    return options.some((option) => option.value === source);
+  }
+
+  protected sourceLabel(source: DiscoverySourceFilter = this.selectedSource()): string {
+    const entry = this.capabilities?.sources.find((candidate) => candidate.source === source);
+    if (entry) {
+      return entry.label;
+    }
+    return source === 'ALL' ? 'All Sources' : integrationLabel(source);
+  }
+
+  protected sortLabel(sort: PerformerSort = this.selectedSort()): string {
+    return (
+      this.sortOptions.find((option) => option.value === sort)?.label ??
+      this.sourceSortOptions()[0]?.label ??
+      'Name'
+    );
+  }
+
+  protected totalLabel(): string {
+    return formatTotal(this.total(), this.totalKind());
+  }
+
+  protected sceneCountLabel(item: PerformerFeedItem): string {
+    return item.sceneCountKnown === false ? 'Scenes: unknown' : `Scenes: ${item.sceneCount}`;
+  }
+
+  /**
+   * Resolve a requested source/sort pair against the server rules, then apply
+   * the supported pair and expose one explanation when it differs from the URL.
+   */
+  private resolveFilters(
+    source: DiscoverySourceFilter,
+    sort: PerformerSort,
+  ): { source: DiscoverySourceFilter; sort: PerformerSort } {
+    const resolution = resolveDiscoverySelection(
+      this.capabilities,
+      'PERFORMERS',
+      { source: source as DiscoveryCapabilitySource, sort },
+      { source: 'ALL', sort: PerformersPageComponent.DEFAULT_SORT },
+      this.sortOptions,
+    );
+
+    const effective = {
+      source: resolution.source as DiscoverySourceFilter,
+      sort: resolution.sort as PerformerSort,
+    };
+    this.selectionNotice.set(
+      resolution.unavailable
+        ? {
+            message:
+              resolution.reason ??
+              'No configured source supports this performer list. Enable a source in Settings.',
+            actionLabel: null,
+            actionQueryParams: null,
+          }
+        : discoverySelectionNotice(
+            resolution,
+            (entry) => this.sourceLabel(entry as DiscoverySourceFilter),
+            (entry) => this.sortLabel(entry as PerformerSort),
+            {
+              source: effective.source === 'ALL' ? null : effective.source,
+              sort: effective.sort === PerformersPageComponent.DEFAULT_SORT ? null : effective.sort,
+              dir: null,
+            },
+          ),
+    );
+
+    return effective;
+  }
+
+  protected removeSourceFilter(): void {
+    this.onSourceChanged('ALL');
+  }
+
+  protected removeSortFilter(): void {
+    if (
+      this.selectedSort() === PerformersPageComponent.DEFAULT_SORT &&
+      this.selectedDirection() !== PerformersPageComponent.DEFAULT_DIRECTION
+    ) {
+      this.onDirectionChanged(PerformersPageComponent.DEFAULT_DIRECTION);
+      return;
+    }
+    this.onSortChanged(PerformersPageComponent.DEFAULT_SORT);
+  }
+
+  protected removeGenderFilter(): void {
+    this.onGenderChanged(PerformersPageComponent.DEFAULT_GENDER);
+  }
+
+  protected removeStudioFilter(): void {
+    this.onStudioSelectionChanged(null);
+  }
+
+  protected removeFavoritesFilter(): void {
+    this.onFavoritesOnlyChanged(false);
+  }
+
+  protected removeNameFilter(): void {
+    this.onNameFilterChanged('');
+  }
+
   protected retryInitialLoad(): void {
-    if (this.inFlight()) {
+    if (this.inFlight() || !this.pagination.canRequestExplicitly()) {
       return;
     }
 
+    this.pagination.beginExplicitRequest();
     this.error.set(null);
     this.loadNextPage();
   }
 
   protected retryLoadMore(): void {
-    if (this.inFlight() || !this.hasMore()) {
+    if (this.inFlight() || !this.hasMore() || !this.pagination.canRequestExplicitly()) {
       return;
     }
 
+    this.pagination.beginExplicitRequest();
     this.loadMoreError.set(null);
+    this.loadNextPage();
+  }
+
+  protected continueLoadMore(): void {
+    if (this.inFlight() || !this.hasMore() || !this.pagination.canRequestExplicitly()) {
+      return;
+    }
+
+    this.pagination.beginExplicitRequest();
+    this.loadMorePaused.set(false);
     this.loadNextPage();
   }
 
@@ -270,26 +488,21 @@ export class PerformersPageComponent implements OnInit, AfterViewInit, OnDestroy
   }
 
   protected onSortChanged(nextValue: string): void {
-    if (
-      nextValue === 'POPULARITY' ||
-      nextValue === 'NAME' ||
-      nextValue === 'BIRTHDATE' ||
-      nextValue === 'SCENE_COUNT' ||
-      nextValue === 'CAREER_START_YEAR' ||
-      nextValue === 'DEBUT' ||
-      nextValue === 'LAST_SCENE' ||
-      nextValue === 'CREATED_AT' ||
-      nextValue === 'UPDATED_AT'
-    ) {
-      if (this.selectedSort() === nextValue) {
-        return;
-      }
-
-      this.selectedSort.set(nextValue);
-      if (nextValue === 'POPULARITY') this.selectedDirection.set('DESC');
-      this.syncUrlWithCurrentFilters(false);
-      this.resetFeedAndReload();
+    if (!PerformersPageComponent.SORT_OPTIONS.some((option) => option.value === nextValue)) {
+      return;
     }
+
+    const sort = nextValue as PerformerSort;
+    const effective = this.resolveFilters(this.selectedSource(), sort);
+    if (this.selectedSource() === effective.source && this.selectedSort() === effective.sort) {
+      return;
+    }
+
+    this.selectedSource.set(effective.source);
+    this.selectedSort.set(effective.sort);
+    if (effective.sort === 'POPULARITY') this.selectedDirection.set('DESC');
+    this.syncUrlWithCurrentFilters(false);
+    this.resetFeedAndReload();
   }
 
   protected onDirectionChanged(nextValue: string): void {
@@ -334,17 +547,33 @@ export class PerformersPageComponent implements OnInit, AfterViewInit, OnDestroy
 
   protected onSourceChanged(nextValue: string): void {
     const normalized = readSourceFilter(nextValue);
-    if (this.selectedSource() === normalized) {
+    const requested = { source: normalized, sort: this.selectedSort() };
+    const effective = this.resolveFilters(requested.source, requested.sort);
+    if (
+      this.selectedSource() === effective.source &&
+      this.selectedSort() === effective.sort &&
+      this.selectedSource() === normalized
+    ) {
       return;
     }
 
-    this.selectedSource.set(normalized);
-    this.selectedSort.set(this.sortForSource(this.selectedSort(), normalized));
-    this.syncUrlWithCurrentFilters(false);
+    this.selectedSource.set(effective.source);
+    this.selectedSort.set(effective.sort);
+    this.syncUrlWithCurrentFilters(false, this.capabilities ? requested : effective);
     this.resetFeedAndReload();
   }
 
   protected sourceSortOptions() {
+    const capabilityOptions = discoverySortChoices(
+      this.capabilities,
+      'PERFORMERS',
+      this.selectedSource() as DiscoveryCapabilitySource,
+      this.sortOptions,
+    );
+    if (capabilityOptions) {
+      return capabilityOptions;
+    }
+
     return this.sortOptions.filter(
       ({ value }) => this.sortForSource(value, this.selectedSource()) === value,
     );
@@ -367,7 +596,7 @@ export class PerformersPageComponent implements OnInit, AfterViewInit, OnDestroy
     if (!showBadge) {
       return null;
     }
-    return sources.map(integrationLabel).join(' ? ');
+    return sources.map(integrationLabel).join(' · ');
   }
 
   protected hasActiveFilters(): boolean {
@@ -378,18 +607,24 @@ export class PerformersPageComponent implements OnInit, AfterViewInit, OnDestroy
       this.selectedDirection() !== PerformersPageComponent.DEFAULT_DIRECTION ||
       this.favoritesOnly() ||
       this.selectedStudioId() !== null ||
-      this.selectedSource() !== 'ALL'
+      this.selectedSource() !== this.defaultSourceValue()
     );
+  }
+
+  protected defaultSourceValue(): DiscoverySourceFilter {
+    return (this.capabilities?.surfaces.PERFORMERS.fallback.source ??
+      'ALL') as DiscoverySourceFilter;
   }
 
   protected resetFilters(): void {
     if (!this.hasActiveFilters()) return;
+    const effective = this.resolveFilters('ALL', PerformersPageComponent.DEFAULT_SORT);
     this.nameFilter.set('');
     this.selectedGender.set(PerformersPageComponent.DEFAULT_GENDER);
-    this.selectedSort.set(PerformersPageComponent.DEFAULT_SORT);
+    this.selectedSource.set(effective.source);
+    this.selectedSort.set(effective.sort);
     this.selectedDirection.set(PerformersPageComponent.DEFAULT_DIRECTION);
     this.favoritesOnly.set(false);
-    this.selectedSource.set('ALL');
     this.selectedStudio.set(null);
     this.selectedStudioId.set(null);
     this.onStudioFilterChanged('');
@@ -500,13 +735,20 @@ export class PerformersPageComponent implements OnInit, AfterViewInit, OnDestroy
   }
 
   private loadNextPage(): void {
-    if (this.inFlight() || !this.hasMore()) {
+    if (
+      this.destroyed ||
+      this.feedUnavailable() ||
+      this.scopeNotice() !== null ||
+      this.inFlight() ||
+      !this.hasMore()
+    ) {
       return;
     }
 
     const nextPage = this.page() + 1;
     const isInitialPage = nextPage === 1;
     const requestVersion = this.feedVersion;
+    let pageHandled = false;
     this.inFlight.set(true);
 
     if (isInitialPage) {
@@ -520,22 +762,24 @@ export class PerformersPageComponent implements OnInit, AfterViewInit, OnDestroy
     this.discoverService
       .getPerformersFeed(nextPage, PerformersPageComponent.PAGE_SIZE, {
         name: this.normalizedNameFilter(),
-        gender: this.selectedGenderFilter(),
+        gender: this.genderFilterAvailable() ? this.selectedGenderFilter() : undefined,
         sort: this.selectedSort(),
         direction: this.selectedDirection(),
-        favoritesOnly: this.favoritesOnly(),
-        studioId: this.selectedStudioId() ?? undefined,
+        favoritesOnly: this.favoritesFilterAvailable() ? this.favoritesOnly() : false,
+        studioId: this.studioFilterAvailable() ? (this.selectedStudioId() ?? undefined) : undefined,
         source: this.selectedSource(),
       })
       .pipe(
+        takeUntil(this.feedReset),
+        takeUntilDestroyed(this.destroyRef),
         finalize(() => {
+          if (this.destroyed) {
+            return;
+          }
+
           this.inFlight.set(false);
 
           if (requestVersion !== this.feedVersion) {
-            if (this.pendingReload) {
-              this.pendingReload = false;
-              this.loadNextPage();
-            }
             return;
           }
 
@@ -545,7 +789,23 @@ export class PerformersPageComponent implements OnInit, AfterViewInit, OnDestroy
             this.loadingMore.set(false);
           }
 
-          if (this.sentinelIntersecting && this.hasMore()) {
+          if (!pageHandled) {
+            const failure = {
+              message: 'The feed finished without returning a page.',
+              retryAfterMs: null,
+              kind: 'unknown' as const,
+            };
+            this.pagination.recordFailure(failure);
+            this.loadMorePaused.set(false);
+            if (isInitialPage) {
+              this.error.set(failure.message);
+            } else {
+              this.loadMoreError.set(failure.message);
+            }
+            return;
+          }
+
+          if (this.sentinelIntersecting && this.hasMore() && this.pagination.canAutoAdvance()) {
             this.loadNextPage();
           }
         }),
@@ -556,22 +816,61 @@ export class PerformersPageComponent implements OnInit, AfterViewInit, OnDestroy
             return;
           }
 
+          pageHandled = true;
+          const merged = mergeFeedPage({
+            currentItems: this.items(),
+            responseItems: response.items,
+            currentPage: this.page(),
+            requestedPage: nextPage,
+            responsePage: response.page,
+            responseHasMore: response.hasMore,
+          });
+
+          this.pagination.recordPage({
+            requestedPage: nextPage,
+            page: merged.page,
+            newItemCount: merged.newItemCount,
+            hasMore: merged.hasMore,
+          });
+
+          if (!merged.accepted) {
+            this.loadMorePaused.set(false);
+            const message = unexpectedPageMessage(nextPage, response.page);
+            if (isInitialPage) {
+              this.error.set(message);
+            } else {
+              this.loadMoreError.set(message);
+            }
+            return;
+          }
+
           this.total.set(response.total);
-          this.page.set(response.page);
-          this.hasMore.set(response.hasMore);
-          this.items.update((current) =>
-            isInitialPage ? response.items : [...current, ...response.items],
-          );
+          this.totalKind.set(response.totalKind ?? 'EXACT');
+          this.limited.update((previous) => previous || response.limited === true);
+          this.page.set(merged.page);
+          this.hasMore.set(merged.hasMore);
+          this.items.set(merged.items);
+          this.loadMorePaused.set(merged.stalled);
         },
-        error: () => {
+        error: (error) => {
           if (requestVersion !== this.feedVersion) {
             return;
           }
 
+          pageHandled = true;
+          const failure = readFeedPageFailure(
+            error,
+            isInitialPage
+              ? 'Failed to load performers feed from the API.'
+              : 'Failed to load more performers.',
+          );
+          this.pagination.recordFailure(failure);
+          this.loadMorePaused.set(false);
+
           if (isInitialPage) {
-            this.error.set('Failed to load performers feed from the API.');
+            this.error.set(failure.message);
           } else {
-            this.loadMoreError.set('Failed to load more performers.');
+            this.loadMoreError.set(failure.message);
           }
         },
       });
@@ -646,7 +945,7 @@ export class PerformersPageComponent implements OnInit, AfterViewInit, OnDestroy
     return {
       name,
       gender,
-      sort: this.sortForSource(sort, source),
+      sort: this.capabilities ? sort : this.sortForSource(sort, source),
       direction,
       favoritesOnly,
       studio: this.readStudioState(queryParamMap),
@@ -655,13 +954,14 @@ export class PerformersPageComponent implements OnInit, AfterViewInit, OnDestroy
   }
 
   private applyUrlState(state: PerformersUrlState): boolean {
+    const effective = this.resolveFilters(state.source, state.sort);
     const changed =
       this.nameFilter() !== state.name ||
       this.selectedGender() !== state.gender ||
-      this.selectedSort() !== state.sort ||
+      this.selectedSort() !== effective.sort ||
       this.selectedDirection() !== state.direction ||
       this.favoritesOnly() !== state.favoritesOnly ||
-      this.selectedSource() !== state.source ||
+      this.selectedSource() !== effective.source ||
       JSON.stringify(this.selectedStudio()) !== JSON.stringify(state.studio);
 
     if (!changed) {
@@ -670,17 +970,23 @@ export class PerformersPageComponent implements OnInit, AfterViewInit, OnDestroy
 
     this.nameFilter.set(state.name);
     this.selectedGender.set(state.gender);
-    this.selectedSort.set(state.sort);
+    this.selectedSort.set(effective.sort);
     this.selectedDirection.set(state.direction);
     this.favoritesOnly.set(state.favoritesOnly);
-    this.selectedSource.set(state.source);
+    this.selectedSource.set(effective.source);
     this.selectedStudio.set(state.studio);
     this.selectedStudioId.set(state.studio?.id ?? null);
     this.rebuildStudioOptions();
     return true;
   }
 
-  private syncUrlWithCurrentFilters(replaceUrl: boolean): void {
+  private syncUrlWithCurrentFilters(
+    replaceUrl: boolean,
+    selection: { source: DiscoverySourceFilter; sort: PerformerSort } = {
+      source: this.selectedSource(),
+      sort: this.selectedSort(),
+    },
+  ): void {
     const normalizedName = this.nameFilter().trim();
     const next = {
       q: normalizedName.length > 0 ? normalizedName : null,
@@ -688,8 +994,7 @@ export class PerformersPageComponent implements OnInit, AfterViewInit, OnDestroy
         this.selectedGender() === PerformersPageComponent.DEFAULT_GENDER
           ? null
           : this.selectedGender(),
-      sort:
-        this.selectedSort() === PerformersPageComponent.DEFAULT_SORT ? null : this.selectedSort(),
+      sort: selection.sort === PerformersPageComponent.DEFAULT_SORT ? null : selection.sort,
       dir:
         this.selectedDirection() === PerformersPageComponent.DEFAULT_DIRECTION
           ? null
@@ -697,7 +1002,7 @@ export class PerformersPageComponent implements OnInit, AfterViewInit, OnDestroy
       fav: this.favoritesOnly() ? '1' : null,
       studio: this.selectedStudioId(),
       studioName: this.selectedStudio()?.label ?? null,
-      source: this.selectedSource() === 'ALL' ? null : this.selectedSource(),
+      source: selection.source === 'ALL' ? null : selection.source,
     };
 
     const current = this.route.snapshot.queryParamMap;
@@ -723,30 +1028,38 @@ export class PerformersPageComponent implements OnInit, AfterViewInit, OnDestroy
   }
 
   private restoreSavedFeed(): boolean {
+    if (this.feedUnavailable() || this.scopeNotice() !== null) return false;
     const saved = this.feedMemory.restore();
     if (!saved) return false;
     this.feedVersion += 1;
+    this.pagination.reset();
     this.items.set([...saved.items]);
     this.page.set(saved.page);
     this.total.set(saved.total);
+    this.totalKind.set(saved.totalKind ?? 'EXACT');
+    this.limited.set(saved.limited ?? false);
     this.hasMore.set(saved.hasMore);
+    this.loadMorePaused.set(false);
     return true;
   }
 
   private resetFeedAndReload(): void {
     this.feedVersion += 1;
-    this.pendingReload = false;
+    this.pagination.reset();
+    this.feedReset.next();
     this.page.set(0);
     this.total.set(0);
+    this.totalKind.set('EXACT');
+    this.limited.set(false);
     this.hasMore.set(true);
     this.items.set([]);
     this.loading.set(false);
     this.loadingMore.set(false);
     this.error.set(null);
     this.loadMoreError.set(null);
+    this.loadMorePaused.set(false);
 
-    if (this.inFlight()) {
-      this.pendingReload = true;
+    if (this.destroyed) {
       return;
     }
 
@@ -829,7 +1142,7 @@ export class PerformersPageComponent implements OnInit, AfterViewInit, OnDestroy
             return;
           }
 
-          if (this.inFlight() || !this.hasMore()) {
+          if (this.inFlight() || !this.hasMore() || !this.pagination.canAutoAdvance()) {
             return;
           }
 

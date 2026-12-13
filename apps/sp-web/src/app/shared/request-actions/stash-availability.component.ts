@@ -38,6 +38,7 @@ export interface StashAvailability {
       [visible]="open()"
       (visibleChange)="close()"
       [modal]="true"
+      [closeOnEscape]="true"
       [blockScroll]="true"
       [appendTo]="'body'"
       [style]="{ width: '32rem', maxWidth: '95vw' }"
@@ -103,7 +104,13 @@ export class StashAvailabilityComponent implements OnChanges, OnDestroy {
   private readonly http = inject(HttpClient);
   private request?: Subscription;
   private generation = 0;
-  show() {
+  private returnFocus: HTMLElement | null = null;
+  show(trigger?: HTMLElement) {
+    this.returnFocus =
+      trigger ??
+      (typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null);
     this.open.set(true);
     this.check();
   }
@@ -115,10 +122,17 @@ export class StashAvailabilityComponent implements OnChanges, OnDestroy {
     this.request?.unsubscribe();
   }
   protected close() {
+    const wasOpen = this.open();
     this.generation++;
     this.open.set(false);
     this.loading.set(false);
     this.request?.unsubscribe();
+    const target = this.returnFocus;
+    this.returnFocus = null;
+    if (wasOpen && target?.isConnected)
+      setTimeout(() => {
+        if (target.isConnected) target.focus({ preventScroll: true });
+      }, 0);
   }
   protected check() {
     if (!this.open() || this.loading()) return;
@@ -150,9 +164,10 @@ export class StashAvailabilityComponent implements OnChanges, OnDestroy {
           AVAILABLE: 'Available in Stash',
           NOT_FOUND: 'No match found',
           NOT_CONFIGURED: 'Setup needed',
-          UNAVAILABLE: 'Couldn’t verify',
+          INCOMPLETE: 'Stash check incomplete',
+          UNAVAILABLE: 'Stash unavailable',
         } as Record<string, string>
-      )[state] ?? 'Couldn’t verify'
+      )[state] ?? 'Stash check incomplete'
     );
   }
 }

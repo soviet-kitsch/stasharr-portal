@@ -1,3 +1,15 @@
+import { DOCUMENT } from '@angular/common';
+import {
+  discoveryFilterBounds,
+  discoveryFilterIssues,
+  discoverySelectionNotice,
+  discoverySortChoices,
+  discoverySourceChoices,
+  discoveryTrendingChoices,
+  formatTotal,
+  readDiscoverySurface,
+  resolveDiscoverySelection,
+} from '../performers/discovery-surface';
 import {
   discoverySourceOptions,
   readSourceFilter,
@@ -7,14 +19,17 @@ import { studioOptionsForGroup } from '../../shared/studio-options';
 import {
   AfterViewInit,
   Component,
+  DestroyRef,
   ElementRef,
   OnDestroy,
   OnInit,
+  Renderer2,
   ViewChild,
   computed,
   inject,
   signal,
 } from '@angular/core';
+import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { FormsModule } from '@angular/forms';
 import { ActivatedRoute, Params, Router, RouterLink } from '@angular/router';
 import {
@@ -28,6 +43,7 @@ import {
   map,
   of,
   switchMap,
+  takeUntil,
 } from 'rxjs';
 import { Message } from 'primeng/message';
 import { MultiSelect } from 'primeng/multiselect';
@@ -35,9 +51,7 @@ import { ProgressSpinner } from 'primeng/progressspinner';
 import { Select } from 'primeng/select';
 import { ToggleSwitch } from 'primeng/toggleswitch';
 import { DiscoverService } from '../../core/api/discover.service';
-import {
-  integrationLabel,
-} from '../../core/api/integrations.types';
+import { integrationLabel } from '../../core/api/integrations.types';
 import { SetupStatusStore } from '../../core/api/setup-status.store';
 import { AppNotificationsService } from '../../core/notifications/app-notifications.service';
 import {
@@ -46,6 +60,7 @@ import {
   PerformerGender,
   PerformerStudioOption,
   SceneFeedSort,
+  SceneFeedTotalKind,
   SceneRequestContext,
   SortDirection,
   SceneTagOption,
@@ -61,6 +76,12 @@ import {
   RESTORE_FEED_NAVIGATION_STATE,
   injectFeedStateMemory,
 } from '../../core/navigation/feed-state-memory';
+import {
+  FeedPaginationPolicy,
+  mergeFeedPage,
+  readFeedPageFailure,
+  unexpectedPageMessage,
+} from '../../core/navigation/feed-pagination';
 
 interface SelectedStudioChip {
   id: string;
@@ -115,14 +136,29 @@ export class PerformerPageComponent implements OnInit, AfterViewInit, OnDestroy 
   private readonly notifications = inject(AppNotificationsService);
   private readonly route = inject(ActivatedRoute);
   private readonly router = inject(Router);
-  private readonly scenesFeedMemory = injectFeedStateMemory<FeedState<DiscoverItem>>(() => ({
+  private readonly destroyRef = inject(DestroyRef);
+  private readonly document = inject(DOCUMENT);
+  private readonly renderer = inject(Renderer2);
+  private unlistenTagEscape?: () => void;
+  protected readonly tagPanelStyle = { width: '22rem', maxWidth: 'calc(100vw - 1rem)' };
+  protected readonly discovery = signal(readDiscoverySurface(this.route.snapshot?.data));
+  private readonly pagination = new FeedPaginationPolicy();
+  private readonly scenesFeedReset = new Subject<void>();
+  private readonly scenesFeedMemory = injectFeedStateMemory<
+    FeedState<DiscoverItem> & { totalKind: SceneFeedTotalKind; limited: boolean; scope: string }
+  >(() => ({
     items: this.scenes(),
     page: this.scenesPage(),
     total: this.scenesTotal(),
+    totalKind: this.scenesTotalKind(),
+    scope: this.sceneFeedScope(),
+    limited: this.scenesLimited(),
     hasMore: this.scenesHasMore(),
   }));
 
   private readonly studioSearchTerms = new Subject<string>();
+  private readonly sceneFilterSearchReset = new Subject<void>();
+  private sceneFilterSearchSource: DiscoverySourceFilter = 'ALL';
   private readonly tagSearchTerms = new Subject<string>();
   private routeSubscription: Subscription | null = null;
   private studioSearchSubscription: Subscription | null = null;
@@ -131,8 +167,8 @@ export class PerformerPageComponent implements OnInit, AfterViewInit, OnDestroy 
   private sentinelElement: HTMLDivElement | null = null;
   private sentinelIntersecting = false;
   private scenesFeedVersion = 0;
-  private pendingScenesReload = false;
   private hasHydratedFilterState = false;
+  private destroyed = false;
 
   @ViewChild('loadMoreSentinel')
   set loadMoreSentinel(elementRef: ElementRef<HTMLDivElement> | undefined) {
@@ -165,12 +201,75 @@ export class PerformerPageComponent implements OnInit, AfterViewInit, OnDestroy 
   );
   protected readonly onlyFavoriteStudios = signal(false);
   protected readonly selectedSource = signal<DiscoverySourceFilter>('ALL');
-  protected readonly sourceOptions = computed(() =>
-    discoverySourceOptions(this.setupStatusStore.status(), this.selectedSource()),
+  protected readonly sourceOptions = computed(
+    () =>
+      discoverySourceChoices(this.discovery().capabilities, 'PERFORMER_SCENES') ??
+      discoverySourceOptions(this.setupStatusStore.status(), this.selectedSource()),
   );
-  protected readonly availableSources = computed(() => this.sourceOptions().slice(1));
-  protected readonly showSourceFilter = computed(
-    () => this.availableSources().length > 1 || this.selectedSource() !== 'ALL',
+  protected readonly sceneSelection = computed(() =>
+    resolveDiscoverySelection(
+      this.discovery().capabilities,
+      'PERFORMER_SCENES',
+      { source: this.selectedSource(), sort: this.sceneSort() },
+      { source: 'ALL', sort: PerformerPageComponent.DEFAULT_SORT },
+    ),
+  );
+  protected readonly sceneBounds = computed(() => {
+    const { source, sort } = this.sceneSelection();
+    return discoveryFilterBounds(this.discovery().capabilities, 'PERFORMER_SCENES', source, sort);
+  });
+  protected readonly trendingChoices = computed(() =>
+    discoveryTrendingChoices(this.discovery().capabilities, 'PERFORMER_SCENES'),
+  );
+  protected readonly sceneSelectionNotice = computed(() => {
+    const selection = this.sceneSelection();
+    return discoverySelectionNotice(
+      selection,
+      (source) => this.sceneSourceLabel(source),
+      (sort) =>
+        PerformerPageComponent.SCENE_SORT_OPTIONS.find((option) => option.value === sort)?.label ??
+        sort,
+      { source: selection.source, sort: selection.sort },
+    );
+  });
+
+  protected clearSceneSource(): void {
+    this.selectedSource.set('ALL');
+    if (this.sceneSort() === 'TRENDING') this.sceneSort.set('DATE');
+    this.syncUrlWithCurrentFilters(false);
+    this.resetScenesAndReload();
+  }
+
+  protected clearSceneSort(): void {
+    this.selectedSource.set(this.sceneSelection().source);
+    this.sceneSort.set('DATE');
+    this.sceneSortDirection.set('DESC');
+    this.syncUrlWithCurrentFilters(false);
+    this.resetScenesAndReload();
+  }
+
+  protected sceneSortLabel(): string {
+    const sort = this.sceneSelection().sort;
+    return (
+      PerformerPageComponent.SCENE_SORT_OPTIONS.find((option) => option.value === sort)?.label ??
+      sort
+    );
+  }
+
+  protected sceneSourceLabel(source = this.sceneSelection().source): string {
+    return (
+      this.discovery().capabilities?.sources.find((entry) => entry.source === source)?.label ??
+      (source === 'ALL' ? 'All Sources' : integrationLabel(source))
+    );
+  }
+
+  protected readonly availableSources = computed(() =>
+    this.sourceOptions().filter((entry) => entry.value !== 'ALL'),
+  );
+  protected readonly showSourceFilter = computed(() =>
+    this.discovery().capabilities
+      ? this.sourceOptions().length > 1
+      : this.availableSources().length > 1 || this.selectedSource() !== 'ALL',
   );
   protected readonly studioSearchTerm = signal('');
   protected readonly selectedStudios = signal<SelectedStudioChip[]>([]);
@@ -186,13 +285,51 @@ export class PerformerPageComponent implements OnInit, AfterViewInit, OnDestroy 
   protected readonly tagSearchError = signal<string | null>(null);
   protected readonly tagSelectedIds = signal<string[]>([]);
   protected readonly tagSelectOptions = signal<MultiSelectOption[]>([]);
-  protected readonly sceneSortOptions = PerformerPageComponent.SCENE_SORT_OPTIONS;
+  protected readonly sceneSortOptions = computed(
+    () =>
+      discoverySortChoices(
+        this.discovery().capabilities,
+        'PERFORMER_SCENES',
+        this.sceneSelection().source,
+        PerformerPageComponent.SCENE_SORT_OPTIONS,
+      ) ?? PerformerPageComponent.SCENE_SORT_OPTIONS,
+  );
+
+  protected readonly favoriteStudioSupported = computed(
+    () => this.sceneBounds()?.favorites.includes('STUDIO') ?? true,
+  );
+  protected readonly sceneFilterIssues = computed(() =>
+    discoveryFilterIssues(
+      this.sceneBounds(),
+      this.sceneSelection().source,
+      {
+        studios: this.selectedStudiosIds(),
+        tags: this.tagSelectedIds(),
+        favorites: this.onlyFavoriteStudios() ? 'STUDIO' : undefined,
+      },
+      this.discovery().capabilities?.primarySource,
+    ),
+  );
+
+  protected removeStudioChip(id: string): void {
+    this.onStudioSelectionChanged(this.studioSelectedIds().filter((value) => value !== id));
+  }
+
+  protected removeTagChip(id: string): void {
+    this.onTagSelectionChanged(this.tagSelectedIds().filter((value) => value !== id));
+  }
 
   protected readonly loadingScenes = signal(false);
   protected readonly loadingMoreScenes = signal(false);
   protected readonly scenesError = signal<string | null>(null);
   protected readonly loadMoreScenesError = signal<string | null>(null);
+  protected readonly loadMoreScenesPaused = signal(false);
   protected readonly scenesTotal = signal(0);
+  protected readonly scenesTotalKind = signal<SceneFeedTotalKind>('EXACT');
+  protected readonly scenesLimited = signal(false);
+  protected readonly scenesCountText = computed(() =>
+    formatTotal(this.scenesTotal(), this.scenesTotalKind()),
+  );
   protected readonly scenesPage = signal(0);
   protected readonly scenesHasMore = signal(true);
   protected readonly scenesInFlight = signal(false);
@@ -228,6 +365,7 @@ export class PerformerPageComponent implements OnInit, AfterViewInit, OnDestroy 
       const performerChanged = this.performerId() !== nextPerformerId;
       this.performerId.set(nextPerformerId);
       if (performerChanged) {
+        this.discovery.set(readDiscoverySurface(this.route.snapshot?.data));
         this.loadPerformer();
       }
 
@@ -251,6 +389,10 @@ export class PerformerPageComponent implements OnInit, AfterViewInit, OnDestroy 
   }
 
   ngOnDestroy(): void {
+    this.unlistenTagEscape?.();
+    this.destroyed = true;
+    this.scenesFeedReset.next();
+    this.scenesFeedReset.complete();
     this.routeSubscription?.unsubscribe();
     this.studioSearchSubscription?.unsubscribe();
     this.tagSearchSubscription?.unsubscribe();
@@ -315,20 +457,32 @@ export class PerformerPageComponent implements OnInit, AfterViewInit, OnDestroy 
   }
 
   protected retryInitialScenesLoad(): void {
-    if (this.scenesInFlight()) {
+    if (this.scenesInFlight() || !this.pagination.canRequestExplicitly()) {
       return;
     }
 
+    this.pagination.beginExplicitRequest();
     this.scenesError.set(null);
     this.loadNextScenesPage();
   }
 
   protected retryLoadMoreScenes(): void {
-    if (this.scenesInFlight() || !this.scenesHasMore()) {
+    if (this.scenesInFlight() || !this.scenesHasMore() || !this.pagination.canRequestExplicitly()) {
       return;
     }
 
+    this.pagination.beginExplicitRequest();
     this.loadMoreScenesError.set(null);
+    this.loadNextScenesPage();
+  }
+
+  protected continueLoadMoreScenes(): void {
+    if (this.scenesInFlight() || !this.scenesHasMore() || !this.pagination.canRequestExplicitly()) {
+      return;
+    }
+
+    this.pagination.beginExplicitRequest();
+    this.loadMoreScenesPaused.set(false);
     this.loadNextScenesPage();
   }
 
@@ -347,8 +501,7 @@ export class PerformerPageComponent implements OnInit, AfterViewInit, OnDestroy 
         ? [performer.source]
         : [];
     const showBadge =
-      this.availableSources().length > 1 ||
-      sources.some((source) => source !== 'STASHDB');
+      this.availableSources().length > 1 || sources.some((source) => source !== 'STASHDB');
     return showBadge ? sources.map(integrationLabel) : [];
   }
 
@@ -359,7 +512,7 @@ export class PerformerPageComponent implements OnInit, AfterViewInit, OnDestroy 
     if (!showBadge) {
       return [];
     }
-    return [{ label: sources.map(integrationLabel).join(' ? ') }];
+    return [{ label: sources.map(integrationLabel).join(' · ') }];
   }
 
   protected onSceneSourceChanged(nextValue: string): void {
@@ -368,7 +521,9 @@ export class PerformerPageComponent implements OnInit, AfterViewInit, OnDestroy 
       return;
     }
 
+    this.sceneSort.set(this.sceneSelection().sort);
     this.selectedSource.set(normalized);
+    this.rebuildStudioSelectOptions();
     this.syncUrlWithCurrentFilters(false);
     this.resetScenesAndReload();
   }
@@ -402,6 +557,7 @@ export class PerformerPageComponent implements OnInit, AfterViewInit, OnDestroy 
         return;
       }
 
+      this.selectedSource.set(this.sceneSelection().source);
       this.sceneSort.set(nextValue);
       this.syncUrlWithCurrentFilters(false);
       this.resetScenesAndReload();
@@ -515,7 +671,36 @@ export class PerformerPageComponent implements OnInit, AfterViewInit, OnDestroy 
     this.onStudioFilterChanged('');
   }
 
+  protected onTagFilterPanelShow(picker: MultiSelect, motionEvent: object): void {
+    // PrimeNG emits a motion event here, while its declared output uses AnimationEvent.
+    const panel =
+      'element' in motionEvent && motionEvent.element instanceof HTMLElement
+        ? motionEvent.element
+        : null;
+    this.unlistenTagEscape?.();
+    this.unlistenTagEscape = this.renderer.listen(
+      this.document,
+      'keydown',
+      (event: KeyboardEvent) => {
+        // Touch option clicks can leave focus on the body while PrimeNG keeps the panel open.
+        const target = event.target;
+        if (
+          event.key === 'Escape' &&
+          !event.defaultPrevented &&
+          picker.overlayVisible &&
+          (target === this.document.body || (target instanceof Node && panel?.contains(target)))
+        ) {
+          event.preventDefault();
+          event.stopPropagation();
+          picker.hide(true);
+        }
+      },
+    );
+  }
+
   protected onTagFilterPanelHide(): void {
+    this.unlistenTagEscape?.();
+    this.unlistenTagEscape = undefined;
     this.onTagFilterChanged('');
   }
 
@@ -675,13 +860,21 @@ export class PerformerPageComponent implements OnInit, AfterViewInit, OnDestroy 
 
   private loadNextScenesPage(): void {
     const currentPerformerId = this.performerId();
-    if (!currentPerformerId || this.scenesInFlight() || !this.scenesHasMore()) {
+    if (
+      this.destroyed ||
+      this.sceneSelection().unavailable ||
+      this.sceneFilterIssues().length > 0 ||
+      !currentPerformerId ||
+      this.scenesInFlight() ||
+      !this.scenesHasMore()
+    ) {
       return;
     }
 
     const nextPage = this.scenesPage() + 1;
     const isInitialPage = nextPage === 1;
     const requestVersion = this.scenesFeedVersion;
+    let pageHandled = false;
     this.scenesInFlight.set(true);
 
     if (isInitialPage) {
@@ -698,23 +891,25 @@ export class PerformerPageComponent implements OnInit, AfterViewInit, OnDestroy 
         nextPage,
         PerformerPageComponent.SCENES_PAGE_SIZE,
         {
-          sort: this.sceneSort(),
+          sort: this.sceneSelection().sort,
           direction: this.sceneSortDirection(),
           studioIds: this.selectedStudiosIds(),
           tagIds: this.selectedTags().map((tag) => tag.id),
           onlyFavoriteStudios: this.onlyFavoriteStudios(),
-          source: this.selectedSource(),
+          source: this.sceneSelection().source,
         },
       )
       .pipe(
+        takeUntil(this.scenesFeedReset),
+        takeUntilDestroyed(this.destroyRef),
         finalize(() => {
+          if (this.destroyed) {
+            return;
+          }
+
           this.scenesInFlight.set(false);
 
           if (requestVersion !== this.scenesFeedVersion) {
-            if (this.pendingScenesReload) {
-              this.pendingScenesReload = false;
-              this.loadNextScenesPage();
-            }
             return;
           }
 
@@ -724,7 +919,27 @@ export class PerformerPageComponent implements OnInit, AfterViewInit, OnDestroy 
             this.loadingMoreScenes.set(false);
           }
 
-          if (this.sentinelIntersecting && this.scenesHasMore()) {
+          if (!pageHandled) {
+            const failure = {
+              message: 'The feed finished without returning a page.',
+              retryAfterMs: null,
+              kind: 'unknown' as const,
+            };
+            this.pagination.recordFailure(failure);
+            this.loadMoreScenesPaused.set(false);
+            if (isInitialPage) {
+              this.scenesError.set(failure.message);
+            } else {
+              this.loadMoreScenesError.set(failure.message);
+            }
+            return;
+          }
+
+          if (
+            this.sentinelIntersecting &&
+            this.scenesHasMore() &&
+            this.pagination.canAutoAdvance()
+          ) {
             this.loadNextScenesPage();
           }
         }),
@@ -735,55 +950,122 @@ export class PerformerPageComponent implements OnInit, AfterViewInit, OnDestroy 
             return;
           }
 
+          pageHandled = true;
+          const merged = mergeFeedPage({
+            currentItems: this.scenes(),
+            responseItems: response.items,
+            currentPage: this.scenesPage(),
+            requestedPage: nextPage,
+            responsePage: response.page,
+            responseHasMore: response.hasMore,
+          });
+
+          this.pagination.recordPage({
+            requestedPage: nextPage,
+            page: merged.page,
+            newItemCount: merged.newItemCount,
+            hasMore: merged.hasMore,
+          });
+
+          if (!merged.accepted) {
+            this.loadMoreScenesPaused.set(false);
+            const message = unexpectedPageMessage(nextPage, response.page);
+            if (isInitialPage) {
+              this.scenesError.set(message);
+            } else {
+              this.loadMoreScenesError.set(message);
+            }
+            return;
+          }
+
           this.scenesTotal.set(response.total);
-          this.scenesPage.set(response.page);
-          this.scenesHasMore.set(response.hasMore);
-          this.scenes.update((current) =>
-            isInitialPage ? response.items : [...current, ...response.items],
-          );
+          this.scenesTotalKind.set(response.totalKind ?? 'EXACT');
+          this.scenesLimited.update((limited) => limited || response.limited === true);
+          this.scenesPage.set(merged.page);
+          this.scenesHasMore.set(merged.hasMore);
+          this.scenes.set(merged.items);
+          this.loadMoreScenesPaused.set(merged.stalled);
         },
-        error: () => {
+        error: (error) => {
           if (requestVersion !== this.scenesFeedVersion) {
             return;
           }
 
+          pageHandled = true;
+          const failure = readFeedPageFailure(
+            error,
+            isInitialPage
+              ? 'Failed to load performer scenes.'
+              : 'Failed to load more performer scenes.',
+          );
+          this.pagination.recordFailure(failure);
+          this.loadMoreScenesPaused.set(false);
+
           if (isInitialPage) {
-            this.scenesError.set('Failed to load performer scenes.');
+            this.scenesError.set(failure.message);
           } else {
-            this.loadMoreScenesError.set('Failed to load more performer scenes.');
+            this.loadMoreScenesError.set(failure.message);
           }
         },
       });
   }
 
+  private sceneFeedScope(): string {
+    const { source, sort } = this.sceneSelection();
+    return source + ':' + sort;
+  }
+
   private restoreSavedScenes(): boolean {
+    if (this.sceneSelection().unavailable || this.sceneFilterIssues().length > 0) return false;
     const saved = this.scenesFeedMemory.restore();
-    if (!saved) {
+    if (!saved || saved.scope !== this.sceneFeedScope()) {
       return false;
     }
 
     this.scenesFeedVersion += 1;
+    this.pagination.reset();
     this.scenes.set([...saved.items]);
     this.scenesPage.set(saved.page);
     this.scenesTotal.set(saved.total);
+    this.scenesTotalKind.set(saved.totalKind ?? 'EXACT');
+    this.scenesLimited.set(saved.limited ?? false);
     this.scenesHasMore.set(saved.hasMore);
+    this.loadMoreScenesPaused.set(false);
     return true;
   }
 
   private resetScenesAndReload(): void {
+    const source = this.sceneSelection().source;
+    if (source !== this.sceneFilterSearchSource) {
+      this.sceneFilterSearchSource = source;
+      this.sceneFilterSearchReset.next();
+      this.tagSearchTerm.set('');
+      this.tagSearchTerms.next('');
+      this.tagSearchError.set(null);
+      this.tagOptions.set([]);
+      this.rebuildTagSelectOptions([]);
+      this.studioSearchTerm.set('');
+      this.studioSearchTerms.next('');
+      this.studioSearchError.set(null);
+      this.studioOptions.set([]);
+      this.rebuildStudioSelectOptions();
+    }
     this.scenesFeedVersion += 1;
-    this.pendingScenesReload = false;
+    this.pagination.reset();
+    this.scenesFeedReset.next();
     this.scenesPage.set(0);
     this.scenesTotal.set(0);
+    this.scenesTotalKind.set('EXACT');
+    this.scenesLimited.set(false);
     this.scenesHasMore.set(true);
     this.scenes.set([]);
     this.loadingScenes.set(false);
     this.loadingMoreScenes.set(false);
     this.scenesError.set(null);
     this.loadMoreScenesError.set(null);
+    this.loadMoreScenesPaused.set(false);
 
-    if (this.scenesInFlight()) {
-      this.pendingScenesReload = true;
+    if (this.destroyed) {
       return;
     }
 
@@ -807,15 +1089,18 @@ export class PerformerPageComponent implements OnInit, AfterViewInit, OnDestroy 
           this.studioSearchLoading.set(true);
           this.studioSearchError.set(null);
 
-          return this.discoverService.searchPerformerStudios(query, this.selectedSource()).pipe(
-            catchError(() => {
-              this.studioSearchError.set('Failed to load studio options.');
-              return of<PerformerStudioOption[]>([]);
-            }),
-            finalize(() => {
-              this.studioSearchLoading.set(false);
-            }),
-          );
+          return this.discoverService
+            .searchPerformerStudios(query, this.sceneSelection().source)
+            .pipe(
+              takeUntil(this.sceneFilterSearchReset),
+              catchError(() => {
+                this.studioSearchError.set('Failed to load studio options.');
+                return of<PerformerStudioOption[]>([]);
+              }),
+              finalize(() => {
+                this.studioSearchLoading.set(false);
+              }),
+            );
         }),
       )
       .subscribe((options) => {
@@ -978,6 +1263,8 @@ export class PerformerPageComponent implements OnInit, AfterViewInit, OnDestroy 
       queryParams: next,
       queryParamsHandling: 'merge',
       replaceUrl,
+      // Keep the active filter control in view when the URL reflects local changes.
+      scroll: 'manual',
     });
   }
 
@@ -997,7 +1284,8 @@ export class PerformerPageComponent implements OnInit, AfterViewInit, OnDestroy 
           this.tagSearchLoading.set(true);
           this.tagSearchError.set(null);
 
-          return this.discoverService.searchSceneTags(query, this.selectedSource()).pipe(
+          return this.discoverService.searchSceneTags(query, this.sceneSelection().source).pipe(
+            takeUntil(this.sceneFilterSearchReset),
             catchError(() => {
               this.tagSearchError.set('Failed to load tag options.');
               return of<SceneTagOption[]>([]);
@@ -1017,7 +1305,10 @@ export class PerformerPageComponent implements OnInit, AfterViewInit, OnDestroy 
   private rebuildStudioSelectOptions(): void {
     const groups = this.studioOptions().map((studio) => ({
       label: studio.name,
-      items: studioOptionsForGroup(studio),
+      items: studioOptionsForGroup(studio).filter(
+        (entry) =>
+          this.sceneBounds()?.networkStudios !== false || !entry.value.startsWith('network:'),
+      ),
     }));
     const visible = new Set(groups.flatMap((group) => group.items.map((item) => item.value)));
     const selected = this.selectedStudios()
@@ -1144,7 +1435,7 @@ export class PerformerPageComponent implements OnInit, AfterViewInit, OnDestroy 
             return;
           }
 
-          if (this.scenesInFlight() || !this.scenesHasMore()) {
+          if (this.scenesInFlight() || !this.scenesHasMore() || !this.pagination.canAutoAdvance()) {
             return;
           }
 

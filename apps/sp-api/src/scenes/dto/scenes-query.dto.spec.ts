@@ -59,4 +59,40 @@ describe('Discovery filter query validation', () => {
       ).length,
     ).toBeGreaterThan(0);
   });
+
+  it('accepts a bounded opaque cursor and coerces retryFailed', async () => {
+    for (const [value, expected] of [
+      ['true', true],
+      ['1', true],
+      [true, true],
+      ['false', false],
+      ['0', false],
+      [false, false],
+    ] as const) {
+      const dto = plainToInstance(ScenesQueryDto, {
+        cursor: 'abc-DEF_123',
+        retryFailed: value,
+      });
+      expect(dto.cursor).toBe('abc-DEF_123');
+      expect(dto.retryFailed).toBe(expected);
+      expect(await validate(dto)).toEqual([]);
+    }
+
+    expect(
+      plainToInstance(ScenesQueryDto, { retryFailed: '' }).retryFailed,
+    ).toBeUndefined();
+  });
+
+  it('rejects an oversized cursor and a non-boolean retryFailed', async () => {
+    for (const value of [
+      { cursor: 'x'.repeat(257) },
+      { cursor: ['a', 'b'] },
+      { retryFailed: 'maybe' },
+      { retryFailed: ['true'] },
+    ]) {
+      expect(
+        (await validate(plainToInstance(ScenesQueryDto, value))).length,
+      ).toBeGreaterThan(0);
+    }
+  });
 });

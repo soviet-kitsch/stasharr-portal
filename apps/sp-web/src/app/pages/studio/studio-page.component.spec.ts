@@ -1,8 +1,23 @@
+import { Location, ViewportScroller } from '@angular/common';
+import { HttpErrorResponse } from '@angular/common/http';
+import { readyDiscoveryData } from '../performers/discovery-test-data';
+import type { FactoryProvider } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
-import { ActivatedRoute, convertToParamMap, provideRouter, Router } from '@angular/router';
-import { BehaviorSubject, of } from 'rxjs';
+import { By } from '@angular/platform-browser';
+import {
+  ActivatedRoute,
+  convertToParamMap,
+  provideRouter,
+  Router,
+  Scroll,
+  withInMemoryScrolling,
+} from '@angular/router';
+import { RouterTestingHarness } from '@angular/router/testing';
+import { MultiSelect } from 'primeng/multiselect';
+import { BehaviorSubject, filter, firstValueFrom, of, Subject, throwError } from 'rxjs';
+import { onTestFinished } from 'vitest';
 import { DiscoverService } from '../../core/api/discover.service';
-import { DiscoverItem, StudioDetails } from '../../core/api/discover.types';
+import { DiscoverItem, ScenesFeedResponse, StudioDetails } from '../../core/api/discover.types';
 import { AppNotificationsService } from '../../core/notifications/app-notifications.service';
 import { StudioPageComponent } from './studio-page.component';
 
@@ -44,8 +59,23 @@ function buildScene(overrides: Partial<DiscoverItem> = {}): DiscoverItem {
   };
 }
 
+function waitForPanelRemoval(input: HTMLElement): Promise<void> {
+  if (!input.isConnected) return Promise.resolve();
+
+  return new Promise((resolve) => {
+    const observer = new MutationObserver(() => {
+      if (!input.isConnected) {
+        observer.disconnect();
+        resolve();
+      }
+    });
+    observer.observe(document.body, { childList: true, subtree: true });
+  });
+}
+
 describe('StudioPageComponent', () => {
   beforeEach(() => {
+    vi.stubGlobal('matchMedia', vi.fn().mockReturnValue({ matches: false }));
     vi.stubGlobal(
       'IntersectionObserver',
       class {
@@ -57,11 +87,193 @@ describe('StudioPageComponent', () => {
   });
 
   afterEach(() => {
-    vi.unstubAllGlobals();
     TestBed.resetTestingModule();
+    vi.unstubAllGlobals();
   });
 
-  async function renderPage(params: Record<string, string> = {}, details = buildStudio()) {
+  it('loads the Studio feed once per picker selection across a real router echo and Back', async () => {
+    // jsdom omits this method, which PrimeNG calls when a selected option is already rendered.
+    if (!Element.prototype.scrollIntoView) {
+      Object.defineProperty(Element.prototype, 'scrollIntoView', {
+        configurable: true,
+        value: vi.fn(),
+      });
+      onTestFinished(() => {
+        Reflect.deleteProperty(Element.prototype, 'scrollIntoView');
+      });
+    }
+    const makeFeed = (title: string): ScenesFeedResponse => ({
+      total: 1,
+      page: 1,
+      perPage: 24,
+      hasMore: false,
+      items: [{ ...buildScene({ title }), requestable: true }],
+    });
+    const previousFeed = new Subject<ScenesFeedResponse>();
+    const pickedFeed = new Subject<ScenesFeedResponse>();
+    const casey = { id: 'stashdb:c', name: 'Casey Fixture', source: 'STASHDB' };
+    const performerSearches = new Subject<string>();
+    const discoverService = {
+      getStudioDetails: vi.fn().mockReturnValue(of(buildStudio())),
+      getPerformersFeed: vi.fn((_page: number, _pageSize: number, query: { name: string }) => {
+        performerSearches.next(query.name);
+        return of({ items: query.name ? [casey] : [] });
+      }),
+      getScenesFeed: vi
+        .fn()
+        .mockReturnValue(of(makeFeed('Back result')))
+        .mockReturnValueOnce(previousFeed)
+        .mockReturnValueOnce(pickedFeed),
+    };
+    const scrolling = withInMemoryScrolling({ scrollPositionRestoration: 'top' });
+    const scroller = {
+      getScrollPosition: vi.fn().mockReturnValue([0, 620]),
+      scrollToPosition: vi.fn(),
+      setHistoryScrollRestoration: vi.fn(),
+    };
+    await TestBed.configureTestingModule({
+      providers: [
+        provideRouter(
+          [
+            {
+              path: 'studio/:studioId',
+              component: StudioPageComponent,
+              data: readyDiscoveryData,
+            },
+          ],
+          scrolling,
+        ),
+        { provide: ViewportScroller, useValue: scroller },
+        { provide: DiscoverService, useValue: discoverService },
+        { provide: AppNotificationsService, useValue: {} },
+      ],
+    }).compileComponents();
+    // RouterTestingHarness skips the application bootstrap hook that starts RouterScroller.
+    TestBed.inject<{ init(): void }>((scrolling.ɵproviders[0] as FactoryProvider).provide).init();
+    const router = TestBed.inject(Router);
+    const nextScroll = () =>
+      firstValueFrom(router.events.pipe(filter((event) => event instanceof Scroll)));
+    router.setUpLocationChangeListener();
+    const from = '/studio/studio-1?source=ALL&sort=DATE&dir=ASC&returnTo=%2Fstudios';
+    const initialScroll = nextScroll();
+    const harness = await RouterTestingHarness.create(from);
+    await initialScroll;
+    expect(scroller.scrollToPosition).toHaveBeenCalledExactlyOnceWith([0, 0]);
+    scroller.scrollToPosition.mockClear();
+    const root = harness.routeNativeElement!;
+    const picker = harness.fixture.debugElement
+      .query(By.css('app-performer-picker p-multiselect'))
+      .injector.get(MultiSelect);
+    const trigger = root.querySelector<HTMLInputElement>('#scenes-performers')!;
+    const panelShown = firstValueFrom(picker.onPanelShow);
+    trigger.closest<HTMLElement>('p-multiselect')!.click();
+    harness.detectChanges();
+    await panelShown;
+    await harness.fixture.whenStable();
+    const input = document.querySelector<HTMLInputElement>(
+      '[placeholder="Search performer names"]',
+    )!;
+    expect(trigger.getAttribute('aria-expanded')).toBe('true');
+    input.focus();
+    expect(document.activeElement).toBe(input);
+    // Opening can outlast the initial empty search debounce under load.
+    discoverService.getPerformersFeed.mockClear();
+    const searched = firstValueFrom(performerSearches);
+    input.value = 'Casey';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    expect(await searched).toBe('Casey');
+    expect(discoverService.getPerformersFeed).toHaveBeenCalledExactlyOnceWith(
+      1,
+      50,
+      expect.objectContaining({ name: 'Casey', studioId: 'studio-1', source: 'ALL' }),
+    );
+    harness.detectChanges();
+    const selectionScroll = nextScroll();
+    document.querySelector<HTMLElement>('[role="option"][aria-label="Casey Fixture"]')!.click();
+    const panelHidden = firstValueFrom(picker.onPanelHide);
+    input.dispatchEvent(
+      new KeyboardEvent('keydown', { code: 'Escape', bubbles: true, cancelable: true }),
+    );
+    harness.detectChanges();
+    await selectionScroll;
+    expect(scroller.scrollToPosition).not.toHaveBeenCalled();
+    expect(trigger.getAttribute('aria-expanded')).toBe('false');
+    expect(document.activeElement).toBe(trigger);
+    await panelHidden;
+    await waitForPanelRemoval(input);
+    await harness.fixture.whenStable();
+    harness.detectChanges();
+    expect(router.parseUrl(router.url).queryParams).toMatchObject({
+      dir: 'ASC',
+      returnTo: '/studios',
+      performers: casey.id,
+      performerNames: '["Casey Fixture"]',
+    });
+    expect(discoverService.getScenesFeed).toHaveBeenCalledTimes(2);
+    expect(discoverService.getScenesFeed.mock.lastCall?.slice(0, 11)).toEqual([
+      1,
+      24,
+      'DATE',
+      'ASC',
+      [],
+      undefined,
+      undefined,
+      ['studio-1'],
+      [casey.id],
+      'OR',
+      'ALL',
+    ]);
+
+    previousFeed.next(makeFeed('Stale result'));
+    previousFeed.complete();
+    harness.detectChanges();
+    expect(root.textContent).not.toContain('Stale result');
+    pickedFeed.next(makeFeed('Picked result'));
+    pickedFeed.complete();
+    harness.detectChanges();
+    expect(root.textContent).toContain('Picked result');
+
+    const reopened = firstValueFrom(picker.onPanelShow);
+    trigger.closest<HTMLElement>('p-multiselect')!.click();
+    harness.detectChanges();
+    await reopened;
+    await harness.fixture.whenStable();
+    const reopenedFilter = document.querySelector<HTMLInputElement>(
+      '[placeholder="Search performer names"]',
+    )!;
+    expect(trigger.getAttribute('aria-expanded')).toBe('true');
+    expect(
+      reopenedFilter
+        .closest('.p-multiselect-overlay')
+        ?.querySelector('[aria-selected="true"]')
+        ?.getAttribute('aria-label'),
+    ).toBe(casey.name);
+    const backScroll = nextScroll();
+    TestBed.inject(Location).back();
+    await backScroll;
+    expect(scroller.scrollToPosition).toHaveBeenCalledExactlyOnceWith([0, 0], {
+      behavior: 'instant',
+    });
+    expect(router.url).toBe(from);
+    expect(discoverService.getScenesFeed).toHaveBeenCalledTimes(3);
+    harness.detectChanges();
+    expect(discoverService.getScenesFeed.mock.lastCall?.slice(7, 11)).toEqual([
+      ['studio-1'],
+      [],
+      'OR',
+      'ALL',
+    ]);
+    expect(root.textContent).toContain('Back result');
+    harness.fixture.destroy();
+    expect(reopenedFilter.isConnected).toBe(false);
+  });
+
+  async function renderPage(
+    params: Record<string, string> = {},
+    details = buildStudio(),
+    data = {},
+    firstPage?: ScenesFeedResponse,
+  ) {
     const paramMap$ = new BehaviorSubject(convertToParamMap({ studioId: 'studio-1' }));
     const queryParamMap$ = new BehaviorSubject(convertToParamMap(params));
     const discoverService = {
@@ -85,6 +297,8 @@ describe('StudioPageComponent', () => {
       searchSceneTags: vi.fn().mockReturnValue(of([])),
     };
 
+    if (firstPage) discoverService.getScenesFeed.mockReturnValueOnce(of(firstPage));
+
     await TestBed.configureTestingModule({
       imports: [StudioPageComponent],
       providers: [
@@ -97,6 +311,7 @@ describe('StudioPageComponent', () => {
           provide: ActivatedRoute,
           useValue: {
             snapshot: {
+              data,
               get queryParamMap() {
                 return queryParamMap$.value;
               },
@@ -124,6 +339,118 @@ describe('StudioPageComponent', () => {
 
     return { fixture, discoverService, navigateSpy, queryParamMap$, paramMap$ };
   }
+
+  it('keeps the delayed tag label wrap-ready and restores focus on Escape after pointer selection', async () => {
+    const { fixture, discoverService } = await renderPage(
+      { source: 'TPDB' },
+      buildStudio(),
+      readyDiscoveryData,
+    );
+    const label = 'Archive ' + 'LongUnbrokenTagName'.repeat(12);
+    const tags = [{ id: 'tpdb:archive', name: label, description: null, aliases: [] }];
+    const response = new Subject<typeof tags>();
+    const searchStarted = new Subject<void>();
+    discoverService.searchSceneTags.mockImplementation(() => {
+      searchStarted.next();
+      return response;
+    });
+    const root = fixture.nativeElement as HTMLElement;
+    const trigger = root.querySelector<HTMLInputElement>('#studio-scenes-tags')!;
+    const picker = fixture.debugElement
+      .query(By.css('p-multiselect:has(#studio-scenes-tags)'))
+      .injector.get(MultiSelect);
+    const panelShown = firstValueFrom(picker.onPanelShow);
+    trigger.closest<HTMLElement>('p-multiselect')!.click();
+    fixture.detectChanges();
+    await panelShown;
+    await fixture.whenStable();
+    const input = document.querySelector<HTMLInputElement>('[placeholder="Search scene tags"]')!;
+    const overlay = input.closest<HTMLElement>('.p-multiselect-overlay')!;
+    expect(trigger.getAttribute('aria-expanded')).toBe('true');
+    input.focus();
+    expect(document.activeElement).toBe(input);
+    const widthOnOpen = overlay.style.width;
+    const maxWidthOnOpen = overlay.style.maxWidth;
+    const requested = firstValueFrom(searchStarted);
+    input.value = 'Archive';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    await requested;
+    expect(discoverService.searchSceneTags).toHaveBeenCalledWith('Archive', 'TPDB');
+    expect(overlay.querySelector('[role="option"][aria-label]')).toBeNull();
+    response.next(tags);
+    response.complete();
+    fixture.detectChanges();
+    const option = overlay.querySelector<HTMLElement>('[role="option"]')!;
+    expect(option.getAttribute('aria-label')).toBe(label);
+    const panelHidden = firstValueFrom(picker.onPanelHide);
+    option.click();
+    fixture.detectChanges();
+    // Touch selection can leave keyboard events targeted at the document body.
+    (document.activeElement as HTMLElement).blur();
+    expect(document.activeElement).toBe(document.body);
+    const escape = () =>
+      new KeyboardEvent('keydown', {
+        key: 'Escape',
+        code: 'Escape',
+        bubbles: true,
+        cancelable: true,
+      });
+    expect(document.body.dispatchEvent(escape())).toBe(false);
+    fixture.detectChanges();
+    expect(trigger.getAttribute('aria-expanded')).toBe('false');
+    expect(document.activeElement).toBe(trigger);
+    expect(widthOnOpen).toBe('22rem');
+    expect(maxWidthOnOpen).toBe('calc(100vw - 1rem)');
+    expect(overlay.style.width).toBe(widthOnOpen);
+    expect(overlay.style.maxWidth).toBe(maxWidthOnOpen);
+    expect(option.querySelector('.tag-option-label')?.textContent?.trim()).toBe(label);
+
+    await panelHidden;
+    await waitForPanelRemoval(input);
+    fixture.detectChanges();
+    const chip = [...root.querySelectorAll<HTMLButtonElement>('button[aria-label]')].find(
+      (button) => button.getAttribute('aria-label')?.startsWith('Remove tag filter ' + label),
+    )!;
+    chip.click();
+    fixture.detectChanges();
+    expect(document.activeElement?.textContent?.trim()).toBe('Scenes');
+    expect(root.contains(chip)).toBe(false);
+    expect(document.body.dispatchEvent(escape())).toBe(true);
+
+    const reopened = firstValueFrom(picker.onPanelShow);
+    trigger.closest<HTMLElement>('p-multiselect')!.click();
+    fixture.detectChanges();
+    expect(trigger.getAttribute('aria-expanded')).toBe('true');
+    await reopened;
+    await fixture.whenStable();
+    const reopenedFilter = document.querySelector<HTMLInputElement>(
+      '[placeholder="Search scene tags"]',
+    )!;
+    const reopenedHidden = firstValueFrom(picker.onPanelHide);
+    reopenedFilter.dispatchEvent(
+      new KeyboardEvent('keydown', {
+        key: 'Escape',
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    fixture.detectChanges();
+    expect(trigger.getAttribute('aria-expanded')).toBe('false');
+    expect(document.activeElement).toBe(trigger);
+
+    await reopenedHidden;
+    await waitForPanelRemoval(reopenedFilter);
+    expect(reopenedFilter.isConnected).toBe(false);
+    const keyboardOpened = firstValueFrom(picker.onPanelShow);
+    trigger.dispatchEvent(new KeyboardEvent('keydown', { code: 'ArrowDown', bubbles: true }));
+    fixture.detectChanges();
+    expect(trigger.getAttribute('aria-expanded')).toBe('true');
+    await keyboardOpened;
+    const keyboardFilter = document.querySelector('[placeholder="Search scene tags"]')!;
+    fixture.destroy();
+    expect(keyboardFilter.isConnected).toBe(false);
+    expect(document.body.dispatchEvent(escape())).toBe(true);
+  });
 
   it('renders studio scenes with the shared scene card and keeps request handling on the page', async () => {
     const { fixture } = await renderPage();
@@ -257,20 +584,32 @@ describe('StudioPageComponent', () => {
   });
 
   it('offers independent studio and network favorites with distinct icons in the parent dropdown', async () => {
-    const { fixture, discoverService } = await renderPage({}, buildStudio({
-      isFavorite: true,
-      childStudios: [{
-        id: 'child-1', name: 'Child Studio', imageUrl: null, aliases: [], deleted: false,
-      }],
-    }));
-    const trigger = fixture.nativeElement.querySelector('.favorite-menu-trigger') as HTMLButtonElement;
+    const { fixture, discoverService } = await renderPage(
+      {},
+      buildStudio({
+        isFavorite: true,
+        childStudios: [
+          {
+            id: 'child-1',
+            name: 'Child Studio',
+            imageUrl: null,
+            aliases: [],
+            deleted: false,
+          },
+        ],
+      }),
+    );
+    const trigger = fixture.nativeElement.querySelector(
+      '.favorite-menu-trigger',
+    ) as HTMLButtonElement;
     const choose = async (label: string) => {
       trigger.click();
       fixture.detectChanges();
       await fixture.whenStable();
       fixture.detectChanges();
-      const option = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')]
-        .find((item) => item.textContent?.trim() === label);
+      const option = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(
+        (item) => item.textContent?.trim() === label,
+      );
       expect(option).toBeDefined();
       option?.querySelector<HTMLElement>('.p-menu-item-link')?.click();
       fixture.detectChanges();
@@ -291,5 +630,117 @@ describe('StudioPageComponent', () => {
     await choose('Unfavorite whole network');
     expect(discoverService.setStudioNetworkFavorite).toHaveBeenLastCalledWith('studio-1', false);
     expect(trigger.querySelector('.pi-star')).toBeTruthy();
+  });
+
+  it('uses the primary TPDB ranked source and keeps Trending links scoped', async () => {
+    const { fixture, discoverService } = await renderPage(
+      { sort: 'TRENDING' },
+      buildStudio(),
+      readyDiscoveryData,
+    );
+    expect(discoverService.getScenesFeed).toHaveBeenCalledTimes(1);
+    expect(discoverService.getScenesFeed.mock.lastCall?.[2]).toBe('TRENDING');
+    expect(discoverService.getScenesFeed.mock.lastCall?.[10]).toBe('TPDB');
+    expect(fixture.nativeElement.textContent).toContain('ThePornDB Trending');
+    expect(fixture.nativeElement.textContent).toContain('Trending ranks are per source.');
+  });
+
+  it('keeps over-limit studio deep links blocked until the filter scope is valid', async () => {
+    const { fixture, discoverService, queryParamMap$ } = await renderPage(
+      {
+        source: 'TPDB',
+        tags: 'tpdb:one,tpdb:two',
+        performers: 'tpdb:a,tpdb:b,tpdb:c,tpdb:d,tpdb:e',
+        performerMode: 'AND',
+        includeChildStudios: 'true',
+      },
+      buildStudio(),
+      readyDiscoveryData,
+    );
+    expect(discoverService.getScenesFeed).not.toHaveBeenCalled();
+    expect(fixture.nativeElement.textContent).toContain('Choose at most 4 performer filters.');
+    expect(fixture.nativeElement.textContent).toContain('Studio network expansion is unavailable.');
+
+    queryParamMap$.next(
+      convertToParamMap({
+        source: 'TPDB',
+        tags: 'tpdb:one',
+        performers: 'tpdb:a,tpdb:b,tpdb:c,tpdb:d',
+        performerMode: 'AND',
+      }),
+    );
+    fixture.detectChanges();
+    expect(discoverService.getScenesFeed).toHaveBeenCalledExactlyOnceWith(
+      1,
+      24,
+      'DATE',
+      'DESC',
+      ['tpdb:one'],
+      'OR',
+      undefined,
+      ['studio-1'],
+      ['tpdb:a', 'tpdb:b', 'tpdb:c', 'tpdb:d'],
+      'AND',
+      'TPDB',
+      { name: 'Studio One', parentName: undefined },
+    );
+  });
+
+  it('blocks mixed-source AND and keeps both performers when switching to OR', async () => {
+    const scope = { source: 'ALL', sort: 'DATE', performers: 'a,stashdb:b' };
+    const { fixture, discoverService, queryParamMap$ } = await renderPage(
+      { ...scope, performerMode: 'AND' },
+      buildStudio(),
+      readyDiscoveryData,
+    );
+    expect(discoverService.getScenesFeed).not.toHaveBeenCalled();
+    expect(fixture.nativeElement.textContent).toContain(
+      'performers from one source or switch to OR',
+    );
+
+    queryParamMap$.next(convertToParamMap({ ...scope, performerMode: 'OR' }));
+    fixture.detectChanges();
+    expect(discoverService.getScenesFeed).toHaveBeenCalledTimes(1);
+    expect(discoverService.getScenesFeed.mock.lastCall?.slice(8, 11)).toEqual([
+      ['a', 'stashdb:b'],
+      'OR',
+      'ALL',
+    ]);
+  });
+
+  it('continues a combined studio feed with the server cursor and marks degraded coverage', async () => {
+    const { fixture, discoverService } = await renderPage({}, buildStudio(), readyDiscoveryData, {
+      page: 1,
+      perPage: 24,
+      total: 0,
+      totalKind: 'UNKNOWN',
+      nextCursor: 'studio-combined-cursor',
+      hasMore: true,
+      coverage: [{ source: 'TPDB', state: 'DEGRADED' }],
+      items: [{ ...buildScene(), requestable: true }],
+    });
+
+    expect(fixture.nativeElement.textContent).toContain('Total scenes: unknown.');
+    expect(fixture.nativeElement.textContent).toContain('Partial results.');
+    discoverService.getScenesFeed.mockReturnValueOnce(
+      throwError(() => new HttpErrorResponse({ status: 410 })),
+    );
+    const component = fixture.componentInstance as unknown as {
+      continueLoadMoreScenes(): void;
+      retryLoadMoreScenes(): void;
+    };
+    component.continueLoadMoreScenes();
+    expect(discoverService.getScenesFeed).toHaveBeenCalledTimes(2);
+    expect(discoverService.getScenesFeed.mock.lastCall?.[0]).toBe(2);
+    expect(discoverService.getScenesFeed.mock.lastCall?.[10]).toBe('ALL');
+    expect(discoverService.getScenesFeed.mock.lastCall?.[12]).toEqual({
+      cursor: 'studio-combined-cursor',
+    });
+    fixture.detectChanges();
+    expect(fixture.nativeElement.textContent).toContain('Reload feed');
+    component.retryLoadMoreScenes();
+    expect(discoverService.getScenesFeed).toHaveBeenCalledTimes(3);
+    expect(discoverService.getScenesFeed.mock.lastCall?.[0]).toBe(1);
+    expect(discoverService.getScenesFeed.mock.lastCall?.[12]).toBeUndefined();
   });
 });

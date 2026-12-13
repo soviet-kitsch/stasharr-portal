@@ -73,6 +73,13 @@ describe('tpdb-trending.util', () => {
       latestPhashCount: 10,
       sevenDayGrowth: 8,
       snapshotCount: 3,
+      evidence: {
+        baselineDate: '2026-12-03',
+        latestObservationDate: '2026-12-06',
+        observedDays: 3,
+        growth: 8,
+        confidence: 'EARLY',
+      },
     });
 
     // Rolling 7+ day history: chooses newest snapshot <= latest - 7 days.
@@ -87,6 +94,13 @@ describe('tpdb-trending.util', () => {
       latestPhashCount: 22,
       sevenDayGrowth: 17,
       snapshotCount: 4,
+      evidence: {
+        baselineDate: '2026-11-29',
+        latestObservationDate: '2026-12-06',
+        observedDays: 7,
+        growth: 17,
+        confidence: 'SEVEN_DAY',
+      },
     });
 
     // Clamps negative growth cleanly when upstream hash count drops.
@@ -99,6 +113,13 @@ describe('tpdb-trending.util', () => {
       latestPhashCount: 7,
       sevenDayGrowth: 0,
       snapshotCount: 2,
+      evidence: {
+        baselineDate: '2026-12-01',
+        latestObservationDate: '2026-12-06',
+        observedDays: 5,
+        growth: 0,
+        confidence: 'EARLY',
+      },
     });
   });
 
@@ -107,12 +128,36 @@ describe('tpdb-trending.util', () => {
     const cutoff = subtractUtcDays(today, 90);
     const pool = selectBoundedPool(
       [
-        makeCandidate({ id: 'future', releaseDate: '2029-01-01', phashSubmissions: 99 }),
-        makeCandidate({ id: 'old', releaseDate: '2026-01-01', phashSubmissions: 99 }),
-        makeCandidate({ id: 'zero-new', releaseDate: '2026-12-06', phashSubmissions: 0 }),
-        makeCandidate({ id: 'zero-tracked', releaseDate: '2026-12-02', phashSubmissions: 0 }),
-        makeCandidate({ id: 'active-low', releaseDate: '2026-12-05', phashSubmissions: 3 }),
-        makeCandidate({ id: 'active-high', releaseDate: '2026-12-01', phashSubmissions: 12 }),
+        makeCandidate({
+          id: 'future',
+          releaseDate: '2029-01-01',
+          phashSubmissions: 99,
+        }),
+        makeCandidate({
+          id: 'old',
+          releaseDate: '2026-01-01',
+          phashSubmissions: 99,
+        }),
+        makeCandidate({
+          id: 'zero-new',
+          releaseDate: '2026-12-06',
+          phashSubmissions: 0,
+        }),
+        makeCandidate({
+          id: 'zero-tracked',
+          releaseDate: '2026-12-02',
+          phashSubmissions: 0,
+        }),
+        makeCandidate({
+          id: 'active-low',
+          releaseDate: '2026-12-05',
+          phashSubmissions: 3,
+        }),
+        makeCandidate({
+          id: 'active-high',
+          releaseDate: '2026-12-01',
+          phashSubmissions: 12,
+        }),
       ],
       cutoff,
       today,
@@ -202,21 +247,23 @@ describe('tpdb-trending.util', () => {
       },
     ];
 
-    expect([...rows].sort((x, y) => compareTrendingScenes(x, y, 'DESC')).map((r) => r.tpdbSceneId)).toEqual([
-      'c',
-      'a',
-      'b',
-    ]);
-    expect([...rows].sort((x, y) => compareTrendingScenes(x, y, 'ASC')).map((r) => r.tpdbSceneId)).toEqual([
-      'a',
-      'b',
-      'c',
-    ]);
+    expect(
+      [...rows]
+        .sort((x, y) => compareTrendingScenes(x, y, 'DESC'))
+        .map((r) => r.tpdbSceneId),
+    ).toEqual(['c', 'a', 'b']);
+    expect(
+      [...rows]
+        .sort((x, y) => compareTrendingScenes(x, y, 'ASC'))
+        .map((r) => r.tpdbSceneId),
+    ).toEqual(['a', 'b', 'c']);
   });
 
   it('summarizes and redacts sync error strings', () => {
     expect(
-      summarizeTrendingError('Error: HTTP 502 with Bearer secret-token-123\n    at stack.ts:12'),
+      summarizeTrendingError(
+        'Error: HTTP 502 with Bearer secret-token-123\n    at stack.ts:12',
+      ),
     ).toBe('Error: HTTP 502 with Bearer [redacted]');
     expect(summarizeTrendingError(null)).toBeNull();
   });

@@ -440,7 +440,7 @@ describe('ScenesPageComponent', () => {
     c.onPerformerModeChanged('OR');
     expect(discoverService.getScenesFeed.mock.lastCall?.[0]).toBe(1);
     expect(discoverService.getScenesFeed.mock.lastCall?.[9]).toBe('OR');
-    expect(navigateSpy.mock.lastCall?.[1]?.queryParams.performerMode).toBeNull();
+    expect(navigateSpy.mock.lastCall?.[1]?.queryParams?.['performerMode']).toBeNull();
     queryParamMap$.next(convertToParamMap({ performers: 'p-1,p-2', performerMode: 'AND' }));
     expect(c.selectedPerformerMode()).toBe('AND');
     expect(discoverService.getScenesFeed.mock.lastCall?.[9]).toBe('AND');
@@ -602,7 +602,8 @@ describe('ScenesPageComponent', () => {
       },
     );
 
-    const readyNote = readyRender.fixture.nativeElement.querySelector('.controls-note')?.textContent;
+    const readyNote =
+      readyRender.fixture.nativeElement.querySelector('.controls-note')?.textContent;
     expect(readyNote).toContain('7-day PHASH fingerprint growth');
     expect(readyNote).toContain('64 ranked from 250 tracked');
     expect(readyNote).toContain('Last updated');
@@ -639,5 +640,33 @@ describe('ScenesPageComponent', () => {
     expect(staleBanner?.textContent).toContain('Last updated');
     expect(staleBanner?.textContent).toContain('ThePornDB HTTP 503');
     expect(staleRender.fixture.nativeElement.querySelectorAll('app-scene-card')).toHaveLength(1);
+  });
+
+  it('orders Source, Sort and the Filters disclosure ahead of the secondary filter panel', async () => {
+    const { fixture } = await renderPage();
+    const controls = fixture.nativeElement.querySelector('.controls-shell') as HTMLElement;
+    const source = controls.querySelector('#scenes-source') as HTMLElement | null;
+    const sort = controls.querySelector('#scenes-sort') as HTMLElement | null;
+    const toggle = controls.querySelector('.filters-toggle') as HTMLButtonElement | null;
+    const panel = controls.querySelector('#scenes-filters-panel') as HTMLElement | null;
+
+    expect(source).not.toBeNull();
+    expect(sort).not.toBeNull();
+    expect(toggle).not.toBeNull();
+    expect(panel).not.toBeNull();
+    expect(source!.compareDocumentPosition(sort!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(sort!.compareDocumentPosition(toggle!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(toggle!.compareDocumentPosition(panel!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+    expect(toggle!.textContent).toContain('Filters (0)');
+    expect(toggle!.getAttribute('aria-expanded')).toBe('false');
+    expect(toggle!.getAttribute('aria-controls')).toBe('scenes-filters-panel');
+    expect(panel!.hidden).toBe(true);
+
+    toggle!.click();
+    fixture.detectChanges();
+
+    expect(toggle!.getAttribute('aria-expanded')).toBe('true');
+    expect(panel!.hidden).toBe(false);
   });
 });

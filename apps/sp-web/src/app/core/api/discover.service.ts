@@ -19,6 +19,7 @@ import {
   SceneTagOption,
   SceneDetails,
   SceneRequestOptions,
+  ScenesFeedContinuation,
   ScenesFeedResponse,
   SubmitSceneRequestPayload,
   ResumeSceneRequestPayload,
@@ -45,6 +46,7 @@ export class DiscoverService {
     performerMode?: SceneTagMatchMode,
     source?: DiscoverySourceFilter,
     studioIdentity?: { name: string; parentName?: string },
+    continuation?: ScenesFeedContinuation,
   ): Observable<ScenesFeedResponse> {
     let params = new HttpParams().set('page', page.toString()).set('perPage', perPage.toString());
 
@@ -78,6 +80,12 @@ export class DiscoverService {
       params = params.set('studioName', studioIdentity.name);
       if (studioIdentity.parentName)
         params = params.set('studioParentName', studioIdentity.parentName);
+    }
+    if (continuation?.cursor) {
+      params = params.set('cursor', continuation.cursor);
+    }
+    if (continuation?.retryFailed) {
+      params = params.set('retryFailed', 'true');
     }
     return this.http.get<ScenesFeedResponse>('/api/scenes', { params });
   }
@@ -229,7 +237,10 @@ export class DiscoverService {
     );
   }
 
-  setStudioNetworkFavorite(studioId: string, favorite: boolean): Observable<{ favorited: boolean }> {
+  setStudioNetworkFavorite(
+    studioId: string,
+    favorite: boolean,
+  ): Observable<{ favorited: boolean }> {
     return this.http.put<{ favorited: boolean }>(
       `/api/studios/${encodeURIComponent(studioId)}/network-favorite`,
       { favorite },

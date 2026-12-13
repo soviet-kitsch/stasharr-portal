@@ -17,6 +17,7 @@ import {
   WhisparrDefaultOptions,
   hasSavedIntegrationConfig,
   integrationLabel,
+  integrationReadinessLabel,
   integrationReadinessState,
   isCatalogProviderType,
 } from '../../core/api/integrations.types';
@@ -31,6 +32,7 @@ import {
 } from '../../shared/integration-repair-panel/integration-repair-panel.component';
 import {
   IntegrationActionState,
+  IntegrationFact,
   IntegrationForm,
   buildIntegrationPayload,
   createActionStateRecord,
@@ -87,6 +89,10 @@ export class SettingsIntegrationsPageComponent implements OnInit {
             ),
           ),
       });
+  }
+
+  protected retryLoad(): void {
+    this.loadSettingsData();
   }
 
   private readonly allServiceTypes: IntegrationType[] = [
@@ -211,6 +217,11 @@ export class SettingsIntegrationsPageComponent implements OnInit {
       return null;
     }
 
+    const conflict = this.firstReadinessConflict();
+    if (conflict) {
+      return `Readiness mismatch: ${this.readinessConflictSummary(conflict)} Re-run setup or Save & Test on the affected integration below to refresh readiness.`;
+    }
+
     const nextStep = this.nextRepairSummary();
     return nextStep
       ? `Repair needed: ${nextStep} Use Save & Test on the affected integration below.`
@@ -255,10 +266,20 @@ export class SettingsIntegrationsPageComponent implements OnInit {
     return integrationReadinessState(this.integrations()[type]);
   }
 
+  protected readinessStateLabel(type: IntegrationType): string {
+    return this.hasReadinessConflict(type)
+      ? 'Test Passed'
+      : integrationReadinessLabel(this.readinessState(type));
+  }
+
   protected readinessSummary(type: IntegrationType): string {
     const integration = this.integrations()[type];
     const label = this.labelFor(type);
     const state = this.readinessState(type);
+
+    if (state === 'READY' && this.hasReadinessConflict(type)) {
+      return `${this.readinessConflictSummary(type)} Save & Test again or re-run setup to refresh readiness.`;
+    }
 
     if (this.isPrimaryCatalogProvider(type)) {
       switch (state) {
@@ -306,6 +327,10 @@ export class SettingsIntegrationsPageComponent implements OnInit {
   }
 
   protected actionHint(type: IntegrationType): string {
+    if (this.readinessState(type) === 'READY' && this.hasReadinessConflict(type)) {
+      return 'The latest test passed, but setup still reports this service as not ready. Save & Test again or re-run setup to refresh readiness.';
+    }
+
     switch (this.readinessState(type)) {
       case 'NOT_SAVED':
         return 'Default repair path: save these details and immediately run a connection test.';
@@ -368,6 +393,101 @@ export class SettingsIntegrationsPageComponent implements OnInit {
     }
 
     return messages;
+  }
+
+  protected providerFacts(type: IntegrationType): IntegrationFact[] {
+    const integration = this.integrations()[type];
+    const state = this.readinessState(type);
+    return [
+      this.enabledFact(integration),
+      this.testedFact(integration, state),
+      this.availableFact(type, integration, state),
+    ];
+  }
+
+  private enabledFact(integration: IntegrationResponse | null): IntegrationFact {
+    if (!integration) {
+      return { key: 'enabled', label: 'Enabled', value: 'Unknown', tone: 'neutral' };
+    }
+
+    return {
+      key: 'enabled',
+      label: 'Enabled',
+      value: integration.enabled ? 'Yes' : 'No',
+      tone: integration.enabled ? 'good' : 'warn',
+    };
+  }
+
+  private testedFact(
+    integration: IntegrationResponse | null,
+    state: ReadinessState,
+  ): IntegrationFact {
+    if (!integration) {
+      return { key: 'tested', label: 'Tested', value: 'Unknown', tone: 'neutral' };
+    }
+
+    if (state === 'NOT_SAVED') {
+      return { key: 'tested', label: 'Tested', value: 'Not tested', tone: 'neutral' };
+    }
+
+    if (integration.status === 'ERROR') {
+      return { key: 'tested', label: 'Tested', value: 'Failed', tone: 'danger' };
+    }
+
+    if (integration.lastHealthyAt) {
+      return { key: 'tested', label: 'Tested', value: 'Passed', tone: 'good' };
+    }
+
+    return { key: 'tested', label: 'Tested', value: 'Unrecorded', tone: 'warn' };
+  }
+
+  private availableFact(
+    type: IntegrationType,
+    integration: IntegrationResponse | null,
+    state: ReadinessState,
+  ): IntegrationFact {
+    if (!integration || !this.setupStatus()) {
+      return { key: 'available', label: 'Available', value: 'Unknown', tone: 'neutral' };
+    }
+
+    if (!integration.enabled) {
+      return { key: 'available', label: 'Available', value: 'No (disabled)', tone: 'warn' };
+    }
+
+    if (state === 'TEST_FAILED') {
+      return { key: 'available', label: 'Available', value: 'No (test failed)', tone: 'danger' };
+    }
+
+    if (state !== 'READY') {
+      return { key: 'available', label: 'Available', value: 'No (untested)', tone: 'warn' };
+    }
+
+    if (!this.providerRequiredReady(type)) {
+      return {
+        key: 'available',
+        label: 'Available',
+        value: 'No (setup reports not ready)',
+        tone: 'warn',
+      };
+    }
+
+    return { key: 'available', label: 'Available', value: 'Yes', tone: 'good' };
+  }
+
+  private providerRequiredReady(type: IntegrationType): boolean {
+    const setupStatus = this.setupStatus();
+    if (!setupStatus) {
+      return false;
+    }
+
+    switch (type) {
+      case 'STASH':
+        return setupStatus.required.stash;
+      case 'WHISPARR':
+        return setupStatus.required.whisparr;
+      default:
+        return this.catalogProvider() === type ? setupStatus.required.catalog : true;
+    }
   }
 
   protected dangerTitle(type: IntegrationType): string {
@@ -531,7 +651,11 @@ export class SettingsIntegrationsPageComponent implements OnInit {
           this.runtimeHealthService.requestRefresh();
 
           if (integration.status === 'CONFIGURED') {
-            const message = `${this.labelFor(type)} is ready.`;
+            const message = integration.enabled
+              ? this.providerRequiredReady(type)
+                ? `${this.labelFor(type)} is ready.`
+                : this.readinessConflictSummary(type)
+              : `${this.labelFor(type)} passed its test but stays disabled. Enable it to make it available.`;
             this.notifications.success(message);
             patchActionState(this.saveAndTestState, type, {
               success: message,
@@ -810,8 +934,31 @@ export class SettingsIntegrationsPageComponent implements OnInit {
       case 'TEST_FAILED':
         return `${label} needs repair.`;
       case 'READY':
-        return `${label} is ready.`;
+        return this.readinessConflictSummary(type);
     }
+  }
+
+  private hasReadinessConflict(type: IntegrationType): boolean {
+    return this.readinessState(type) === 'READY' && !this.providerRequiredReady(type);
+  }
+
+  private readinessConflictSummary(type: IntegrationType): string {
+    return `${this.labelFor(type)} passed its latest test, but setup still reports it as not ready.`;
+  }
+
+  private firstReadinessConflict(): IntegrationType | null {
+    const catalogProvider = this.catalogProvider();
+    if (catalogProvider && this.hasReadinessConflict(catalogProvider)) {
+      return catalogProvider;
+    }
+
+    for (const type of ['STASH', 'WHISPARR'] as const) {
+      if (this.hasReadinessConflict(type)) {
+        return type;
+      }
+    }
+
+    return null;
   }
 
   private catalogChecklistItem(): SettingsChecklistItem {
@@ -821,6 +968,7 @@ export class SettingsIntegrationsPageComponent implements OnInit {
         key: 'CATALOG',
         title: 'Catalog provider',
         state: 'NOT_SAVED',
+        stateLabel: 'Not Saved',
         ready: false,
         summary:
           'No catalog provider is locked right now. Return to setup to choose StashDB or FansDB.',
@@ -832,10 +980,13 @@ export class SettingsIntegrationsPageComponent implements OnInit {
       key: 'CATALOG',
       title: 'Catalog provider',
       state,
+      stateLabel: this.readinessStateLabel(catalogProvider),
       ready: this.catalogProviderReady(),
       summary:
         state === 'READY'
-          ? `${this.labelFor(catalogProvider)} chosen and ready.`
+          ? this.hasReadinessConflict(catalogProvider)
+            ? this.readinessConflictSummary(catalogProvider)
+            : `${this.labelFor(catalogProvider)} chosen and ready.`
           : state === 'TEST_FAILED'
             ? `${this.labelFor(catalogProvider)} chosen, locked, and needs repair.`
             : state === 'NOT_SAVED'
@@ -852,6 +1003,7 @@ export class SettingsIntegrationsPageComponent implements OnInit {
       key: type,
       title: this.labelFor(type),
       state,
+      stateLabel: this.readinessStateLabel(type),
       ready: this.requiredServiceReady(type),
       summary: this.requiredChecklistSummary(type, state),
     };
@@ -876,13 +1028,19 @@ export class SettingsIntegrationsPageComponent implements OnInit {
       case 'TEST_FAILED':
         return `${label} needs repair.`;
       case 'READY':
-        return `${label} is ready.`;
+        return this.requiredServiceReady(type)
+          ? `${label} is ready.`
+          : this.readinessConflictSummary(type);
     }
   }
 
   private describeSaveSuccess(type: IntegrationType, integration: IntegrationResponse): string {
     if (integration.status === 'ERROR') {
       return `${this.labelFor(type)} settings saved. Repair the connection details and run Save & Test again.`;
+    }
+
+    if (!integration.enabled && hasSavedIntegrationConfig(integration)) {
+      return `${this.labelFor(type)} settings saved. It stays disabled until you enable it.`;
     }
 
     if (integrationReadinessState(integration) === 'READY') {
@@ -901,6 +1059,7 @@ interface SettingsChecklistItem {
   key: 'CATALOG' | 'STASH' | 'WHISPARR';
   title: string;
   state: ReadinessState;
+  stateLabel: string;
   ready: boolean;
   summary: string;
 }

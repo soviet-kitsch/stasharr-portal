@@ -90,16 +90,14 @@ describe('request action controls', () => {
     fixture.detectChanges();
     http.expectNone(() => true);
     await overflowAction(fixture, 'Check Stash availability');
-    http
-      .expectOne('/api/acquisition/scenes/scene-1/stash-availability')
-      .flush({
-        state: 'NOT_FOUND',
-        summary: 'No matched file.',
-        checkedAt: '2026-10-30T10:00:00Z',
-        matches: [],
-        libraryUrl: null,
-        limitation: 'Identify imported files in Stash.',
-      });
+    http.expectOne('/api/acquisition/scenes/scene-1/stash-availability').flush({
+      state: 'NOT_FOUND',
+      summary: 'No matched file.',
+      checkedAt: '2026-10-30T10:00:00Z',
+      matches: [],
+      libraryUrl: null,
+      limitation: 'Identify imported files in Stash.',
+    });
     http.expectNone((r) => r.method !== 'GET');
   });
   it('requires confirmation before deleting and describes the limited scope', async () => {
@@ -511,5 +509,112 @@ describe('request action controls', () => {
     expect(last.request.body.operationKey).toBe(key);
     last.flush({ results: last.request.body.ids.map((id: string) => ({ id, ok: true })) });
     expect(component.completed()).toBe(true);
+  });
+  it('does not execute a pending confirmation after the dialog is destroyed', async () => {
+    const fixture = TestBed.createComponent(RequestBatchActionsComponent);
+    const checks: Array<{
+      ids: string[];
+      phase: string;
+      resolve: (value: { ok: boolean; message?: string }) => void;
+    }> = [];
+    fixture.componentRef.setInput(
+      'verifySelection',
+      (ids: string[], phase: string) =>
+        new Promise<{ ok: boolean; message?: string }>((resolve) =>
+          checks.push({ ids, phase, resolve }),
+        ),
+    );
+    fixture.componentRef.setInput('scenes', [{ id: 'one', title: 'First' }]);
+    fixture.detectChanges();
+    button(fixture, 'Search selected').click();
+    expect(checks[0].phase).toBe('preview');
+    expect(checks[0].ids).toEqual(['one']);
+    checks[0].resolve({ ok: true });
+    await Promise.resolve();
+    http
+      .expectOne('/api/requests/batch/preview')
+      .flush({ results: [{ id: 'one', eligible: true, requiresSettings: false }] });
+    fixture.detectChanges();
+    await fixture.whenStable();
+    button(fixture, 'Confirm 1 actions').click();
+    expect(checks[1].phase).toBe('confirm');
+    expect(checks[1].ids).toEqual(['one']);
+    fixture.destroy();
+    checks[1].resolve({ ok: true });
+    await Promise.resolve();
+    await Promise.resolve();
+    http.expectNone('/api/requests/batch/execute');
+  });
+  it('sends no batch when the final verification fails', async () => {
+    const fixture = TestBed.createComponent(RequestBatchActionsComponent);
+    const verify = vi.fn(async (_ids: string[], phase: string) =>
+      phase === 'preview' ? { ok: true } : { ok: false, message: 'The selection changed.' },
+    );
+    fixture.componentRef.setInput('verifySelection', verify);
+    fixture.componentRef.setInput('scenes', [{ id: 'one', title: 'First' }]);
+    fixture.detectChanges();
+    button(fixture, 'Search selected').click();
+    await Promise.resolve();
+    http
+      .expectOne('/api/requests/batch/preview')
+      .flush({ results: [{ id: 'one', eligible: true }] });
+    fixture.detectChanges();
+    await fixture.whenStable();
+    button(fixture, 'Confirm 1 actions').click();
+    await Promise.resolve();
+    await Promise.resolve();
+    fixture.detectChanges();
+    http.expectNone('/api/requests/batch/execute');
+    expect(renderedText(fixture)).toContain('The selection changed.');
+    expect(verify).toHaveBeenNthCalledWith(2, ['one'], 'confirm');
+    fixture.destroy();
+  });
+  it('verifies exact ids before opt-in file deletion and keeps signed preview tokens', async () => {
+    const fixture = TestBed.createComponent(RequestBatchActionsComponent);
+    const component = fixture.componentInstance as any;
+    const verify = vi.fn(async () => ({ ok: true }));
+    fixture.componentRef.setInput('verifySelection', verify);
+    fixture.componentRef.setInput('scenes', [{ id: 'one', title: 'First' }]);
+    fixture.detectChanges();
+    button(fixture, 'Delete selected').click();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(verify).toHaveBeenNthCalledWith(1, ['one'], 'preview');
+    http
+      .expectOne('/api/requests/batch/preview')
+      .flush({ results: [{ id: 'one', eligible: true }] });
+    fixture.detectChanges();
+    await fixture.whenStable();
+    component.chooseDeletionFiles(true);
+    http.expectOne('/api/requests/one/whisparr-deletion-preview').flush({
+      whisparrSceneId: 42,
+      title: 'Synthetic one',
+      folder: '/library/one',
+      files: [{ id: 7, path: '/library/one/video.mp4', size: 123 }],
+      previewToken: 'signed-one',
+      expiresAt: '2099-01-01T00:00:00Z',
+      whisparrUrl: 'https://whisparr.invalid/movie/42',
+      recovery: 'Deletion may be permanent.',
+    });
+    fixture.detectChanges();
+    await fixture.whenStable();
+    component.acknowledged.set(true);
+    fixture.detectChanges();
+    await fixture.whenStable();
+    button(fixture, 'Delete 1 scenes & files').click();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(verify).toHaveBeenNthCalledWith(2, ['one'], 'confirm');
+    const deletion = http.expectOne('/api/requests/one/delete-whisparr');
+    expect(deletion.request.body).toEqual({
+      operationKey: expect.any(String),
+      previewToken: 'signed-one',
+      confirmDeleteFiles: true,
+    });
+    deletion.flush({ outcome: 'WHISPARR_SCENE_REMOVED' });
+    fixture.detectChanges();
+    await fixture.whenStable();
+    expect(component.completed()).toBe(true);
+    fixture.destroy();
   });
 });

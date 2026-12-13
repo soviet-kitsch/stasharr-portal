@@ -1,10 +1,33 @@
 <main>
   <header>
-    <h1>Studios</h1>
-    @if (!loading() && !error()) {
-      <p class="state">Total studios: {{ total() }}</p>
+    <h1 #browseHeading tabindex="-1">Studios</h1>
+    @if (!feedUnavailable() && page() > 0 && !loading() && !error()) {
+      <p class="state">
+        Total studios: {{ totalLabel() }}
+        @if (limited()) {
+          <span class="partial-marker">Partial list</span>
+        }
+      </p>
     }
   </header>
+
+  @if (capabilityNotice(); as notice) {
+    <p class="discovery-notice" role="status">{{ notice }}</p>
+  }
+  @if (selectionNotice(); as notice) {
+    <p class="discovery-notice" role="status">
+      {{ notice.message }}
+      @if (notice.actionLabel && notice.actionQueryParams) {
+        <a
+          class="discovery-notice-link"
+          [routerLink]="[]"
+          [queryParams]="notice.actionQueryParams"
+          queryParamsHandling="merge"
+          >{{ notice.actionLabel }}</a
+        >
+      }
+    </p>
+  }
 
   <section class="controls-shell" aria-label="Studios controls">
     <div class="controls-row">
@@ -40,7 +63,7 @@
             inputId="studios-sort"
             [ngModel]="selectedSort()"
             (ngModelChange)="onSortChanged($event)"
-            [options]="sortOptions"
+            [options]="studioSortOptions()"
             optionLabel="label"
             optionValue="value"
             [appendTo]="'body'"
@@ -72,6 +95,64 @@
         </div>
       </label>
     </div>
+    @if (
+      nameFilter().trim() ||
+      selectedSort() !== 'NAME' ||
+      selectedDirection() !== 'ASC' ||
+      favoritesOnly() ||
+      selectedSource() !== defaultSourceValue()
+    ) {
+      <div class="active-scope" aria-label="Active studio filters">
+        @if (selectedSource() !== defaultSourceValue()) {
+          <button
+            type="button"
+            class="scope-chip"
+            [attr.aria-label]="'Remove source filter ' + sourceLabel()"
+            (click)="removeSourceFilter(); browseHeading.focus()"
+          >
+            <span class="scope-chip-label">Source · {{ sourceLabel() }}</span>
+            <i class="pi pi-times" aria-hidden="true"></i>
+          </button>
+        }
+        @if (nameFilter().trim()) {
+          <button
+            type="button"
+            class="scope-chip"
+            [attr.aria-label]="'Remove name filter ' + nameFilter().trim()"
+            (click)="removeNameFilter(); browseHeading.focus()"
+          >
+            <span class="scope-chip-label"
+              >{{ sourceLabel() }} · Name · {{ nameFilter().trim() }}</span
+            >
+            <i class="pi pi-times" aria-hidden="true"></i>
+          </button>
+        }
+        @if (selectedSort() !== 'NAME' || selectedDirection() !== 'ASC') {
+          <button
+            type="button"
+            class="scope-chip"
+            [attr.aria-label]="'Remove sort ' + sortLabel()"
+            (click)="removeSortFilter(); browseHeading.focus()"
+          >
+            <span class="scope-chip-label"
+              >{{ sourceLabel() }} · Sort · {{ sortLabel() }} {{ selectedDirection() }}</span
+            >
+            <i class="pi pi-times" aria-hidden="true"></i>
+          </button>
+        }
+        @if (favoritesOnly()) {
+          <button
+            type="button"
+            class="scope-chip"
+            aria-label="Remove favorites only filter"
+            (click)="removeFavoritesFilter(); browseHeading.focus()"
+          >
+            <span class="scope-chip-label">{{ sourceLabel() }} · Favorites</span>
+            <i class="pi pi-times" aria-hidden="true"></i>
+          </button>
+        }
+      </div>
+    }
   </section>
 
   @if (loading()) {
@@ -86,7 +167,7 @@
   } @else if (error()) {
     <p-message severity="error" styleClass="app-page-message">{{ error() }}</p-message>
     <button pButton type="button" class="retry-button" (click)="retryInitialLoad()">Retry</button>
-  } @else if (!hasItems()) {
+  } @else if (!feedUnavailable() && !hasItems() && !loadMorePaused()) {
     <p class="state">No studios are available for the current filters.</p>
   } @else {
     <section class="studio-grid">
@@ -113,7 +194,12 @@
           }
 
           @if (item.imageUrl) {
-            <img class="studio-image" [src]="item.imageUrl" [alt]="item.name + ' logo'" loading="lazy" />
+            <img
+              class="studio-image"
+              [src]="item.imageUrl"
+              [alt]="item.name + ' logo'"
+              loading="lazy"
+            />
           } @else {
             <div class="studio-image placeholder" aria-hidden="true">
               {{ studioInitial(item.name) }}
@@ -126,9 +212,7 @@
               <p class="state">{{ sourceLabel }}</p>
             }
             @if (item.childStudios.length > 0) {
-              <p class="child-summary">
-                Child studios: {{ item.childStudios.length }}
-              </p>
+              <p class="child-summary">Child studios: {{ item.childStudios.length }}</p>
               <div class="child-chips">
                 @for (childName of childStudiosPreview(item); track childName) {
                   <span class="child-chip">{{ childName }}</span>
@@ -138,9 +222,7 @@
                 }
               </div>
             } @else if (item.parentStudio) {
-              <p class="child-summary">
-                Parent studio: {{ item.parentStudio.name }}
-              </p>
+              <p class="child-summary">Parent studio: {{ item.parentStudio.name }}</p>
             } @else {
               <p class="child-summary muted">No child studios</p>
             }
@@ -148,16 +230,29 @@
         </article>
       }
     </section>
+  }
 
+  @if (!feedUnavailable() && !loading() && !error()) {
     <div #loadMoreSentinel class="load-sentinel"></div>
 
     @if (loadingMore()) {
       <p class="state">Loading more studios...</p>
     }
 
+    @if (loadMorePaused()) {
+      <div class="load-more-paused">
+        <p class="state">No new results on this page.</p>
+        <button pButton type="button" class="retry-button" (click)="continueLoadMore()">
+          Load next page
+        </button>
+      </div>
+    }
+
     @if (loadMoreError()) {
       <div class="load-more-error">
-        <p-message severity="error" styleClass="app-inline-message">{{ loadMoreError() }}</p-message>
+        <p-message severity="error" styleClass="app-inline-message">{{
+          loadMoreError()
+        }}</p-message>
         <button pButton type="button" class="retry-button" (click)="retryLoadMore()">Retry</button>
       </div>
     }

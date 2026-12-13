@@ -76,7 +76,16 @@
         <div class="hero-info">
           <div class="title-row">
             <h1>{{ scene.title }}</h1>
-            <app-scene-status-badge [status]="scene.status" />
+            @if (showsSceneStatusBadge(scene)) {
+              <app-scene-status-badge [status]="scene.status" />
+            }
+            @if (stashCheckLabel(scene); as checkLabel) {
+              <span
+                [class]="'meta-chip stash-check-badge stash-check-badge--' + stashCheckTone(scene)"
+              >
+                {{ checkLabel }}
+              </span>
+            }
           </div>
 
           @if (scene.releaseDate) {
@@ -220,7 +229,9 @@
                     type="button"
                     class="hero-action-button request-button"
                     disabled
-                    [attr.aria-label]="'Request in Whisparr unavailable: ' + whisparrUnavailableTooltip(scene)"
+                    [attr.aria-label]="
+                      'Request in Whisparr unavailable: ' + whisparrUnavailableTooltip(scene)
+                    "
                   >
                     Request in Whisparr
                   </button>
@@ -240,22 +251,43 @@
       <section class="section lifecycle-section app-section-panel">
         <h2>Lifecycle</h2>
         @if (isWhisparrRequestableScene(scene)) {
-          @if (
-            scene.status.state === 'IMPORT_PENDING' ||
-            (scene.whisparr?.exists && !scene.stash?.exists)
-          ) {
+          @if (importMatchReviewVisible(scene)) {
             <app-import-match-review [sceneId]="scene.id" />
           }
           <app-request-actions
             [sceneId]="scene.id"
             [sceneTitle]="scene.title"
-            [tracked]="scene.status.state !== 'NOT_REQUESTED' && scene.status.state !== 'AVAILABLE'"
+            [inspectionLead]="true"
+            [tracked]="
+              scene.status.state !== 'NOT_REQUESTED' &&
+              scene.status.state !== 'AVAILABLE' &&
+              !stashCheckBlocksRequest(scene)
+            "
+            [searchEnabled]="!stashCheckBlocksRequest(scene)"
             (changed)="onRequestSubmitted(scene.id)"
           />
         } @else {
           <p class="overview-text">{{ whisparrUnavailableTooltip(scene) }}</p>
         }
         <p class="overview-text">{{ lifecycleSummary(scene) }}</p>
+
+        @if (stashCheckHistory(scene); as history) {
+          <p class="stash-check-history">
+            Last verified
+            {{ history.observation === 'PRESENT' ? 'present in Stash' : 'with no match in Stash' }}
+            on {{ history.at | date: 'medium' }}.
+            <span class="stash-check-history-note"
+              >Historical observation, not a current result.</span
+            >
+          </p>
+        }
+        @if (stashCheckNeedsRetry(scene)) {
+          <div class="stash-check-recovery">
+            <button type="button" class="stash-check-retry" (click)="retry()">
+              Retry Stash check
+            </button>
+          </div>
+        }
 
         <div class="lifecycle-grid">
           @for (step of lifecycleSteps(scene); track step.system) {

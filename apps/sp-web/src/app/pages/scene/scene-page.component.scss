@@ -9,6 +9,10 @@
     var(--app-bg) 55%
   );
   font-family: var(--app-font-family);
+  // The fixed phone bottom navigation otherwise paints over a control and its
+  // 2px focus ring when real keyboard traversal scrolls it flush with the
+  // viewport edge. Reserve the painted bar height (~99.4px) plus slack.
+  --scene-focus-clearance: calc(var(--shell-mobile-nav-offset, 5.35rem) + 2rem);
 }
 
 main {
@@ -21,10 +25,6 @@ h2,
 h3,
 p {
   margin: 0;
-}
-
-.error {
-  color: var(--danger);
 }
 
 .back-link {
@@ -54,6 +54,8 @@ p {
   position: absolute;
   inset: 0;
   background: var(--media-detail-hero-shade);
+  // Purely decorative: never swallow pointer hits on the studio controls.
+  pointer-events: none;
 }
 
 .studio-affordance-cluster {
@@ -105,6 +107,10 @@ a.studio-logo-overlay:focus-visible {
 }
 
 .performer-favorite {
+  position: absolute;
+  top: 0.45rem;
+  right: 0.5rem;
+  z-index: 1;
   width: 1.7rem;
   height: 1.7rem;
   display: grid;
@@ -141,13 +147,14 @@ a.studio-logo-overlay:focus-visible {
   min-height: 500px;
   padding: 2rem 1.3rem 1.2rem;
   display: grid;
-  grid-template-columns: minmax(210px, 280px) 1fr;
+  grid-template-columns: minmax(210px, 280px) minmax(0, 1fr);
   align-items: end;
   gap: 1.2rem;
   color: var(--media-detail-text);
 }
 
 .poster-card {
+  min-width: 0;
   border-radius: 12px;
   overflow: hidden;
   border: 1px solid var(--media-detail-card-border);
@@ -164,12 +171,14 @@ a.studio-logo-overlay:focus-visible {
 }
 
 .hero-info {
+  min-width: 0;
   max-width: 760px;
   display: grid;
   gap: 0.78rem;
 }
 
 .title-row {
+  min-width: 0;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -177,10 +186,52 @@ a.studio-logo-overlay:focus-visible {
 }
 
 .title-row h1 {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
   font-size: clamp(1.7rem, 5.3vw, 3rem);
   line-height: 1.05;
   text-wrap: balance;
   text-shadow: var(--media-detail-title-shadow);
+}
+
+.stash-check-badge {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.stash-check-badge--available {
+  border-color: var(--tone-success-border);
+  background: var(--tone-success-background);
+}
+
+.stash-check-badge--absent {
+  color: var(--text-muted);
+}
+
+.stash-check-badge--setup {
+  border-color: var(--tone-info-border);
+  background: var(--tone-info-background);
+  color: color-mix(in srgb, var(--focus-ring) 58%, var(--text-primary));
+}
+
+.stash-check-badge--unknown {
+  border-color: var(--tone-warning-border);
+  background: var(--tone-warning-background);
+}
+
+.stash-check-history {
+  color: var(--text-muted);
+  line-height: 1.58;
+}
+
+.stash-check-history-note {
+  font-style: italic;
+}
+
+.stash-check-retry:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
 }
 
 .release-subheading {
@@ -189,8 +240,8 @@ a.studio-logo-overlay:focus-visible {
   font-weight: 700;
   letter-spacing: 0.05em;
   text-transform: uppercase;
-  color: var(--media-detail-kicker-text);
-  background: var(--media-detail-kicker-background);
+  color: var(--text-primary);
+  background: color-mix(in srgb, var(--surface-1) 92%, var(--surface-elevated));
   border: 1px solid var(--media-detail-kicker-border);
   border-radius: 999px;
   padding: 0.2rem 0.64rem;
@@ -203,16 +254,21 @@ a.studio-logo-overlay:focus-visible {
 }
 
 .meta-chip {
+  max-width: 100%;
+  overflow-wrap: anywhere;
   border-radius: 999px;
   border: 1px solid var(--media-detail-chip-border);
-  background: var(--media-detail-chip-background);
-  color: var(--media-detail-chip-text);
+  background: color-mix(in srgb, var(--surface-1) 88%, var(--surface-elevated));
+  color: var(--text-primary);
   font-size: 0.8rem;
   font-weight: 600;
   padding: 0.18rem 0.56rem;
 }
 
 .tag-link {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
   color: inherit;
   text-decoration: none;
 }
@@ -236,11 +292,9 @@ a.studio-logo-overlay:focus-visible {
   gap: 0.48rem;
 }
 
-.hero-action-button {
-  text-decoration: none;
-}
-
 :host ::ng-deep .hero-actions .p-button {
+  max-width: 100%;
+  white-space: normal;
   text-decoration: none;
   border-radius: 8px;
   border: 1px solid var(--media-detail-action-border);
@@ -255,6 +309,8 @@ a.studio-logo-overlay:focus-visible {
 :host ::ng-deep .hero-actions .p-button:not(:disabled):hover {
   border-color: color-mix(in srgb, var(--focus-ring) 62%, var(--border-strong));
   background: color-mix(in srgb, var(--media-detail-action-background) 82%, var(--focus-ring) 18%);
+  // PrimeNG re-colours the label on hover; keep the audited action text role.
+  color: var(--media-detail-action-text);
 }
 
 :host ::ng-deep .hero-actions .p-button:disabled {
@@ -269,6 +325,7 @@ a.studio-logo-overlay:focus-visible {
 :host ::ng-deep .hero-actions .p-button:focus-visible {
   outline: 2px solid var(--focus-ring);
   outline-offset: 2px;
+  color: var(--media-detail-action-text);
 }
 
 :host ::ng-deep .hero-actions .p-button.external-action {
@@ -282,6 +339,7 @@ a.studio-logo-overlay:focus-visible {
 :host ::ng-deep .hero-actions .p-button.external-action:not(:disabled):hover {
   border-color: color-mix(in srgb, var(--focus-ring) 72%, var(--border-strong));
   background: color-mix(in srgb, var(--media-detail-action-background) 78%, var(--focus-ring) 22%);
+  color: var(--media-detail-action-text);
 }
 
 .external-action-icon {
@@ -294,6 +352,8 @@ a.studio-logo-overlay:focus-visible {
   display: inline-flex;
   align-items: center;
   flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
   gap: 0.35rem;
   color: var(--media-detail-action-text);
   font-size: 0.76rem;
@@ -301,7 +361,8 @@ a.studio-logo-overlay:focus-visible {
 }
 
 :host ::ng-deep .stash-copy-selector .p-select {
-  min-width: 10.8rem;
+  min-width: min(10.8rem, 100%);
+  max-width: 100%;
   border-radius: 8px;
   border-color: var(--media-detail-action-border);
   background: var(--media-detail-action-background);
@@ -324,13 +385,8 @@ a.studio-logo-overlay:focus-visible {
   box-shadow: 0 0 0 1px color-mix(in srgb, var(--focus-ring) 44%, transparent);
 }
 
-.request-button {
-  font-size: 0.8rem;
-  font-weight: 700;
-}
-
 .hero-action-helper {
-  color: var(--media-detail-muted-text);
+  color: color-mix(in srgb, var(--text-primary) 72%, var(--text-muted));
   line-height: 1.45;
   max-width: 36rem;
 }
@@ -394,13 +450,6 @@ button {
   outline-offset: -2px;
 }
 
-.performer-favorite {
-  position: absolute;
-  top: 0.45rem;
-  right: 0.5rem;
-  z-index: 1;
-}
-
 .performer-image {
   width: 100%;
   aspect-ratio: 3 / 4;
@@ -433,21 +482,41 @@ button {
 }
 
 @media (max-width: 880px) {
+  /* Compact the media hero: the poster becomes a portrait thumbnail so the
+     title, status and primary actions stay in the first phone viewport. */
   .hero-shell {
-    min-height: 620px;
-  }
-
-  .hero-layout {
-    grid-template-columns: 1fr;
-    align-items: start;
-    padding: 1.2rem 0.9rem 1rem;
-    gap: 0.9rem;
+    min-height: 0;
   }
 
   .studio-affordance-cluster {
-    top: 0.68rem;
-    right: 0.68rem;
+    // Stay in normal flow at the top of the hero, but paint above the absolute
+    // hero shade so the logo and favourite stay visible and clickable.
+    position: relative;
+    z-index: 2;
+    display: flex;
+    justify-content: flex-end;
+    margin: 0.7rem 0.9rem 0;
     gap: 0.35rem;
+  }
+
+  .studio-affordance-cluster:empty {
+    display: none;
+  }
+
+  .hero-layout {
+    grid-template-columns: clamp(5.25rem, 24vw, 8.5rem) minmax(0, 1fr);
+    align-items: start;
+    min-height: 0;
+    padding: 0.8rem 0.9rem 1rem;
+    gap: 0.85rem;
+  }
+
+  .title-row h1 {
+    font-size: clamp(1.35rem, 4.6vw, 1.7rem);
+  }
+
+  .hero-info {
+    gap: 0.6rem;
   }
 
   .studio-logo-overlay {
@@ -457,5 +526,32 @@ button {
   .studio-favorite {
     --studio-favorite-size: 1.62rem;
     --studio-favorite-icon-size: 0.94rem;
+  }
+
+  .back-link,
+  .stash-check-retry,
+  .overview-section button {
+    min-height: 44px;
+  }
+
+  :host ::ng-deep .hero-actions .p-button,
+  :host ::ng-deep .hero-actions .app-baseline-button,
+  :host ::ng-deep .stash-copy-selector .p-select {
+    min-height: 44px;
+  }
+}
+
+// The fixed phone bottom navigation (~99.4px painted) otherwise covers a focused
+// control and its ring when the browser scrolls it flush with the viewport edge.
+// Keep page-local scroll clearance for every focusable, including controls
+// rendered by nested shared action components, and let the last control scroll
+// clear of the bar.
+@media (max-width: 720px) {
+  :host {
+    padding-block-end: 0.5rem;
+  }
+
+  :host ::ng-deep :is(a[href], button, input, select, textarea, summary, [tabindex]):focus {
+    scroll-margin-block: 1rem var(--scene-focus-clearance);
   }
 }

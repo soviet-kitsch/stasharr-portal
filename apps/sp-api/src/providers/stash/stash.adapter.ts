@@ -30,6 +30,17 @@ export interface StashAdapterBaseConfig {
   apiKey?: string | null;
 }
 
+/**
+ * A provider-key availability answer is only final when the whole provider set
+ * was received. Malformed, truncated or ambiguous answers are unknown, which
+ * must never be reported as absence.
+ */
+export class StashAvailabilityIncompleteException extends BadGatewayException {
+  constructor(message = 'The Stash availability response is incomplete.') {
+    super(message);
+  }
+}
+
 export interface StashSceneMatch {
   id: string;
   width: number | null;
@@ -107,6 +118,7 @@ export interface StashLocalLibrarySceneItem {
   id: string;
   activeCatalogSceneId: string | null;
   linkedCatalogRefs: string[];
+  hasFile: boolean;
   title: string;
   description: string | null;
   imageUrl: string | null;
@@ -203,7 +215,12 @@ interface StashLocalSceneRecord {
     name?: unknown;
     image_path?: unknown;
     favorite?: unknown;
+    stash_ids?: Array<{
+      endpoint?: unknown;
+      stash_id?: unknown;
+    }> | null;
   } | null;
+  urls?: unknown;
   performers?: Array<{
     id?: unknown;
     name?: unknown;
@@ -218,6 +235,8 @@ interface StashLocalSceneRecord {
     width?: unknown;
     height?: unknown;
     duration?: unknown;
+    path?: unknown;
+    size?: unknown;
   }>;
 }
 
@@ -348,32 +367,15 @@ export class StashAdapter {
       sceneFilter: this.buildSceneMatchFilter(normalizedStashId, overlays),
     });
 
-    if (overlays?.requireComplete) {
-      const result = payload.data?.findScenes;
-      if (
-        !result ||
-        typeof result.count !== 'number' ||
-        !Number.isSafeInteger(result.count) ||
-        result.count < 0 ||
-        !Array.isArray(result.scenes) ||
-        result.scenes.length !== result.count ||
-        result.scenes.some(
-          (scene) =>
-            !scene ||
-            typeof scene.id !== 'string' ||
-            !scene.id.trim() ||
-            !Array.isArray(scene.files) ||
-            !Array.isArray(scene.stash_ids),
-        ) ||
-        new Set(result.scenes.map((scene) => scene.id)).size !==
-          result.scenes.length
-      ) {
-        throw new BadGatewayException(
+    const strict =
+      overlays?.requireComplete === true || !!overlays?.providerKey;
+    const result = payload.data?.findScenes;
+    const scenes = strict
+      ? this.assertCompleteSceneSet(
+          result,
           'The Stash availability response is incomplete.',
-        );
-      }
-    }
-    const scenes = payload.data?.findScenes?.scenes ?? [];
+        ).scenes
+      : (result?.scenes ?? []);
 
     const matches = scenes
       .map((scene) =>
@@ -424,47 +426,53 @@ export class StashAdapter {
       }`,
         { sceneFilter },
       );
-      const result = payload.data?.findScenes;
-      if (
-        typeof result?.count !== 'number' ||
-        !Number.isInteger(result.count) ||
-        result.count < 0 ||
-        result.count > 20 ||
-        !Array.isArray(result?.scenes) ||
-        result.scenes.length !== result.count
-      )
-        throw new BadGatewayException(
+      const result = this.assertCompleteSceneSet(
+        payload.data?.findScenes,
+        'Stash source-identity lookup is incomplete.',
+      );
+      if (result.count > 20) {
+        throw new StashAvailabilityIncompleteException(
           'Stash source-identity lookup is incomplete.',
         );
-      for (const raw of result.scenes as any[]) {
+      }
+      for (const raw of result.scenes) {
+        this.assertSourceIdentityShape(raw);
+        const urls = Array.isArray(raw.urls)
+          ? raw.urls.filter((url): url is string => typeof url === 'string')
+          : [];
         const refs = (raw.stash_ids ?? []).filter(
-          (ref: any) => resolveCatalogProviderKey(ref.endpoint) === provider,
+          (ref) =>
+            resolveCatalogProviderKey(
+              typeof ref.endpoint === 'string' ? ref.endpoint : null,
+            ) === provider,
         );
         // Manual imports may lack scene catalog IDs; source, studio and file duration still must agree.
         if (
           !raw.studio?.stash_ids?.some(
-            (ref: any) =>
-              resolveCatalogProviderKey(ref.endpoint) === provider &&
-              ref.stash_id === identity.studioId,
+            (ref) =>
+              resolveCatalogProviderKey(
+                typeof ref.endpoint === 'string' ? ref.endpoint : null,
+              ) === provider && ref.stash_id === identity.studioId,
           )
         )
           continue;
-        if (!raw.urls?.some((url: string) => sceneSourceUrl(url) === sourceUrl))
-          continue;
+        if (!urls.some((url) => sceneSourceUrl(url) === sourceUrl)) continue;
         const tolerance = Math.min(15, Math.max(2, identity.duration * 0.01));
-        if (
-          !raw.files?.some(
-            (file: any) =>
-              typeof file.path === 'string' &&
-              file.path.length > 0 &&
-              Number.isSafeInteger(Number(file.size)) &&
-              Number(file.size) > 0 &&
-              Number.isFinite(file.duration) &&
-              file.duration > 0 &&
-              Math.abs(file.duration - identity.duration) <= tolerance,
-          )
-        )
-          continue;
+        const matchingFile = raw.files?.find((file) => {
+          if (typeof file.path !== 'string' || file.path.length === 0) {
+            return false;
+          }
+          const size = Number(file.size);
+          const duration = Number(file.duration);
+          return (
+            Number.isSafeInteger(size) &&
+            size > 0 &&
+            Number.isFinite(duration) &&
+            duration > 0 &&
+            Math.abs(duration - identity.duration) <= tolerance
+          );
+        });
+        if (!matchingFile) continue;
         const match = this.toSceneMatch(
           raw,
           integrationBrowserBaseUrl(config) ?? config.baseUrl,
@@ -480,17 +488,21 @@ export class StashAdapter {
               studioId: identity.studioId,
               duration: identity.duration,
               title: typeof raw.title === 'string' ? raw.title : null,
-              catalogIds: refs.map((ref: any) => ref.stash_id),
-              files: raw.files
-                .filter((file: any) => typeof file.path === 'string')
-                .map((file: any) => ({
-                  path: file.path,
-                  size:
-                    Number.isSafeInteger(Number(file.size)) &&
-                    Number(file.size) > 0
-                      ? Number(file.size)
-                      : null,
-                })),
+              catalogIds: refs.flatMap((ref) =>
+                typeof ref.stash_id === 'string' ? [ref.stash_id] : [],
+              ),
+              files: (raw.files ?? []).flatMap((file) => {
+                if (typeof file.path !== 'string' || file.path.length === 0) {
+                  return [];
+                }
+                const size = Number(file.size);
+                return [
+                  {
+                    path: file.path,
+                    size: Number.isSafeInteger(size) && size > 0 ? size : null,
+                  },
+                ];
+              }),
             },
           });
       }
@@ -672,21 +684,29 @@ export class StashAdapter {
     });
 
     const reportedCount = payload.data?.findScenes?.count;
+    const message = 'Stash returned an incomplete library snapshot.';
     if (
-      !Array.isArray(payload.data?.findScenes?.scenes) ||
+      !payload.data?.findScenes ||
       typeof reportedCount !== 'number' ||
-      !Number.isInteger(reportedCount) ||
+      !Number.isSafeInteger(reportedCount) ||
       reportedCount < 0
     ) {
-      throw new BadGatewayException(
-        'Stash returned an incomplete library snapshot.',
-      );
+      throw new StashAvailabilityIncompleteException(message);
     }
-    const scenes = payload.data?.findScenes?.scenes ?? [];
-    const total =
-      typeof payload.data?.findScenes?.count === 'number'
-        ? payload.data.findScenes.count
-        : 0;
+    const total = reportedCount;
+    const scenes = this.assertStrictSceneRecords(
+      payload.data.findScenes.scenes,
+      message,
+    );
+    // The reported count is the whole library, not this page, so the page must
+    // still contain its exact slice of that overall count.
+    const expectedPageSize = Math.max(
+      0,
+      Math.min(perPage, total - (page - 1) * perPage),
+    );
+    if (scenes.length !== expectedPageSize) {
+      throw new StashAvailabilityIncompleteException(message);
+    }
 
     return {
       total,
@@ -1197,6 +1217,7 @@ export class StashAdapter {
           )
         : null,
       linkedCatalogRefs,
+      hasFile: Array.isArray(scene.files) && scene.files.length > 0,
       title: this.normalizeOptionalString(scene.title) ?? `Scene #${id}`,
       description: this.normalizeOptionalString(scene.details),
       imageUrl: this.parseAssetUrl(scene.paths?.screenshot),
@@ -1220,6 +1241,128 @@ export class StashAdapter {
         ? scene.tags.some((tag) => tag?.favorite === true)
         : false,
     };
+  }
+
+  private assertCompleteSceneSet(
+    result:
+      | {
+          count?: unknown;
+          scenes?: StashLocalSceneRecord[];
+        }
+      | null
+      | undefined,
+    message: string,
+  ): { count: number; scenes: StashLocalSceneRecord[] } {
+    if (
+      !result ||
+      typeof result.count !== 'number' ||
+      !Number.isSafeInteger(result.count) ||
+      result.count < 0 ||
+      !Array.isArray(result.scenes)
+    ) {
+      throw new StashAvailabilityIncompleteException(message);
+    }
+
+    const scenes = this.assertStrictSceneRecords(result.scenes, message);
+    if (scenes.length !== result.count) {
+      throw new StashAvailabilityIncompleteException(message);
+    }
+
+    return { count: result.count, scenes };
+  }
+
+  /**
+   * One strict scene-record contract for exact/fallback lookups and the
+   * paginated library path: a record is trusted only when its identity, file
+   * list and catalog links are structurally complete. A fileless record is
+   * valid metadata; a missing or malformed one is unknown, never absence.
+   */
+  private assertStrictSceneRecords(
+    scenes: unknown,
+    message: string,
+  ): StashLocalSceneRecord[] {
+    if (!Array.isArray(scenes)) {
+      throw new StashAvailabilityIncompleteException(message);
+    }
+
+    const normalizedIds = new Set<string>();
+    for (const scene of scenes) {
+      if (!this.isPlainObject(scene)) {
+        throw new StashAvailabilityIncompleteException(message);
+      }
+
+      const id =
+        typeof scene.id === 'string' ? scene.id.trim().normalize('NFC') : '';
+      if (!id || normalizedIds.has(id)) {
+        throw new StashAvailabilityIncompleteException(message);
+      }
+      normalizedIds.add(id);
+
+      if (!Array.isArray(scene.files)) {
+        throw new StashAvailabilityIncompleteException(message);
+      }
+      for (const file of scene.files) {
+        if (!this.isPlainObject(file)) {
+          throw new StashAvailabilityIncompleteException(message);
+        }
+      }
+
+      if (!Array.isArray(scene.stash_ids)) {
+        throw new StashAvailabilityIncompleteException(message);
+      }
+      for (const link of scene.stash_ids) {
+        if (!this.isCatalogLink(link)) {
+          throw new StashAvailabilityIncompleteException(message);
+        }
+      }
+    }
+
+    return scenes as StashLocalSceneRecord[];
+  }
+
+  private assertSourceIdentityShape(scene: StashLocalSceneRecord): void {
+    const message = 'Stash source-identity lookup is incomplete.';
+    if (scene.studio !== undefined && scene.studio !== null) {
+      if (!this.isPlainObject(scene.studio)) {
+        throw new StashAvailabilityIncompleteException(message);
+      }
+      const links = scene.studio.stash_ids;
+      if (links !== undefined && links !== null) {
+        if (!Array.isArray(links)) {
+          throw new StashAvailabilityIncompleteException(message);
+        }
+        for (const link of links) {
+          if (!this.isCatalogLink(link)) {
+            throw new StashAvailabilityIncompleteException(message);
+          }
+        }
+      }
+    }
+
+    if (scene.urls !== undefined && scene.urls !== null) {
+      if (
+        !Array.isArray(scene.urls) ||
+        scene.urls.some(
+          (url) => typeof url !== 'string' || url.trim().length === 0,
+        )
+      ) {
+        throw new StashAvailabilityIncompleteException(message);
+      }
+    }
+  }
+
+  private isCatalogLink(value: unknown): boolean {
+    return (
+      this.isPlainObject(value) &&
+      typeof value.endpoint === 'string' &&
+      value.endpoint.trim().length > 0 &&
+      typeof value.stash_id === 'string' &&
+      value.stash_id.trim().length > 0
+    );
+  }
+
+  private isPlainObject(value: unknown): value is Record<string, unknown> {
+    return typeof value === 'object' && value !== null && !Array.isArray(value);
   }
 
   private toSceneMatch(

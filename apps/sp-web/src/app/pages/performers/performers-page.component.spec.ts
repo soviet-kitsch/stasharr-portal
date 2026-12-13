@@ -1,3 +1,8 @@
+import { readyDiscoveryData } from './discovery-test-data';
+import {
+  DISCOVERY_CAPABILITIES_ROUTE_DATA_KEY,
+  discoveryCapabilitiesFailure,
+} from '../../core/discovery/discovery-capabilities.route-state';
 import { signal } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { ActivatedRoute, Router, convertToParamMap, provideRouter } from '@angular/router';
@@ -49,6 +54,7 @@ describe('PerformersPageComponent discovery filters', () => {
   async function renderPage(
     params: Record<string, string> = {},
     options?: {
+      data?: object;
       feedResponse?: PerformerFeedResponse;
       setupStatus?: SetupStatusResponse;
     },
@@ -56,7 +62,7 @@ describe('PerformersPageComponent discovery filters', () => {
     const queryParamMap$ = new BehaviorSubject(convertToParamMap(params));
     const route = {
       queryParamMap: queryParamMap$.asObservable(),
-      snapshot: { queryParamMap: convertToParamMap(params) },
+      snapshot: { queryParamMap: convertToParamMap(params), data: options?.data },
     };
     const api = {
       getPerformersFeed: vi.fn().mockReturnValue(of(options?.feedResponse ?? feed())),
@@ -204,8 +210,9 @@ describe('PerformersPageComponent discovery filters', () => {
       .mockReturnValueOnce(of(feed('new-performer')));
     component.onStudioSelectionChanged('old');
     component.onStudioSelectionChanged('new');
+    expect(component.items().map((item: { id: string }) => item.id)).toEqual(['new-performer']);
     oldFeed.next(feed('stale-performer'));
-    expect(component.items()).toEqual([]);
+    expect(component.items().map((item: { id: string }) => item.id)).toEqual(['new-performer']);
     oldFeed.complete();
     expect(api.getPerformersFeed.mock.lastCall?.[2].studioId).toBe('new');
     expect(component.items()[0].id).toBe('new-performer');
@@ -305,4 +312,65 @@ describe('PerformersPageComponent discovery filters', () => {
       source: null,
     });
   });
+
+  it('uses Name for combined lists and distinguishes unknown from zero scenes', async () => {
+    const response = feed();
+    response.totalKind = 'UNKNOWN';
+    response.limited = true;
+    response.total = 0;
+    response.items[0] = { ...response.items[0]!, sceneCount: 0, sceneCountKnown: false };
+    const { fixture, api, component } = await renderPage(
+      { sort: 'SCENE_COUNT' },
+      {
+        data: readyDiscoveryData,
+        feedResponse: response,
+      },
+    );
+    expect(api.getPerformersFeed).toHaveBeenCalledExactlyOnceWith(
+      1,
+      24,
+      expect.objectContaining({ source: 'ALL', sort: 'NAME' }),
+    );
+    expect(component.sourceSortOptions().map((entry: { value: string }) => entry.value)).toEqual([
+      'NAME',
+    ]);
+    expect(fixture.nativeElement.textContent).toContain('Total performers: unknown');
+    expect(fixture.nativeElement.textContent).toContain('Scenes: unknown');
+    expect(fixture.nativeElement.textContent).toContain('Partial list');
+  });
+
+  it('does not silently widen an unavailable TPDB studio-scoped directory', async () => {
+    const { fixture, api, queryParamMap$ } = await renderPage(
+      { source: 'TPDB', studio: 'tpdb:studio' },
+      { data: readyDiscoveryData },
+    );
+    expect(api.getPerformersFeed).not.toHaveBeenCalled();
+    expect(fixture.nativeElement.textContent).toContain('Clear the studio filter');
+    queryParamMap$.next(convertToParamMap({ source: 'TPDB' }));
+    fixture.detectChanges();
+    expect(api.getPerformersFeed).toHaveBeenCalledExactlyOnceWith(
+      1,
+      24,
+      expect.objectContaining({ source: 'TPDB', sort: 'NAME', studioId: undefined }),
+    );
+  });
+
+  it.each(['timeout', 'not-found'] as const)(
+    'uses the legacy list after a %s resolver result',
+    async (reason) => {
+      const state = discoveryCapabilitiesFailure(reason);
+      const { fixture, api } = await renderPage(
+        { sort: 'SCENE_COUNT' },
+        {
+          data: { [DISCOVERY_CAPABILITIES_ROUTE_DATA_KEY]: state },
+        },
+      );
+      expect(api.getPerformersFeed).toHaveBeenCalledExactlyOnceWith(
+        1,
+        24,
+        expect.objectContaining({ source: 'ALL', sort: 'SCENE_COUNT' }),
+      );
+      expect(fixture.nativeElement.textContent).toContain(state.message);
+    },
+  );
 });

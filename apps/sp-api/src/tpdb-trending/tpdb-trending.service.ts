@@ -1,12 +1,11 @@
 import { Injectable, Logger } from '@nestjs/common';
-import { SyncJobStatus } from '@prisma/client';
+import { Prisma, SyncJobStatus, type SyncState } from '@prisma/client';
 import { SyncStateService } from '../indexing/sync-state.service';
 import { PrismaService } from '../prisma/prisma.service';
 import {
   CatalogProviderService,
   type ConfiguredCatalogProvider,
 } from '../providers/catalog/catalog-provider.service';
-import type { StashdbScene } from '../providers/stashdb/stashdb.adapter';
 import {
   TpdbAdapter,
   TpdbRateLimitError,
@@ -19,6 +18,8 @@ import {
   TPDB_TRENDING_POOL_LIMIT,
   TPDB_TRENDING_RELEASE_WINDOW_DAYS,
   TPDB_TRENDING_SNAPSHOT_RETENTION_DAYS,
+  type SceneWithTrendingEvidence,
+  type TpdbTrendingEvidence,
   type TpdbTrendingFeedQuery,
   type TpdbTrendingFeedResult,
   type TpdbTrendingRefreshSummary,
@@ -30,6 +31,7 @@ import {
   compareTrendingScenes,
   computeSevenDayGrowth,
   formatUtcDate,
+  isValidIsoDate,
   isWithinReleaseWindow,
   matchesTrendingFilters,
   selectBoundedPool,
@@ -44,6 +46,7 @@ const MAX_REQUEST_INTERVAL_MS = 3_500;
 const MAX_RATE_LIMIT_RETRIES = 4;
 const RATE_LIMIT_BACKOFF_MS = [5_000, 15_000, 35_000, 65_000] as const;
 const MAX_RETRY_WAIT_MS = 120_000;
+const PUBLICATION_TIMEOUT_MS = 60_000;
 
 interface PacedRunState {
   currentIntervalMs: number;
@@ -131,19 +134,97 @@ export class TpdbTrendingService {
         return null;
       }
 
-      return this.syncStateService.runWithLease<TpdbTrendingRefreshSummary>(
-        {
-          jobName: TPDB_TRENDING_JOB_NAME,
-          leaseMs: TPDB_TRENDING_LEASE_MS,
-          onSuccess: (summary) => ({
-            cursor: summary.snapshotDate,
-            processedCount: summary.trackedCount,
-            updatedCount: summary.snapshotsWritten,
-            runReason: reason,
-          }),
-        },
-        () => this.runRefresh(provider, now),
+      const claimStartedAt = Date.now();
+      const lease = await this.syncStateService.tryAcquireLease(
+        TPDB_TRENDING_JOB_NAME,
+        TPDB_TRENDING_LEASE_MS,
       );
+      const startedAt = Date.now();
+      // The shared claim reads the row back by job name. After a full lease
+      // interval that read may return a successor's token.
+      if (
+        lease?.status !== SyncJobStatus.RUNNING ||
+        !lease.startedAt ||
+        !lease.leaseUntil ||
+        startedAt - claimStartedAt >= TPDB_TRENDING_LEASE_MS ||
+        lease.startedAt.getTime() < claimStartedAt ||
+        lease.startedAt.getTime() > startedAt ||
+        lease.leaseUntil.getTime() <= startedAt
+      ) {
+        return null;
+      }
+
+      const owner = {
+        jobName: TPDB_TRENDING_JOB_NAME,
+        status: SyncJobStatus.RUNNING,
+        startedAt: lease.startedAt,
+        leaseUntil: lease.leaseUntil,
+      };
+      let publicError = 'ThePornDB ranking could not be published.';
+      try {
+        const existingRows = await this.prisma.tpdbTrendingScene.findMany();
+        const staged = await this.stageRefresh(
+          provider,
+          existingRows,
+          now,
+        ).catch((error: unknown) => {
+          const message = error instanceof Error ? error.message : null;
+          publicError =
+            summarizeTrendingError(
+              message && provider.apiKey
+                ? message.replaceAll(provider.apiKey, '[redacted]')
+                : message,
+            ) ?? 'ThePornDB observations could not be refreshed.';
+          throw error;
+        });
+
+        return await this.prisma.$transaction(
+          async (tx) => {
+            // Lock the lease row and fence off workers whose lease already expired.
+            const claim = await tx.syncState.updateMany({
+              where: {
+                ...owner,
+                leaseUntil: { equals: owner.leaseUntil, gt: new Date() },
+              },
+              data: { leaseUntil: owner.leaseUntil },
+            });
+            if (claim.count !== 1) {
+              throw new Error('ThePornDB trending refresh lost its lease.');
+            }
+
+            const summary = await this.publishRefresh(tx, staged, now, lease);
+            const finishedAt = new Date();
+            await tx.syncState.update({
+              where: { jobName: owner.jobName },
+              data: {
+                status: SyncJobStatus.SUCCEEDED,
+                cursor: summary.snapshotDate,
+                finishedAt,
+                lastSuccessAt: finishedAt,
+                leaseUntil: null,
+                lastError: null,
+                lastProcessedCount: summary.trackedCount,
+                lastUpdatedCount: summary.snapshotsWritten,
+                lastDurationMs: Date.now() - startedAt,
+                lastRunReason: reason,
+              },
+            });
+            return summary;
+          },
+          { timeout: PUBLICATION_TIMEOUT_MS },
+        );
+      } catch (error) {
+        await this.prisma.syncState.updateMany({
+          where: owner,
+          data: {
+            status: SyncJobStatus.FAILED,
+            finishedAt: new Date(),
+            leaseUntil: null,
+            lastError: publicError,
+          },
+        });
+        throw error;
+      }
     })();
 
     this.inFlightRefresh = task;
@@ -168,27 +249,41 @@ export class TpdbTrendingService {
       TPDB_TRENDING_RELEASE_WINDOW_DAYS,
     );
 
-    const [syncState, rows, favoriteRows] = await Promise.all([
-      this.prisma.syncState?.findUnique?.({
-        where: { jobName: TPDB_TRENDING_JOB_NAME },
-      }) ?? Promise.resolve(null),
-      this.prisma.tpdbTrendingScene.findMany(),
-      query.favorites
-        ? (this.prisma.catalogFavorite?.findMany?.({
-            where: { provider: 'TPDB' },
-            select: { entityType: true, entityId: true },
-          }) ?? Promise.resolve([] as Array<{ entityType: string; entityId: string }>))
-        : Promise.resolve([] as Array<{ entityType: string; entityId: string }>),
-    ]);
+    const [syncState, rows, favoriteRows] = await this.prisma.$transaction(
+      async (tx) => {
+        const syncState = await tx.syncState.findUnique({
+          where: { jobName: TPDB_TRENDING_JOB_NAME },
+        });
+        const rows = await tx.tpdbTrendingScene.findMany({
+          include: {
+            snapshots: {
+              select: { snapshotDate: true, phashSubmissions: true },
+              ...(syncState?.lastSuccessAt
+                ? { where: { sampledAt: { lte: syncState.lastSuccessAt } } }
+                : {}),
+            },
+          },
+        });
+        const favoriteRows = query.favorites
+          ? await tx.catalogFavorite.findMany({
+              where: { provider: 'TPDB' },
+              select: { entityType: true, entityId: true },
+            })
+          : [];
+        return [syncState, rows, favoriteRows] as const;
+      },
+      { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead },
+    );
 
-    const activeRows = (rows as TpdbTrendingSceneRecord[]).filter((row) =>
+    const activeRows = rows.filter((row) =>
       isWithinReleaseWindow(row.releaseDate, cutoffDate, todayUtc),
     );
     const rankedRows = activeRows.filter((row) => row.snapshotCount >= 2);
     const trendingStatus = this.buildTrendingStatus(
       activeRows,
-      rankedRows.length,
+      rankedRows,
       syncState,
+      now,
     );
 
     if (rankedRows.length === 0) {
@@ -224,29 +319,48 @@ export class TpdbTrendingService {
     const sliceStart = (page - 1) * perPage;
     const pageRows = sorted.slice(sliceStart, sliceStart + perPage);
 
+    const publishedDate = this.publishedSnapshotDate(syncState);
+    const explicitCursor = isValidIsoDate(syncState?.cursor);
     return {
       total: sorted.length,
-      scenes: pageRows.map((row) => this.toStashdbScene(row)),
+      scenes: pageRows.map((row) => {
+        const rowDate =
+          publishedDate ??
+          (!syncState && row.lastSnapshotAt
+            ? formatUtcDate(row.lastSnapshotAt)
+            : null);
+        const stats = computeSevenDayGrowth(
+          rowDate
+            ? row.snapshots.filter(
+                (snapshot) => snapshot.snapshotDate <= rowDate,
+              )
+            : [],
+        );
+        const matchesRank =
+          stats.snapshotCount === row.snapshotCount &&
+          stats.sevenDayGrowth === row.sevenDayGrowth &&
+          stats.latestPhashCount === row.latestPhashCount &&
+          (!explicitCursor ||
+            stats.evidence?.latestObservationDate === publishedDate);
+        return this.toStashdbScene(
+          row,
+          matchesRank ? stats.evidence : undefined,
+        );
+      }),
       trendingStatus,
     };
   }
 
-  private async runRefresh(
+  private async stageRefresh(
     provider: ConfiguredCatalogProvider,
+    existingRows: TpdbTrendingSceneRecord[],
     now: Date,
-  ): Promise<TpdbTrendingRefreshSummary> {
+  ) {
     const todayUtc = formatUtcDate(now);
     const cutoffDate = subtractUtcDays(
       todayUtc,
       TPDB_TRENDING_RELEASE_WINDOW_DAYS,
     );
-    const retentionCutoff = subtractUtcDays(
-      todayUtc,
-      TPDB_TRENDING_SNAPSHOT_RETENTION_DAYS,
-    );
-
-    const existingRows =
-      (await this.prisma.tpdbTrendingScene.findMany()) as TpdbTrendingSceneRecord[];
     const existingActive = existingRows.filter((row) =>
       isWithinReleaseWindow(row.releaseDate, cutoffDate, todayUtc),
     );
@@ -295,76 +409,40 @@ export class TpdbTrendingService {
     };
 
     const candidateMap = new Map<string, TpdbTrendingSceneCandidate>();
-    let discoverySucceededPages = 0;
-    let lastDiscoveryError: unknown = null;
 
     for (const task of discoveryTasks) {
-      try {
-        const candidates = await this.executePaced(runState, task);
-        discoverySucceededPages += 1;
-        for (const candidate of candidates) {
-          if (
-            isWithinReleaseWindow(candidate.releaseDate, cutoffDate, todayUtc)
-          ) {
-            this.mergeCandidate(candidateMap, candidate);
-          }
-        }
-      } catch (error) {
-        lastDiscoveryError = error;
-      }
-    }
-
-    const missingActive = existingActive.filter(
-      (row) => !candidateMap.has(row.tpdbSceneId),
-    );
-    const deletedIds = new Set<string>();
-    const transientlyFailedIds = new Set<string>();
-    let resampleFailures = 0;
-    let lastResampleError: unknown = null;
-
-    for (const row of missingActive) {
-      try {
-        const candidate = await this.executePaced(runState, () =>
-          this.tpdbAdapter.getSceneForTrending(row.tpdbSceneId, {
-            baseUrl: provider.baseUrl,
-            apiKey: provider.apiKey,
-          }),
-        );
-        if (!candidate) {
-          deletedIds.add(row.tpdbSceneId);
-        } else if (
+      const candidates = await this.executePaced(runState, task);
+      for (const candidate of candidates) {
+        if (
           isWithinReleaseWindow(candidate.releaseDate, cutoffDate, todayUtc)
         ) {
           this.mergeCandidate(candidateMap, candidate);
         }
-      } catch (error) {
-        resampleFailures += 1;
-        lastResampleError = error;
-        transientlyFailedIds.add(row.tpdbSceneId);
-        if (!candidateMap.has(row.tpdbSceneId)) {
-          candidateMap.set(row.tpdbSceneId, this.toCarryForwardCandidate(row));
-        }
       }
     }
 
-    if (discoverySucceededPages === 0) {
-      throw (
-        lastDiscoveryError ??
-        new Error('Failed to discover scenes from ThePornDB.')
+    let purgedDeletedCount = 0;
+    for (const row of existingActive) {
+      if (candidateMap.has(row.tpdbSceneId)) {
+        continue;
+      }
+      const candidate = await this.executePaced(runState, () =>
+        this.tpdbAdapter.getSceneForTrending(row.tpdbSceneId, {
+          baseUrl: provider.baseUrl,
+          apiKey: provider.apiKey,
+        }),
       );
-    }
-
-    if (
-      missingActive.length > 0 &&
-      resampleFailures > 0 &&
-      resampleFailures >= Math.ceil(missingActive.length * 0.5)
-    ) {
-      throw (
-        lastResampleError ??
-        new Error(
-          `Majority of tracked ThePornDB scenes failed to refresh (${resampleFailures}/${missingActive.length}).`,
-        )
-      );
+      if (!candidate) {
+        purgedDeletedCount += 1;
+      } else if (candidate.id !== row.tpdbSceneId) {
+        throw new Error(
+          'ThePornDB returned an unexpected scene ID during refresh.',
+        );
+      } else if (
+        isWithinReleaseWindow(candidate.releaseDate, cutoffDate, todayUtc)
+      ) {
+        this.mergeCandidate(candidateMap, candidate);
+      }
     }
 
     const selected = selectBoundedPool(
@@ -374,24 +452,65 @@ export class TpdbTrendingService {
       TPDB_TRENDING_POOL_LIMIT,
       previousActiveIds,
     );
+    return {
+      selected,
+      existingRows,
+      existingById,
+      expiredCount,
+      purgedDeletedCount,
+      todayUtc,
+    };
+  }
+
+  private async publishRefresh(
+    tx: Prisma.TransactionClient,
+    staged: Awaited<ReturnType<TpdbTrendingService['stageRefresh']>>,
+    now: Date,
+    previousPublication: Pick<SyncState, 'cursor' | 'lastSuccessAt'>,
+  ): Promise<TpdbTrendingRefreshSummary> {
+    const {
+      selected,
+      existingRows,
+      existingById,
+      expiredCount,
+      purgedDeletedCount,
+      todayUtc,
+    } = staged;
+    const retentionCutoff = subtractUtcDays(
+      todayUtc,
+      TPDB_TRENDING_SNAPSHOT_RETENTION_DAYS,
+    );
     const selectedIds = new Set(selected.map((candidate) => candidate.id));
     const toRemoveIds = existingRows
       .map((row) => row.tpdbSceneId)
       .filter((id) => !selectedIds.has(id));
 
     if (toRemoveIds.length > 0) {
-      await this.prisma.tpdbTrendingScene.deleteMany({
+      await tx.tpdbTrendingScene.deleteMany({
         where: { tpdbSceneId: { in: toRemoveIds } },
       });
     }
 
+    // Drop observations left by an older partial refresh before adding today's
+    // samples. The timestamp also catches writes over an already published date.
+    const publishedDate = this.publishedSnapshotDate(previousPublication);
+    const lastSuccess = previousPublication.lastSuccessAt;
+    await tx.tpdbTrendingSnapshot.deleteMany({
+      where: publishedDate
+        ? {
+            OR: [
+              { snapshotDate: { lt: retentionCutoff } },
+              { snapshotDate: { gt: publishedDate } },
+              ...(lastSuccess ? [{ sampledAt: { gt: lastSuccess } }] : []),
+            ],
+          }
+        : {},
+    });
+
     let snapshotsWritten = 0;
     for (const candidate of selected) {
-      if (transientlyFailedIds.has(candidate.id)) {
-        continue;
-      }
       const existing = existingById.get(candidate.id);
-      await this.prisma.tpdbTrendingScene.upsert({
+      await tx.tpdbTrendingScene.upsert({
         where: { tpdbSceneId: candidate.id },
         create: {
           tpdbSceneId: candidate.id,
@@ -433,7 +552,7 @@ export class TpdbTrendingService {
         },
       });
 
-      await this.prisma.tpdbTrendingSnapshot.upsert({
+      await tx.tpdbTrendingSnapshot.upsert({
         where: {
           tpdbSceneId_snapshotDate: {
             tpdbSceneId: candidate.id,
@@ -454,14 +573,10 @@ export class TpdbTrendingService {
       snapshotsWritten += 1;
     }
 
-    await this.prisma.tpdbTrendingSnapshot.deleteMany({
-      where: { snapshotDate: { lt: retentionCutoff } },
-    });
-
     const selectedIdList = [...selectedIds];
     const allSnapshots =
       selectedIdList.length > 0
-        ? await this.prisma.tpdbTrendingSnapshot.findMany({
+        ? await tx.tpdbTrendingSnapshot.findMany({
             where: { tpdbSceneId: { in: selectedIdList } },
             orderBy: [{ snapshotDate: 'asc' }],
           })
@@ -496,7 +611,7 @@ export class TpdbTrendingService {
           ? snaps[snaps.length - 1].sampledAt
           : (existing?.lastSnapshotAt ?? now);
 
-      await this.prisma.tpdbTrendingScene.update({
+      await tx.tpdbTrendingScene.update({
         where: { tpdbSceneId: candidate.id },
         data: {
           latestPhashCount: stats.latestPhashCount,
@@ -513,30 +628,8 @@ export class TpdbTrendingService {
       rankedCount,
       snapshotsWritten,
       prunedExpiredCount: expiredCount,
-      purgedDeletedCount: deletedIds.size,
+      purgedDeletedCount,
       snapshotDate: todayUtc,
-    };
-  }
-
-  private toCarryForwardCandidate(
-    row: TpdbTrendingSceneRecord,
-  ): TpdbTrendingSceneCandidate {
-    return {
-      id: row.tpdbSceneId,
-      title: row.title,
-      description: row.description,
-      imageUrl: row.imageUrl,
-      studioId: row.studioId,
-      studioName: row.studioName,
-      studioImageUrl: row.studioImageUrl,
-      studioNetworkId: row.studioNetworkId,
-      releaseDate: row.releaseDate,
-      duration: row.duration,
-      sourceUrls: row.sourceUrls,
-      performerIds: row.performerIds,
-      performerNames: row.performerNames,
-      tagIds: row.tagIds,
-      phashSubmissions: row.latestPhashCount,
     };
   }
 
@@ -545,56 +638,87 @@ export class TpdbTrendingService {
     candidate: TpdbTrendingSceneCandidate,
   ): void {
     const existing = target.get(candidate.id);
-    if (
-      !existing ||
-      candidate.phashSubmissions >= existing.phashSubmissions
-    ) {
+    if (!existing || candidate.phashSubmissions >= existing.phashSubmissions) {
       target.set(candidate.id, candidate);
     }
   }
 
+  private publishedSnapshotDate(
+    syncState: Pick<SyncState, 'cursor' | 'lastSuccessAt'> | null,
+  ): string | null {
+    if (isValidIsoDate(syncState?.cursor)) {
+      return syncState.cursor;
+    }
+    return syncState?.lastSuccessAt
+      ? formatUtcDate(syncState.lastSuccessAt)
+      : null;
+  }
+
   private buildTrendingStatus(
     activeRows: readonly TpdbTrendingSceneRecord[],
-    rankedCount: number,
-    syncState: {
-      status?: SyncJobStatus | null;
-      lastSuccessAt?: Date | null;
-      lastError?: string | null;
-    } | null,
+    rankedRows: readonly TpdbTrendingSceneRecord[],
+    syncState: Pick<
+      SyncState,
+      'status' | 'cursor' | 'leaseUntil' | 'lastSuccessAt' | 'lastError'
+    > | null,
+    now: Date,
   ): TpdbTrendingStatus {
-    let latestSample: Date | null = null;
-    for (const row of activeRows) {
-      if (
-        row.lastSnapshotAt &&
-        (!latestSample || row.lastSnapshotAt > latestSample)
-      ) {
-        latestSample = row.lastSnapshotAt;
-      }
+    const latestSample = activeRows.reduce<Date | null>(
+      (latest, row) =>
+        row.lastSnapshotAt && (!latest || row.lastSnapshotAt > latest)
+          ? row.lastSnapshotAt
+          : latest,
+      null,
+    );
+    const lastSuccess = syncState ? syncState.lastSuccessAt : latestSample;
+    const lastGoodDate =
+      this.publishedSnapshotDate(syncState) ??
+      (lastSuccess ? formatUtcDate(lastSuccess) : null);
+    const todayUtc = formatUtcDate(now);
+    const running = syncState?.status === SyncJobStatus.RUNNING;
+    const liveAttempt =
+      running && !!syncState.leaseUntil && syncState.leaseUntil > now;
+    const abandonedAttempt = running && !liveAttempt;
+    const lastAttemptFailed = syncState?.status === SyncJobStatus.FAILED;
+    const missedRun =
+      abandonedAttempt ||
+      (lastGoodDate !== null &&
+        (lastGoodDate < subtractUtcDays(todayUtc, 1) ||
+          (lastGoodDate < todayUtc && !liveAttempt)));
+    let state: TpdbTrendingState = rankedRows.length > 0 ? 'READY' : 'BUILDING';
+    if (lastAttemptFailed || abandonedAttempt) {
+      state = lastSuccess ? 'STALE' : 'FAILED';
+    } else if (missedRun) {
+      state = 'STALE';
     }
-
-    const lastUpdatedAt =
-      syncState?.lastSuccessAt?.toISOString() ??
-      latestSample?.toISOString() ??
-      null;
-
-    const isStale =
-      rankedCount > 0 &&
-      syncState?.status === SyncJobStatus.FAILED &&
-      !!syncState.lastError;
-    const state: TpdbTrendingState =
-      rankedCount === 0 ? 'BUILDING' : isStale ? 'STALE' : 'READY';
 
     return {
       provider: 'TPDB',
       state,
       trackedCount: activeRows.length,
-      rankedCount,
-      lastUpdatedAt,
-      lastError: isStale ? summarizeTrendingError(syncState?.lastError) : null,
+      rankedCount: rankedRows.length,
+      growthCount: rankedRows.filter((row) => row.sevenDayGrowth > 0).length,
+      lastUpdatedAt: lastSuccess?.toISOString() ?? null,
+      lastUpdatedAgeSeconds: lastSuccess
+        ? Math.max(
+            0,
+            Math.floor((now.getTime() - lastSuccess.getTime()) / 1000),
+          )
+        : null,
+      lastAttemptFailed,
+      missedRun,
+      lastError: lastAttemptFailed
+        ? summarizeTrendingError(syncState.lastError)
+        : abandonedAttempt
+          ? 'ThePornDB refresh lease expired before publication.'
+          : null,
     };
   }
 
-  private toStashdbScene(row: TpdbTrendingSceneRecord): StashdbScene {
+  private toStashdbScene(
+    row: TpdbTrendingSceneRecord,
+    trendingEvidence: TpdbTrendingEvidence | undefined,
+  ): SceneWithTrendingEvidence {
     return {
       id: row.tpdbSceneId,
       title: row.title,
@@ -607,6 +731,7 @@ export class TpdbTrendingService {
       releaseDate: row.releaseDate,
       productionDate: null,
       duration: row.duration,
+      ...(trendingEvidence ? { trendingEvidence } : {}),
       ...(row.sourceUrls.length > 0 ? { sourceUrls: row.sourceUrls } : {}),
       ...(row.performerNames.length > 0
         ? { performerNames: row.performerNames }
@@ -640,7 +765,10 @@ export class TpdbTrendingService {
         ) {
           const backoffMs =
             error.retryAfterMs !== null
-              ? Math.min(MAX_RETRY_WAIT_MS, Math.max(1_000, error.retryAfterMs + 500))
+              ? Math.min(
+                  MAX_RETRY_WAIT_MS,
+                  Math.max(1_000, error.retryAfterMs + 500),
+                )
               : RATE_LIMIT_BACKOFF_MS[
                   Math.min(attempt, RATE_LIMIT_BACKOFF_MS.length - 1)
                 ];

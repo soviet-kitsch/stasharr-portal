@@ -13,6 +13,15 @@ export interface IntegrationActionState {
   error: string | null;
 }
 
+export type IntegrationFactTone = 'good' | 'warn' | 'danger' | 'neutral';
+
+export interface IntegrationFact {
+  key: 'enabled' | 'tested' | 'available';
+  label: string;
+  value: string;
+  tone: IntegrationFactTone;
+}
+
 export type IntegrationForm = FormGroup<{
   name: FormControl<string>;
   baseUrl: FormControl<string>;

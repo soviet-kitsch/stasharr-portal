@@ -5,7 +5,10 @@ import {
 } from '@nestjs/common';
 import { IntegrationsService } from '../integrations/integrations.service';
 import { CatalogProviderService } from '../providers/catalog/catalog-provider.service';
-import { StashAdapter } from '../providers/stash/stash.adapter';
+import {
+  StashAdapter,
+  StashAvailabilityIncompleteException,
+} from '../providers/stash/stash.adapter';
 import {
   appendBrowserPath,
   integrationBrowserBaseUrl,
@@ -90,6 +93,11 @@ export class StashAvailabilityService {
         return result(
           'NOT_CONFIGURED',
           'Connect Stash to check current availability.',
+        );
+      if (error instanceof StashAvailabilityIncompleteException)
+        return result(
+          'INCOMPLETE',
+          'The Stash match lookup returned incomplete or malformed data. Availability is unknown; this does not mean the scene is missing.',
         );
       return result(
         'UNAVAILABLE',

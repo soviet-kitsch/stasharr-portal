@@ -45,11 +45,47 @@ const stages = [
   'FAILED',
 ] as const;
 const active = ['queued', 'started', 'running'];
+const historyIncomplete = 'History incomplete; previous checkpoint retained.';
+const historyRetryInitialMs = 60_000;
+const historyRetryMaxMs = 15 * 60_000;
+
+type HistoryRecord = {
+  id: number;
+  movieId: number;
+  date: string;
+  eventType: string;
+};
+
+function isHistoryTimestamp(value: unknown): value is string {
+  if (typeof value !== 'string') return false;
+  const timestamp =
+    /^(\d{4}-\d{2}-\d{2})T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/;
+  const match = timestamp.exec(value);
+  if (!match || !Number.isFinite(Date.parse(value))) return false;
+  // Date.parse rolls invalid days into the next month. Check the original
+  // calendar date separately so a timezone offset cannot shift it.
+  return new Date(match[1]).toISOString().slice(0, 10) === match[1];
+}
+
+function isHistoryRecord(value: unknown): value is HistoryRecord {
+  if (typeof value !== 'object' || value === null) return false;
+  const row = value as Partial<Record<keyof HistoryRecord, unknown>>;
+  return (
+    Number.isSafeInteger(row.id) &&
+    Number.isSafeInteger(row.movieId) &&
+    isHistoryTimestamp(row.date) &&
+    typeof row.eventType === 'string'
+  );
+}
 
 @Injectable()
 export class DiagnosticsService implements OnApplicationBootstrap {
   private readonly logger = new Logger(DiagnosticsService.name);
   private syncing = false;
+  private readonly historyRetries = new Map<
+    string,
+    { retryAt: Date; delayMs: number }
+  >();
   private readonly workers = new Set<Promise<unknown>>();
   constructor(
     private readonly prisma: PrismaService,
@@ -238,65 +274,12 @@ export class DiagnosticsService implements OnApplicationBootstrap {
           );
         }
       }
-      const sync = await this.prisma.requestDiagnosticSync.upsert({
-        where: { source },
-        create: { source, since: new Date(Date.now() - 30 * 86400_000) },
-        update: {},
-      });
-      const history = await this.native(
+      const historyError = await this.observeHistory(
         config,
-        'history/since?date=' +
-          encodeURIComponent(
-            new Date(sync.since.getTime() - 300_000).toISOString(),
-          ),
+        source,
+        identities,
+        now,
       );
-      if (
-        !Array.isArray(history) ||
-        history.length > 5000 ||
-        history.some(
-          (h) =>
-            !Number.isInteger(h?.id) ||
-            !Number.isInteger(h?.movieId) ||
-            !Number.isFinite(Date.parse(h?.date)) ||
-            typeof h?.eventType !== 'string',
-        )
-      )
-        throw new BadGatewayException(
-          'History incomplete; previous checkpoint retained.',
-        );
-      const labels: Record<string, string> = {
-        grabbed: 'Release grabbed',
-        downloadFailed: 'Download failed',
-        downloadFolderImported: 'File imported in Whisparr',
-        movieFileDeleted: 'Whisparr file record removed',
-        movieFileRenamed: 'Whisparr file renamed',
-        downloadIgnored: 'Download ignored',
-        movieFileImported: 'File imported in Whisparr',
-      };
-      await this.prisma.$transaction(async (tx) => {
-        for (const h of history) {
-          const stashId = identities.get(h.movieId);
-          const label = labels[h.eventType];
-          if (!stashId || !label) continue;
-          const id = evidenceId(source, 'HISTORY', h.id, stashId);
-          await tx.requestDiagnosticEvent.upsert({
-            where: { id },
-            create: {
-              id,
-              stashId,
-              source: source!,
-              kind: h.eventType,
-              label,
-              occurredAt: new Date(h.date),
-            },
-            update: {},
-          });
-        }
-        await tx.requestDiagnosticSync.update({
-          where: { source: source! },
-          data: { since: now, checkedAt: now, error: null },
-        });
-      });
       // Capture observed pipeline transitions and Portal actions without a browser being open.
       let cursor: string | undefined;
       for (;;) {
@@ -323,10 +306,14 @@ export class DiagnosticsService implements OnApplicationBootstrap {
       await this.hydratePerformers().catch(() =>
         this.logger.warn('Request performer metadata backfill deferred.'),
       );
+      if (historyError) throw historyError;
     } catch (error) {
-      if (source)
+      if (source && !this.historyRetries.has(source))
         await this.prisma.requestDiagnosticSync.updateMany({
-          where: { source },
+          where: {
+            source,
+            OR: [{ error: null }, { error: { not: historyIncomplete } }],
+          },
           data: {
             error: 'Observation incomplete; previous evidence retained.',
           },
@@ -334,6 +321,88 @@ export class DiagnosticsService implements OnApplicationBootstrap {
       throw error;
     } finally {
       this.syncing = false;
+    }
+  }
+
+  private async observeHistory(
+    config: { baseUrl: string | null; apiKey: string | null },
+    source: string,
+    identities: ReadonlyMap<number, string>,
+    now: Date,
+  ): Promise<BadGatewayException | undefined> {
+    const retry = this.historyRetries.get(source);
+    if (retry && now < retry.retryAt) return;
+
+    try {
+      const sync = await this.prisma.requestDiagnosticSync.upsert({
+        where: { source },
+        create: { source, since: new Date(Date.now() - 30 * 86400_000) },
+        update: {},
+      });
+      const history: unknown = await this.native(
+        config,
+        'history/since?date=' +
+          encodeURIComponent(
+            new Date(sync.since.getTime() - 300_000).toISOString(),
+          ),
+      );
+      if (
+        !Array.isArray(history) ||
+        history.length > 5000 ||
+        !history.every(isHistoryRecord)
+      )
+        throw new BadGatewayException(historyIncomplete);
+      const labels: Record<string, string> = {
+        grabbed: 'Release grabbed',
+        downloadFailed: 'Download failed',
+        downloadFolderImported: 'File imported in Whisparr',
+        movieFileDeleted: 'Whisparr file record removed',
+        movieFileRenamed: 'Whisparr file renamed',
+        downloadIgnored: 'Download ignored',
+        movieFileImported: 'File imported in Whisparr',
+      };
+      await this.prisma.$transaction(async (tx) => {
+        for (const h of history) {
+          const stashId = identities.get(h.movieId);
+          if (!stashId || !Object.hasOwn(labels, h.eventType)) continue;
+          const label = labels[h.eventType];
+          const id = evidenceId(source, 'HISTORY', h.id, stashId);
+          await tx.requestDiagnosticEvent.upsert({
+            where: { id },
+            create: {
+              id,
+              stashId,
+              source,
+              kind: h.eventType,
+              label,
+              occurredAt: new Date(h.date),
+            },
+            update: {},
+          });
+        }
+        await tx.requestDiagnosticSync.update({
+          where: { source },
+          data: { since: now, checkedAt: now, error: null },
+        });
+      });
+      this.historyRetries.delete(source);
+    } catch {
+      const delayMs = retry
+        ? Math.min(retry.delayMs * 2, historyRetryMaxMs)
+        : historyRetryInitialMs;
+      this.historyRetries.set(source, {
+        delayMs,
+        retryAt: new Date(Date.now() + delayMs),
+      });
+      try {
+        await this.prisma.requestDiagnosticSync.updateMany({
+          where: { source },
+          data: { error: historyIncomplete },
+        });
+      } catch {
+        this.logger.warn('Request history failure status could not be saved.');
+      }
+      return new BadGatewayException(historyIncomplete);
     }
   }
 
@@ -585,6 +654,7 @@ export class DiagnosticsService implements OnApplicationBootstrap {
             : {}),
         }
       : null;
+    const historyRetry = this.historyRetries.get(source);
     return {
       sceneId: stashId,
       summary,
@@ -600,7 +670,15 @@ export class DiagnosticsService implements OnApplicationBootstrap {
       })),
       hasMoreEvents: events.length > 50,
       hasMoreAttempts: attempts.length > 50,
-      sync,
+      sync:
+        sync && (historyRetry || sync.error === historyIncomplete)
+          ? {
+              ...sync,
+              error: historyIncomplete,
+              incomplete: true,
+              retryAt: historyRetry?.retryAt.toISOString() ?? null,
+            }
+          : sync,
       nextEventCursor:
         events.length > 50
           ? Buffer.from(

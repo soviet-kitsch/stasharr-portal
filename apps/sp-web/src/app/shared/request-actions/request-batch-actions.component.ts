@@ -23,6 +23,15 @@ import { SubmitSceneRequestPayload } from '../../core/api/discover.types';
 import { SceneRequestModalComponent } from '../scene-request-modal/scene-request-modal.component';
 
 type Kind = 'RE_REQUEST' | 'SEARCH' | 'DISMISS';
+export type SelectionCheckPhase = 'preview' | 'confirm';
+export interface SelectionCheckResult {
+  ok: boolean;
+  message?: string;
+}
+export type SelectionVerifier = (
+  ids: string[],
+  phase: SelectionCheckPhase,
+) => Promise<SelectionCheckResult>;
 interface Row {
   id: string;
   eligible?: boolean;
@@ -51,7 +60,7 @@ interface Row {
         <button
           type="button"
           class="app-baseline-button secondary-action"
-          [disabled]="busy()"
+          [disabled]="busy() || verifying()"
           (click)="preview('RE_REQUEST')"
         >
           Re-request selected
@@ -59,7 +68,7 @@ interface Row {
         <button
           type="button"
           class="app-baseline-button secondary-action"
-          [disabled]="busy()"
+          [disabled]="busy() || verifying()"
           (click)="preview('SEARCH')"
         >
           Search selected
@@ -67,7 +76,7 @@ interface Row {
         <button
           type="button"
           class="app-baseline-button secondary-action"
-          [disabled]="busy()"
+          [disabled]="busy() || verifying()"
           (click)="preview('DISMISS')"
         >
           Delete selected
@@ -107,7 +116,7 @@ interface Row {
           <input
             type="checkbox"
             [checked]="deleteFiles()"
-            [disabled]="busy() || executionStarted"
+            [disabled]="busy() || verifying() || executionStarted"
             (change)="chooseDeletionFiles($any($event.target).checked)"
           />
           <span>Also delete scenes and their files from Whisparr</span>
@@ -133,7 +142,7 @@ interface Row {
             <input
               type="checkbox"
               [checked]="acknowledged()"
-              [disabled]="busy() || previewing() || !eligibleIds().length"
+              [disabled]="busy() || verifying() || previewing() || !eligibleIds().length"
               (change)="acknowledged.set($any($event.target).checked)"
             />
             <span
@@ -172,7 +181,7 @@ interface Row {
           <button
             class="app-baseline-button"
             type="button"
-            [disabled]="busy() || previewing()"
+            [disabled]="busy() || verifying() || previewing()"
             (click)="previewDeletionFiles()"
           >
             Refresh previews
@@ -183,7 +192,7 @@ interface Row {
             <button
               class="app-baseline-button"
               type="button"
-              [disabled]="busy()"
+              [disabled]="busy() || verifying()"
               (click)="settingsOpen.set(true)"
             >
               {{ settings() ? 'Review settings again' : 'Choose acquisition settings' }}
@@ -194,6 +203,7 @@ interface Row {
             type="button"
             [disabled]="
               busy() ||
+              verifying() ||
               previewing() ||
               (deleteFiles() && !acknowledged()) ||
               !eligibleIds().length ||
@@ -236,10 +246,16 @@ interface Row {
 })
 export class RequestBatchActionsComponent {
   @Input() scenes: Array<{ id: string; title: string }> = [];
+  /**
+   * Optional host-provided recheck of the exact selected identities against the current queue.
+   * Called before preview and again before the final confirmation, including scene deletion.
+   */
+  @Input() verifySelection: SelectionVerifier | null = null;
   @Output() finished = new EventEmitter<void>();
   private readonly http = inject(HttpClient);
   protected readonly open = signal(false);
   protected readonly busy = signal(false);
+  protected readonly verifying = signal(false);
   protected readonly kind = signal<Kind>('SEARCH');
   protected readonly rows = signal<Row[]>([]);
   protected readonly completed = signal(false);
@@ -296,7 +312,17 @@ export class RequestBatchActionsComponent {
   private readonly destroyRef = inject(DestroyRef);
   private pendingHistory = '';
   private previewGeneration = 0;
+  private destroyed = false;
   private reviewedScenes: Array<{ id: string; title: string }> = [];
+  constructor() {
+    this.destroyRef.onDestroy(() => {
+      // A verification that lands after this dialog is gone must never start an action.
+      this.destroyed = true;
+      this.previewGeneration++;
+      this.verifying.set(false);
+      this.previewing.set(false);
+    });
+  }
   protected title(id: string) {
     return this.reviewedScenes.find((scene) => scene.id === id)?.title ?? id;
   }
@@ -323,8 +349,9 @@ export class RequestBatchActionsComponent {
   }
 
   protected preview(kind: Kind): void {
-    if (this.busy() || !this.scenes.length) return;
+    if (this.busy() || this.verifying() || !this.scenes.length) return;
     this.previewGeneration++;
+    this.verifying.set(false);
     this.previewing.set(false);
     this.deleteFiles.set(false);
     this.acknowledged.set(false);
@@ -339,45 +366,129 @@ export class RequestBatchActionsComponent {
     this.rows.set([]);
     this.settings.set(null);
     this.eligibleIds.set([]);
+    const generation = this.previewGeneration;
+    if (!this.verifySelection) {
+      this.runPreview(generation);
+      return;
+    }
+    void this.verifySelection(
+      this.reviewedScenes.map((scene) => scene.id),
+      'preview',
+    )
+      .then((check) => {
+        if (this.destroyed || generation !== this.previewGeneration) return;
+        if (!check.ok) {
+          this.abortPreview(check.message);
+          return;
+        }
+        this.runPreview(generation);
+      })
+      .catch(() => {
+        if (!this.destroyed && generation === this.previewGeneration) this.abortPreview();
+      });
+  }
+
+  private runPreview(generation: number): void {
+    if (this.destroyed) return;
     this.runBatches(
       '/api/requests/batch/preview',
       this.reviewedScenes.map((scene) => scene.id),
     )
-      .pipe(finalize(() => this.busy.set(false)))
+      .pipe(
+        finalize(() => {
+          if (generation === this.previewGeneration) this.busy.set(false);
+        }),
+      )
       .subscribe({
         next: (value) => {
+          if (generation !== this.previewGeneration) return;
           this.rows.set(value);
           this.eligibleIds.set(value.filter((row) => row.eligible).map((row) => row.id));
         },
-        error: () => this.error.set('Could not verify this selection. No actions were taken.'),
+        error: () => {
+          if (generation === this.previewGeneration)
+            this.error.set('Could not verify this selection. No actions were taken.');
+        },
+      });
+  }
+
+  private abortPreview(message?: string): void {
+    this.busy.set(false);
+    this.error.set(
+      message ??
+        'The selected requests could not be verified against the current queue. No actions were taken.',
+    );
+  }
+
+  /** Recheck the exact selection before sending anything; stale results are ignored. */
+  private runVerified(ids: string[], run: () => void): void {
+    const verify = this.verifySelection;
+    if (!verify) {
+      run();
+      return;
+    }
+    const generation = this.previewGeneration;
+    this.verifying.set(true);
+    this.error.set(null);
+    void verify(ids, 'confirm')
+      .then((check) => {
+        if (this.destroyed || generation !== this.previewGeneration) return;
+        this.verifying.set(false);
+        if (!check.ok) {
+          this.error.set(
+            check.message ??
+              'The selection changed after this preview. Review it again before confirming.',
+          );
+          return;
+        }
+        run();
+      })
+      .catch(() => {
+        if (this.destroyed || generation !== this.previewGeneration) return;
+        this.verifying.set(false);
+        this.error.set('The selection could not be rechecked. No actions were sent.');
       });
   }
 
   protected confirm(): void {
+    if (this.busy() || this.verifying()) return;
     if (this.deleteFiles()) {
       this.confirmSceneDeletions();
       return;
     }
     if (
-      this.busy() ||
       !this.eligibleIds().length ||
       (this.kind() === 'RE_REQUEST' && this.requiresSettings() && !this.settings())
     )
       return;
+    const ids = this.reviewedScenes.map((scene) => scene.id);
+    this.runVerified(ids, () => this.execute());
+  }
+
+  private execute(): void {
+    if (this.destroyed || this.busy() || this.verifying() || !this.eligibleIds().length) return;
     this.busy.set(true);
     this.error.set(null);
     this.executionStarted = true;
+    const generation = this.previewGeneration;
     this.runBatches('/api/requests/batch/execute', [...this.eligibleIds()], this.settings())
-      .pipe(finalize(() => this.busy.set(false)))
+      .pipe(
+        finalize(() => {
+          if (generation === this.previewGeneration) this.busy.set(false);
+        }),
+      )
       .subscribe({
         next: (value) => {
+          if (generation !== this.previewGeneration) return;
           this.rows.set(value);
           this.completed.set(true);
         },
-        error: () =>
-          this.error.set(
-            'Results could not be confirmed. Retry this same reviewed batch to recover its recorded results, or inspect each request history.',
-          ),
+        error: () => {
+          if (generation === this.previewGeneration)
+            this.error.set(
+              'Results could not be confirmed. Retry this same reviewed batch to recover its recorded results, or inspect each request history.',
+            );
+        },
       });
   }
 
@@ -444,13 +555,22 @@ export class RequestBatchActionsComponent {
   private confirmSceneDeletions(): void {
     if (
       this.busy() ||
+      this.verifying() ||
       this.previewing() ||
       this.executionStarted ||
       !this.acknowledged() ||
       !this.eligibleIds().length
     )
       return;
+    this.runVerified(
+      this.reviewedScenes.map((scene) => scene.id),
+      () => this.executeSceneDeletions(),
+    );
+  }
+
+  private executeSceneDeletions(): void {
     const eligible = this.rows().filter((r) => r.eligible);
+    if (this.destroyed || !eligible.length) return;
     if (
       eligible.some(
         (r) =>
@@ -466,6 +586,7 @@ export class RequestBatchActionsComponent {
     this.busy.set(true);
     this.error.set(null);
     this.executionStarted = true;
+    const generation = this.previewGeneration;
     let stopped = false;
     from(eligible)
       .pipe(
@@ -517,6 +638,7 @@ export class RequestBatchActionsComponent {
         ),
         takeUntilDestroyed(this.destroyRef),
         finalize(() => {
+          if (generation !== this.previewGeneration) return;
           this.busy.set(false);
           this.completed.set(true);
         }),
@@ -570,6 +692,7 @@ export class RequestBatchActionsComponent {
     if (visible || this.busy()) return;
     const changed = this.executionStarted;
     this.previewGeneration++;
+    this.verifying.set(false);
     this.previewing.set(false);
     this.open.set(false);
     if (changed) this.finished.emit();

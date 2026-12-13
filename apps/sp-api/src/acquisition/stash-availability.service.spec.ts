@@ -1,5 +1,6 @@
 import { NotFoundException } from '@nestjs/common';
 import { StashAvailabilityService } from './stash-availability.service';
+import { StashAvailabilityIncompleteException } from '../providers/stash/stash.adapter';
 const id = '01a0d367-a37a-779d-9d6c-3c634b17f211';
 function setup() {
   const config = {
@@ -60,6 +61,48 @@ describe('on-demand Stash availability', () => {
       state: 'UNAVAILABLE',
       summary: expect.stringContaining('does not mean the scene is missing'),
     });
+  });
+  it.each([
+    ['a truncated count', new StashAvailabilityIncompleteException()],
+    [
+      'duplicate identifiers',
+      new StashAvailabilityIncompleteException(
+        'The Stash availability response is incomplete.',
+      ),
+    ],
+    [
+      'malformed files',
+      new StashAvailabilityIncompleteException(
+        'The Stash availability response is incomplete.',
+      ),
+    ],
+  ])(
+    'reports %s as INCOMPLETE rather than NOT_FOUND or a transport failure',
+    async (_reason, error) => {
+      const f = setup();
+      f.stash.findScenesByStashId.mockRejectedValue(error);
+      const result = await f.service.check(id);
+      expect(result).toMatchObject({
+        state: 'INCOMPLETE',
+        matches: [],
+        summary: expect.stringContaining('incomplete or malformed'),
+      });
+      expect(result.summary).toContain('does not mean the scene is missing');
+    },
+  );
+  it('keeps a complete zero as absence while a valid match is available', async () => {
+    const f = setup();
+    f.stash.findScenesByStashId.mockResolvedValue([]);
+    expect((await f.service.check(id)).state).toBe('NOT_FOUND');
+
+    f.stash.findScenesByStashId.mockResolvedValue([
+      {
+        id: 'local-1',
+        label: '1080p',
+        viewUrl: 'https://media.example/stash/scenes/local-1',
+      },
+    ]);
+    expect((await f.service.check(id)).state).toBe('AVAILABLE');
   });
   it('supports FansDB without mixing catalog namespaces', async () => {
     const f = setup();

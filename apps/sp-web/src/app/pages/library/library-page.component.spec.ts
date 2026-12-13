@@ -1,7 +1,10 @@
 import { signal } from '@angular/core';
+import { HttpErrorResponse } from '@angular/common/http';
 import { TestBed } from '@angular/core/testing';
+import { By } from '@angular/platform-browser';
 import { ActivatedRoute, Router, convertToParamMap, provideRouter } from '@angular/router';
-import { BehaviorSubject, of } from 'rxjs';
+import { BehaviorSubject, Observable, Subject, firstValueFrom, of, throwError } from 'rxjs';
+import { MultiSelect } from 'primeng/multiselect';
 import { LibraryService } from '../../core/api/library.service';
 import { LibrarySceneItem, LibraryScenesFeedResponse } from '../../core/api/library.types';
 import { RuntimeHealthService } from '../../core/api/runtime-health.service';
@@ -118,10 +121,16 @@ function buildRuntimeHealth(
 }
 
 describe('LibraryPageComponent', () => {
+  let observerCallback: IntersectionObserverCallback | null = null;
+
   beforeEach(() => {
+    observerCallback = null;
     vi.stubGlobal(
       'IntersectionObserver',
       class {
+        constructor(callback: IntersectionObserverCallback) {
+          observerCallback = callback;
+        }
         observe = vi.fn();
         unobserve = vi.fn();
         disconnect = vi.fn();
@@ -130,20 +139,25 @@ describe('LibraryPageComponent', () => {
   });
 
   afterEach(() => {
-    vi.unstubAllGlobals();
+    // Destroy fixtures while any matchMedia stub is still installed so PrimeNG
+    // overlay teardown can read it, then restore the globals.
     TestBed.resetTestingModule();
+    vi.unstubAllGlobals();
   });
 
   async function renderPage(options?: {
     initialQueryParams?: Record<string, string>;
     feedResponse?: LibraryScenesFeedResponse;
+    getScenesFeed?: (page: number) => Observable<LibraryScenesFeedResponse>;
     runtimeHealth?: RuntimeHealthResponse;
     setupStatus?: SetupStatusResponse;
   }) {
     const queryParamMap = convertToParamMap(options?.initialQueryParams ?? {});
     const queryParamMap$ = new BehaviorSubject(queryParamMap);
     const libraryService = {
-      getScenesFeed: vi.fn().mockReturnValue(of(options?.feedResponse ?? buildFeedResponse())),
+      getScenesFeed: vi.fn(
+        options?.getScenesFeed ?? (() => of(options?.feedResponse ?? buildFeedResponse())),
+      ),
       searchTags: vi.fn().mockReturnValue(of([])),
       searchStudios: vi.fn().mockReturnValue(of([])),
     };
@@ -277,6 +291,39 @@ describe('LibraryPageComponent', () => {
         studios: null,
         studioNames: null,
       },
+      queryParamsHandling: 'merge',
+      replaceUrl: false,
+    });
+  });
+
+  it('clears an active query with a single first-page request', async () => {
+    const { fixture, libraryService, navigateSpy } = await renderPage({
+      initialQueryParams: { query: 'archive' },
+    });
+    const resetButton = fixture.nativeElement.querySelector(
+      '.controls-header .reset-filters-button',
+    ) as HTMLButtonElement | null;
+
+    expect(libraryService.getScenesFeed).toHaveBeenCalledTimes(1);
+    resetButton?.click();
+    fixture.detectChanges();
+    await fixture.whenStable();
+    // Wait past the query debounce so a duplicate empty-query reload would show.
+    await new Promise((resolve) => setTimeout(resolve, 320));
+    fixture.detectChanges();
+
+    const calls = libraryService.getScenesFeed.mock.calls as unknown as Array<
+      [number, number, { query?: string }]
+    >;
+    const firstPageResets = calls.filter(
+      ([page, , params]) => page === 1 && params.query === undefined,
+    );
+    expect(firstPageResets).toHaveLength(1);
+    expect(libraryService.getScenesFeed).toHaveBeenCalledTimes(2);
+    expect(navigateSpy).toHaveBeenCalledTimes(1);
+    expect(navigateSpy).toHaveBeenCalledWith([], {
+      relativeTo: expect.anything(),
+      queryParams: expect.objectContaining({ query: null, sort: null }),
       queryParamsHandling: 'merge',
       replaceUrl: false,
     });
@@ -426,5 +473,378 @@ describe('LibraryPageComponent', () => {
       'http://stash.local/scenes/412',
     );
     expect(articles[1]?.querySelector('.footer-pill')?.textContent).toContain('Local only');
+  });
+
+  it('ignores repeated rows on a later library page and continues past the gap once', async () => {
+    const requests: number[] = [];
+    const pageRequests: Subject<LibraryScenesFeedResponse>[] = [];
+    const { fixture, libraryService } = await renderPage({
+      getScenesFeed: (page) => {
+        requests.push(page);
+        if (page === 1) {
+          return of(buildFeedResponse([buildScene({ id: '411' })], { page: 1, hasMore: true }));
+        }
+
+        const request = new Subject<LibraryScenesFeedResponse>();
+        pageRequests.push(request);
+        return request;
+      },
+    });
+    const component = fixture.componentInstance as any;
+
+    observerCallback?.(
+      [{ isIntersecting: true } as IntersectionObserverEntry],
+      {} as IntersectionObserver,
+    );
+    expect(requests).toEqual([1, 2]);
+
+    pageRequests[0].next(
+      buildFeedResponse([buildScene({ id: '411' })], { page: 2, hasMore: true }),
+    );
+    pageRequests[0].complete();
+    fixture.detectChanges();
+
+    expect(requests).toEqual([1, 2]);
+    expect(component.items().map((item: LibrarySceneItem) => item.id)).toEqual(['411']);
+    expect(fixture.nativeElement.querySelectorAll('app-scene-card')).toHaveLength(1);
+    expect(component.loadMorePaused()).toBe(true);
+    expect(fixture.nativeElement.querySelector('.load-more-paused button')).not.toBeNull();
+
+    (fixture.nativeElement.querySelector('.load-more-paused button') as HTMLButtonElement).click();
+    fixture.detectChanges();
+    expect(requests).toEqual([1, 2, 3]);
+
+    pageRequests[1].next(
+      buildFeedResponse([buildScene({ id: '412' })], { page: 3, hasMore: false }),
+    );
+    pageRequests[1].complete();
+    fixture.detectChanges();
+
+    expect(component.items().map((item: LibrarySceneItem) => item.id)).toEqual(['411', '412']);
+    expect(component.page()).toBe(3);
+    expect(component.hasMore()).toBe(false);
+    expect(fixture.nativeElement.querySelector('.load-more-paused')).toBeNull();
+  });
+
+  it('splits explicit catalog links from unlinked local scenes without guessing links', async () => {
+    const { fixture } = await renderPage({
+      feedResponse: buildFeedResponse([
+        buildScene({ id: '411', activeCatalogSceneId: 'stash-411', sources: ['STASH', 'STASHDB'] }),
+        buildScene({
+          id: '412',
+          activeCatalogSceneId: null,
+          sources: ['STASH'],
+          viewUrl: 'http://stash.local/scenes/412',
+        }),
+      ]),
+    });
+
+    const linkedGroup = fixture.nativeElement.querySelector(
+      '[data-testid="library-group-linked"]',
+    ) as HTMLElement | null;
+    const unlinkedGroup = fixture.nativeElement.querySelector(
+      '[data-testid="library-group-unlinked"]',
+    ) as HTMLElement | null;
+
+    expect(linkedGroup?.querySelector('h2')?.textContent).toContain('Linked catalog');
+    expect(linkedGroup?.textContent).toContain('1 scene · Linked to StashDB');
+    expect(linkedGroup?.textContent).toContain('Sources: StashDB');
+    expect(unlinkedGroup?.querySelector('h2')?.textContent).toContain('Unlinked');
+    expect(unlinkedGroup?.textContent).toContain('No StashDB link');
+    expect(unlinkedGroup?.textContent).toContain('never linked from metadata');
+
+    expect(linkedGroup?.querySelectorAll('app-scene-card')).toHaveLength(1);
+    expect(unlinkedGroup?.querySelectorAll('app-scene-card')).toHaveLength(1);
+    expect(linkedGroup?.querySelector('app-scene-card')?.getAttribute('data-link-state')).toBe(
+      'linked',
+    );
+    expect(unlinkedGroup?.querySelector('app-scene-card')?.getAttribute('data-link-state')).toBe(
+      'unlinked',
+    );
+
+    expect(linkedGroup?.querySelector('.media-link-stretch')?.getAttribute('href')).toContain(
+      '/scene/stash-411',
+    );
+    expect(unlinkedGroup?.querySelector('.media-link-stretch')?.getAttribute('href')).toBe(
+      'http://stash.local/scenes/412',
+    );
+  });
+
+  it('renders only the unlinked group when every loaded scene has no active catalog link', async () => {
+    const { fixture } = await renderPage({
+      feedResponse: buildFeedResponse([
+        buildScene({
+          id: '412',
+          activeCatalogSceneId: null,
+          viewUrl: 'http://stash.local/scenes/412',
+        }),
+      ]),
+    });
+
+    expect(fixture.nativeElement.querySelector('[data-testid="library-group-linked"]')).toBeNull();
+    const unlinkedGroup = fixture.nativeElement.querySelector(
+      '[data-testid="library-group-unlinked"]',
+    ) as HTMLElement | null;
+    expect(unlinkedGroup?.textContent).toContain('1 scene · No StashDB link');
+    expect(unlinkedGroup?.querySelectorAll('app-scene-card')).toHaveLength(1);
+  });
+
+  it('renders only the linked group when every loaded scene has an active catalog link', async () => {
+    const { fixture } = await renderPage();
+
+    const linkedGroup = fixture.nativeElement.querySelector(
+      '[data-testid="library-group-linked"]',
+    ) as HTMLElement | null;
+    expect(linkedGroup?.textContent).toContain('1 scene · Linked to StashDB');
+    expect(
+      fixture.nativeElement.querySelector('[data-testid="library-group-unlinked"]'),
+    ).toBeNull();
+    expect(
+      (fixture.componentInstance as any)
+        .sortOptionsForViewport()
+        .map((option: { value: string; label: string }) => option.label),
+    ).toEqual(['Release Date', 'Recently Updated', 'Recently Added', 'Title']);
+  });
+
+  it('keeps a secondary-catalog scene unlinked and attributes only its explicit source', async () => {
+    const { fixture } = await renderPage({
+      feedResponse: buildFeedResponse([
+        buildScene({
+          id: '413',
+          activeCatalogSceneId: null,
+          sources: ['STASH', 'TPDB'],
+          viewUrl: 'http://stash.local/scenes/413',
+        }),
+      ]),
+    });
+
+    const unlinkedGroup = fixture.nativeElement.querySelector(
+      '[data-testid="library-group-unlinked"]',
+    ) as HTMLElement | null;
+    expect(unlinkedGroup?.textContent).toContain('No StashDB link');
+    expect(unlinkedGroup?.textContent).toContain('Sources: ThePornDB');
+    expect(unlinkedGroup?.querySelector('.media-link-stretch')?.getAttribute('href')).toBe(
+      'http://stash.local/scenes/413',
+    );
+    expect(unlinkedGroup?.innerHTML).not.toContain('/scene/413');
+  });
+
+  it('partitions newly loaded pages into their groups without duplicates and keeps per-group order', async () => {
+    const requests: number[] = [];
+    const pageRequests: Subject<LibraryScenesFeedResponse>[] = [];
+    const { fixture, libraryService } = await renderPage({
+      getScenesFeed: (page) => {
+        requests.push(page);
+        if (page === 1) {
+          return of(
+            buildFeedResponse(
+              [
+                buildScene({ id: '411', activeCatalogSceneId: 'stash-411' }),
+                buildScene({ id: '412', activeCatalogSceneId: null }),
+              ],
+              { page: 1, hasMore: true },
+            ),
+          );
+        }
+
+        const request = new Subject<LibraryScenesFeedResponse>();
+        pageRequests.push(request);
+        return request;
+      },
+    });
+    const component = fixture.componentInstance as any;
+
+    observerCallback?.(
+      [{ isIntersecting: true } as IntersectionObserverEntry],
+      {} as IntersectionObserver,
+    );
+    expect(requests).toEqual([1, 2]);
+
+    pageRequests[0].next(
+      buildFeedResponse(
+        [
+          buildScene({ id: '413', activeCatalogSceneId: 'stash-413' }),
+          buildScene({ id: '412', activeCatalogSceneId: null }),
+          buildScene({ id: '414', activeCatalogSceneId: null }),
+        ],
+        { page: 2, hasMore: false },
+      ),
+    );
+    pageRequests[0].complete();
+    fixture.detectChanges();
+
+    expect(
+      component.resultGroups().map((group: { id: string; items: LibrarySceneItem[] }) => ({
+        id: group.id,
+        ids: group.items.map((item) => item.id),
+      })),
+    ).toEqual([
+      { id: 'linked', ids: ['411', '413'] },
+      { id: 'unlinked', ids: ['412', '414'] },
+    ]);
+    expect(
+      fixture.nativeElement.querySelectorAll('[data-testid="library-group-linked"] app-scene-card'),
+    ).toHaveLength(2);
+    expect(
+      fixture.nativeElement.querySelectorAll(
+        '[data-testid="library-group-unlinked"] app-scene-card',
+      ),
+    ).toHaveLength(2);
+    expect(libraryService.getScenesFeed).toHaveBeenCalledTimes(2);
+  });
+
+  it('collapses secondary filters on compact viewports while keeping filter recovery visible', async () => {
+    vi.stubGlobal(
+      'matchMedia',
+      vi.fn((query: string) => ({
+        matches: true,
+        media: query,
+        onchange: null,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+        dispatchEvent: vi.fn(),
+      })),
+    );
+    const { fixture } = await renderPage({
+      initialQueryParams: { query: 'archive', studios: 'studio-1', studioNames: 'Archive' },
+    });
+
+    const toggle = fixture.nativeElement.querySelector(
+      '.filters-toggle',
+    ) as HTMLButtonElement | null;
+    const secondary = fixture.nativeElement.querySelector(
+      '#library-secondary-filters',
+    ) as HTMLElement | null;
+    const resetButton = fixture.nativeElement.querySelector(
+      '.controls-header .reset-filters-button',
+    ) as HTMLButtonElement | null;
+
+    expect(toggle).toBeTruthy();
+    expect(toggle?.getAttribute('aria-expanded')).toBe('false');
+    expect(toggle?.getAttribute('aria-controls')).toBe('library-secondary-filters');
+    expect(toggle?.textContent).toContain('Filters');
+    expect(toggle?.textContent).toContain('(1)');
+    expect(secondary?.hasAttribute('hidden')).toBe(true);
+    expect(fixture.nativeElement.querySelectorAll('p-multiselect')).toHaveLength(2);
+    expect(resetButton?.disabled).toBe(false);
+    expect(
+      fixture.nativeElement.querySelector('[data-testid="library-active-filters"]')?.textContent,
+    ).toContain('Query: archive');
+
+    toggle?.click();
+    fixture.detectChanges();
+
+    expect(secondary?.hasAttribute('hidden')).toBe(false);
+    expect(toggle?.getAttribute('aria-expanded')).toBe('true');
+    expect(
+      (fixture.componentInstance as any)
+        .sortOptionsForViewport()
+        .map((option: { value: string; label: string }) => option.label),
+    ).toEqual(['Release', 'Updated', 'Added', 'Title']);
+  });
+
+  it('bounds the body-appended studio and tag overlays and wraps extreme option labels', async () => {
+    vi.stubGlobal('matchMedia', vi.fn().mockReturnValue({ matches: false }));
+    const { fixture } = await renderPage();
+    const component = fixture.componentInstance as any;
+    const longStudio = `Network: ${'LongUnbrokenStudioName'.repeat(12)}`;
+    component.studioSelectOptions.set([{ label: longStudio, value: 'network:studio-archive' }]);
+    fixture.detectChanges();
+
+    const studioPicker = fixture.debugElement
+      .query(By.css('p-multiselect:has(#library-studios)'))
+      .injector.get(MultiSelect);
+    const tagPicker = fixture.debugElement
+      .query(By.css('p-multiselect:has(#library-tags)'))
+      .injector.get(MultiSelect);
+
+    expect(studioPicker.panelStyle).toEqual({
+      width: '22rem',
+      maxWidth: 'calc(100vw - 2rem)',
+    });
+    expect(tagPicker.panelStyle).toEqual(studioPicker.panelStyle);
+    expect(studioPicker.panelStyleClass).toContain('library-overlay-panel');
+    expect(tagPicker.panelStyleClass).toContain('library-overlay-panel');
+
+    const trigger = fixture.nativeElement.querySelector(
+      '#library-studios',
+    ) as HTMLInputElement | null;
+    const panelShown = firstValueFrom(studioPicker.onPanelShow);
+    trigger?.closest<HTMLElement>('p-multiselect')?.click();
+    fixture.detectChanges();
+    await panelShown;
+    await fixture.whenStable();
+
+    const panel = document.querySelector<HTMLElement>(
+      '.p-multiselect-overlay.library-overlay-panel',
+    );
+    expect(panel).toBeTruthy();
+    expect(panel?.style.width).toBe('22rem');
+    expect(panel?.style.maxWidth).toBe('calc(100vw - 2rem)');
+    expect(panel?.querySelector('.library-overlay-option')?.textContent?.trim()).toBe(longStudio);
+
+    studioPicker.hide(true);
+    fixture.detectChanges();
+  });
+
+  it('shows a blocking loading state until the first page resolves', async () => {
+    const firstPage = new Subject<LibraryScenesFeedResponse>();
+    const { fixture } = await renderPage({
+      getScenesFeed: () => firstPage,
+    });
+
+    expect(
+      fixture.nativeElement.querySelector('[data-testid="library-loading-state"]'),
+    ).toBeTruthy();
+    expect(fixture.nativeElement.querySelector('[data-testid="library-group-linked"]')).toBeNull();
+
+    firstPage.next(buildFeedResponse());
+    firstPage.complete();
+    fixture.detectChanges();
+
+    expect(fixture.nativeElement.querySelector('[data-testid="library-loading-state"]')).toBeNull();
+    expect(
+      fixture.nativeElement.querySelector('[data-testid="library-group-linked"]'),
+    ).toBeTruthy();
+  });
+
+  it('shows the error state and recovers the feed on Retry', async () => {
+    let attempt = 0;
+    const { fixture } = await renderPage({
+      getScenesFeed: () => {
+        attempt += 1;
+        return attempt === 1
+          ? throwError(
+              () =>
+                new HttpErrorResponse({
+                  status: 500,
+                  statusText: 'Server Error',
+                  error: { message: 'Library indexing is unavailable.' },
+                }),
+            )
+          : of(buildFeedResponse());
+      },
+    });
+
+    const errorState = fixture.nativeElement.querySelector(
+      '[data-testid="library-error-state"]',
+    ) as HTMLElement | null;
+    expect(errorState?.getAttribute('role')).toBe('alert');
+    expect(errorState?.textContent).toContain('Library indexing is unavailable.');
+
+    const retry = errorState?.querySelector('button') as HTMLButtonElement;
+    expect(retry.textContent).toContain('Retry');
+    retry.click();
+    fixture.detectChanges();
+    await fixture.whenStable();
+    fixture.detectChanges();
+
+    expect(attempt).toBe(2);
+    expect(fixture.nativeElement.querySelector('[data-testid="library-error-state"]')).toBeNull();
+    expect(
+      fixture.nativeElement.querySelector('[data-testid="library-group-linked"]'),
+    ).toBeTruthy();
   });
 });

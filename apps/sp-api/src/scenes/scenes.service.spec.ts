@@ -3,7 +3,10 @@ import { IntegrationsService } from '../integrations/integrations.service';
 import { LibrarySceneQueryService } from '../library/library-scene-query.service';
 import { CatalogProviderService } from '../providers/catalog/catalog-provider.service';
 import { PrismaService } from '../prisma/prisma.service';
-import { StashAdapter } from '../providers/stash/stash.adapter';
+import {
+  StashAdapter,
+  StashAvailabilityIncompleteException,
+} from '../providers/stash/stash.adapter';
 import {
   StashdbAdapter,
   StashdbSceneDetails,
@@ -23,6 +26,7 @@ describe('ScenesService', () => {
     getCatalogProviderByKey: jest.fn(),
   } as unknown as CatalogProviderService;
   const studioNetworkFavorite = { findMany: jest.fn(), findUnique: jest.fn() };
+  const sceneIndex = { findUnique: jest.fn() };
 
   const stashdbAdapter = {
     getSceneById: jest.fn(),
@@ -89,6 +93,7 @@ describe('ScenesService', () => {
     jest.clearAllMocks();
     studioNetworkFavorite.findMany.mockResolvedValue([]);
     studioNetworkFavorite.findUnique.mockResolvedValue(null);
+    sceneIndex.findUnique.mockResolvedValue(null);
     service = new ScenesService(
       integrationsService,
       catalogProviderService,
@@ -96,7 +101,7 @@ describe('ScenesService', () => {
       sceneStatusService,
       stashAdapter,
       whisparrAdapter,
-      { studioNetworkFavorite } as unknown as PrismaService,
+      { studioNetworkFavorite, sceneIndex } as unknown as PrismaService,
     );
 
     integrationsService.findOne = jest
@@ -206,6 +211,98 @@ describe('ScenesService', () => {
         providerKey: 'STASHDB',
       },
     );
+  });
+
+  it('exposes only the public copy contract for a rich SOURCE_IDENTITY fallback match', async () => {
+    const internalPath = '/srv/stash/media/internal/scene-3027.mp4';
+    const richCopies = [
+      {
+        id: '3027',
+        width: 3840,
+        height: 2160,
+        viewUrl: 'http://stash.local/scene/3027',
+        label: '2160p',
+        evidence: 'SOURCE_IDENTITY' as const,
+        sourceIdentity: {
+          url: 'https://stashdb.fixture/scenes/internal-1',
+          studioId: 'internal-studio-1',
+          duration: 3600,
+          title: 'Internal title',
+          catalogIds: ['internal-catalog-1'],
+          files: [{ path: internalPath, size: 987654321 }],
+        },
+        futureInternalField: { owner: 'internal-only' },
+      },
+      {
+        id: '3030',
+        width: 1920,
+        height: 1080,
+        viewUrl: 'http://stash.local/scene/3030',
+        label: '1080p',
+        evidence: 'SOURCE_IDENTITY' as const,
+        sourceIdentity: {
+          url: 'https://stashdb.fixture/scenes/internal-2',
+          studioId: 'internal-studio-1',
+          duration: 3600,
+          title: null,
+          catalogIds: [],
+          files: [{ path: '/srv/stash/media/internal/scene-3030.mp4', size: null }],
+        },
+      },
+    ];
+    stashAdapter.findScenesByStashId = jest
+      .fn()
+      .mockResolvedValue(richCopies);
+
+    const details = await service.getSceneById('stashdb-scene-1');
+    const serialized = JSON.parse(JSON.stringify(details)) as {
+      stash: {
+        exists: boolean;
+        hasMultipleCopies: boolean;
+        copies: Array<Record<string, unknown>>;
+      };
+      stashCheck: { state: string };
+    };
+
+    expect(serialized.stash).toEqual({
+      exists: true,
+      hasMultipleCopies: true,
+      copies: [
+        {
+          id: '3027',
+          viewUrl: 'http://stash.local/scene/3027',
+          width: 3840,
+          height: 2160,
+          label: '2160p',
+        },
+        {
+          id: '3030',
+          viewUrl: 'http://stash.local/scene/3030',
+          width: 1920,
+          height: 1080,
+          label: '1080p',
+        },
+      ],
+    });
+    for (const copy of serialized.stash.copies) {
+      expect(Object.keys(copy).sort()).toEqual([
+        'height',
+        'id',
+        'label',
+        'viewUrl',
+        'width',
+      ]);
+    }
+    expect(serialized.stashCheck.state).toBe('AVAILABLE');
+    expect(JSON.stringify(details)).not.toContain(internalPath);
+    expect(JSON.stringify(details)).not.toContain('futureInternalField');
+    expect(JSON.stringify(details)).not.toContain('sourceIdentity');
+    // The adapter-owned match objects keep their internal evidence intact.
+    expect(richCopies[0]).toMatchObject({
+      evidence: 'SOURCE_IDENTITY',
+      futureInternalField: { owner: 'internal-only' },
+    });
+    expect(richCopies[0].sourceIdentity.files[0].path).toBe(internalPath);
   });
 
   it('defaults to TRENDING sort for scenes feed and returns statuses', async () => {
@@ -608,8 +705,131 @@ describe('ScenesService', () => {
     ).resolves.toMatchObject({
       id: 'stashdb-scene-1',
       stash: null,
+      stashCheck: {
+        state: 'UNAVAILABLE',
+        lastVerifiedAt: null,
+        lastVerifiedAvailable: null,
+      },
       whisparr: null,
     });
+  });
+
+  it('labels malformed Stash data as INCOMPLETE and preserves the last verified match', async () => {
+    const lastVerifiedAt = new Date('2026-12-12T10:00:00.000Z');
+    sceneIndex.findUnique.mockResolvedValue({
+      stashAvailable: true,
+      stashLastSyncedAt: lastVerifiedAt,
+    });
+    stashAdapter.findScenesByStashId = jest
+      .fn()
+      .mockRejectedValue(new StashAvailabilityIncompleteException());
+
+    await expect(
+      service.getSceneById('stashdb-scene-1'),
+    ).resolves.toMatchObject({
+      id: 'stashdb-scene-1',
+      stash: null,
+      stashCheck: {
+        state: 'INCOMPLETE',
+        lastVerifiedAt: lastVerifiedAt.toISOString(),
+        lastVerifiedAvailable: true,
+      },
+    });
+  });
+
+  it('lets a live Stash match win over a conflicting negative cache entry', async () => {
+    sceneIndex.findUnique.mockResolvedValue({
+      stashAvailable: false,
+      stashLastSyncedAt: new Date('2026-12-12T10:00:00.000Z'),
+    });
+    stashAdapter.findScenesByStashId = jest.fn().mockResolvedValue([
+      {
+        id: '3027',
+        width: 3840,
+        height: 2160,
+        viewUrl: 'http://stash.local/scene/3027',
+        label: '2160p',
+      },
+    ]);
+
+    await expect(
+      service.getSceneById('stashdb-scene-1'),
+    ).resolves.toMatchObject({
+      stash: {
+        exists: true,
+        copies: [{ id: '3027' }],
+      },
+      stashCheck: {
+        state: 'AVAILABLE',
+        lastVerifiedAt: null,
+        lastVerifiedAvailable: true,
+      },
+    });
+  });
+
+  it('keeps a complete zero as NOT_FOUND while exposing the last verified match', async () => {
+    const lastVerifiedAt = new Date('2026-12-12T10:00:00.000Z');
+    sceneIndex.findUnique.mockResolvedValue({
+      stashAvailable: true,
+      stashLastSyncedAt: lastVerifiedAt,
+    });
+    stashAdapter.findScenesByStashId = jest.fn().mockResolvedValue([]);
+
+    await expect(
+      service.getSceneById('stashdb-scene-1'),
+    ).resolves.toMatchObject({
+      stash: {
+        exists: false,
+        hasMultipleCopies: false,
+        copies: [],
+      },
+      stashCheck: {
+        state: 'NOT_FOUND',
+        lastVerifiedAt: lastVerifiedAt.toISOString(),
+        lastVerifiedAvailable: true,
+      },
+    });
+  });
+
+  it('does not use another provider scene-index row as detail evidence', async () => {
+    catalogProviderService.getConfiguredCatalogProvider = jest
+      .fn()
+      .mockResolvedValue({
+        integrationType: 'STASHDB',
+        providerKey: 'STASHDB',
+        label: 'StashDB',
+        baseUrl: 'http://stashdb.local',
+        apiKey: 'stashdb-key',
+      });
+    catalogProviderService.getCatalogProviderByKey = jest
+      .fn()
+      .mockResolvedValue({
+        integrationType: 'FANSDB',
+        providerKey: 'FANSDB',
+        label: 'FansDB',
+        baseUrl: 'http://fansdb.local/graphql',
+        apiKey: 'fansdb-key',
+      });
+    sceneIndex.findUnique.mockResolvedValue({
+      stashAvailable: true,
+      stashLastSyncedAt: new Date('2026-12-12T10:00:00.000Z'),
+    });
+    stashAdapter.findScenesByStashId = jest
+      .fn()
+      .mockRejectedValue(new StashAvailabilityIncompleteException());
+
+    await expect(
+      service.getSceneById('fansdb:stashdb-scene-1'),
+    ).resolves.toMatchObject({
+      source: 'FANSDB',
+      stash: null,
+      stashCheck: {
+        state: 'INCOMPLETE',
+        lastVerifiedAt: null,
+        lastVerifiedAvailable: null,
+      },
+    });
+    expect(sceneIndex.findUnique).not.toHaveBeenCalled();
   });
 
   it('enriches scene details with whisparr view link when scene exists in whisparr', async () => {

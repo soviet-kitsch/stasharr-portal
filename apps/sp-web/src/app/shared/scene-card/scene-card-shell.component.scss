@@ -159,17 +159,7 @@
   height: var(--scene-card-text-badge-height);
   padding: var(--scene-card-text-badge-padding);
   border-radius: var(--scene-card-text-badge-radius);
-  background:
-    linear-gradient(
-      180deg,
-      color-mix(in srgb, var(--surface-elevated) 92%, var(--surface-1)),
-      color-mix(in srgb, var(--surface-2) 85%, transparent)
-    ),
-    color-mix(
-      in srgb,
-      var(--scene-card-glass-background, var(--media-surface-glass-background)) 58%,
-      transparent
-    );
+  background: var(--surface-elevated);
   color: var(--text-primary);
   font-size: var(--scene-card-text-badge-font-size);
   font-weight: var(--scene-card-text-badge-font-weight);
@@ -179,7 +169,7 @@
   overflow: hidden;
   text-overflow: ellipsis;
   letter-spacing: 0.01em;
-  text-shadow: 0 1px 0 color-mix(in srgb, var(--surface-1) 35%, transparent);
+  text-shadow: none;
 }
 
 .media-bottom {

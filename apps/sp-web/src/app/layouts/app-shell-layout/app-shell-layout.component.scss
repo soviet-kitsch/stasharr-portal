@@ -99,6 +99,7 @@
 .mobile-logout-btn {
   @include baseline-button.appearance;
   width: 100%;
+  min-height: 44px;
 }
 
 .nav-item,
@@ -155,12 +156,9 @@
   background: var(--warning-color, #b7791f);
 }
 
-.settings-nav-item.has-alert .icon::after {
-  box-shadow: 0 0 0 2px var(--surface-1);
-}
-
+.settings-nav-item.has-alert .icon::after,
 .mobile-more-item.has-alert .icon::after {
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--surface-1) 96%, transparent);
+  box-shadow: 0 0 0 2px var(--surface-1);
 }
 
 .icon i {
@@ -195,13 +193,17 @@
 .nav-item:focus-visible,
 .mobile-more-item:focus-visible,
 .mobile-nav-item:focus-visible,
-.mobile-more-backdrop:focus-visible {
+.collapse-btn:focus-visible,
+.logout-btn:focus-visible,
+.mobile-logout-btn:focus-visible {
   outline: 2px solid var(--focus-ring);
   outline-offset: 2px;
 }
 
 .content {
   min-width: 0;
+  // Reserve the display controls' row without shifting the sticky sidebar.
+  padding-top: 48px;
   display: grid;
   align-content: start;
 }
@@ -211,13 +213,13 @@
 }
 
 .content-status-strip {
-  padding: 0.85rem 1rem 0;
+  padding: 0.5rem 1rem 0;
 }
 
 .degraded-banner {
   border: 1px solid color-mix(in srgb, var(--warning-color, #b7791f) 50%, var(--border-strong));
   border-radius: 14px;
-  padding: 0.8rem 0.95rem;
+  padding: 0.55rem 0.85rem;
   background:
     radial-gradient(circle at top right, rgba(215, 153, 33, 0.16), transparent 40%),
     linear-gradient(
@@ -252,8 +254,8 @@
 
 .degraded-message {
   color: var(--text-primary);
-  font-size: 0.98rem;
-  line-height: 1.4;
+  font-size: 0.94rem;
+  line-height: 1.35;
 }
 
 .degraded-action {
@@ -284,6 +286,8 @@
   left: 0.8rem;
   right: 0.8rem;
   bottom: calc(var(--shell-mobile-nav-offset) + 0.7rem);
+  max-block-size: min(70dvh, 34rem);
+  overflow-y: auto;
   display: grid;
   gap: 0.85rem;
   padding: 1rem;
@@ -311,6 +315,7 @@
   color: var(--text-muted);
   font-size: 0.94rem;
   line-height: 1.35;
+  overflow-wrap: anywhere;
 }
 
 .mobile-more-nav {
@@ -432,7 +437,7 @@
   }
 
   .content-status-strip {
-    padding: 0.75rem 0.75rem 0;
+    padding: 0.4rem 0.75rem 0;
   }
 
   .degraded-banner {

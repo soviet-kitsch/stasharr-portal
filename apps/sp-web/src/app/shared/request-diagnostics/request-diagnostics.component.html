@@ -11,7 +11,7 @@
     [hideDelay]="0"
     appendTo="body"
     type="button"
-    (click)="show()"
+    (click)="show($any($event.currentTarget))"
   >
     @if (compact) {
       <i class="pi pi-info-circle" aria-hidden="true"></i>
@@ -25,15 +25,25 @@
   styleClass="app-review-dialog"
   [visible]="open()"
   (visibleChange)="visibility($event)"
+  (onShow)="prepareInspection()"
   [modal]="true"
   [closeOnEscape]="true"
+  [focusOnShow]="false"
+  [motionOptions]="reducedMotionOptions"
+  [maskMotionOptions]="reducedMotionOptions"
   [appendTo]="'body'"
   [style]="{ width: '48rem', maxWidth: '96vw' }"
 >
   <div class="diagnostics-body">
-    <h3>{{ sceneTitle }}</h3>
+    <h3 #dialogHeading tabindex="-1">{{ sceneTitle || 'Request history' }}</h3>
     @if (message()) {
       <p role="status">{{ message() }}</p>
+    }
+    @if (inspectionOnly) {
+      <p class="diagnostic-limits">
+        Read-only inspection. Diagnostic searches are limited to 10 per hour and one per scene every
+        60 seconds, and each search uses indexer quota. This view runs nothing.
+      </p>
     }
     @if (data(); as value) {
       <section class="request-summary" aria-label="Current request status">
@@ -53,17 +63,21 @@
                 : 'not yet confirmed'
             }}</small
           >
-          <button
-            class="app-baseline-button small"
-            [disabled]="busy() || recoveryBusy()"
-            (click)="refresh()"
-          >
-            Refresh status
-          </button>
+          @if (!inspectionOnly) {
+            <button
+              class="app-baseline-button small"
+              [disabled]="busy() || recoveryBusy()"
+              (click)="refresh()"
+            >
+              Refresh status
+            </button>
+          }
         </div>
       </section>
     } @else if (busy()) {
       <p role="status">Loading request details…</p>
+    } @else if (inspectionOnly) {
+      <p class="muted">Open Item History again to retry.</p>
     } @else {
       <button class="app-baseline-button small" (click)="load()">Retry details</button>
     }
@@ -72,25 +86,33 @@
       @if (value.activeActionId) {
         <section class="recovery-notice" aria-label="Unconfirmed request action">
           <p>An action is running or its outcome needs checking.</p>
-          <button
-            class="app-baseline-button"
-            [disabled]="recoveryBusy() || busy()"
-            (click)="recoverRequest('outcome')"
-          >
-            Check outcome
-          </button>
+          @if (inspectionOnly) {
+            <p class="muted">Open Request details from the row menu to check or recover it.</p>
+          } @else {
+            <button
+              class="app-baseline-button"
+              [disabled]="recoveryBusy() || busy()"
+              (click)="recoverRequest('outcome')"
+            >
+              Check outcome
+            </button>
+          }
         </section>
       }
       @if (value.dismissed) {
         <section class="recovery-notice" aria-label="Removed request">
           <p>This request was removed from Portal.</p>
-          <button
-            class="app-baseline-button"
-            [disabled]="recoveryBusy() || busy()"
-            (click)="recoverRequest('restore')"
-          >
-            Restore request
-          </button>
+          @if (inspectionOnly) {
+            <p class="muted">Open Request details from the row menu to restore it.</p>
+          } @else {
+            <button
+              class="app-baseline-button"
+              [disabled]="recoveryBusy() || busy()"
+              (click)="recoverRequest('restore')"
+            >
+              Restore request
+            </button>
+          }
         </section>
       }
     }
@@ -103,24 +125,28 @@
               : 'Diagnostic results were saved, but their request action still needs confirmation.'
           }}
         </p>
-        <button
-          class="app-baseline-button"
-          [disabled]="busy() || recoveryBusy()"
-          (click)="closeInterrupted(attempt.id)"
-        >
-          {{
-            attempt.state === 'UNCERTAIN'
-              ? 'Close interrupted diagnostic'
-              : 'Confirm recorded diagnostic outcome'
-          }}
-        </button>
+        @if (inspectionOnly) {
+          <p class="muted">Open Request details from the row menu to confirm it.</p>
+        } @else {
+          <button
+            class="app-baseline-button"
+            [disabled]="busy() || recoveryBusy()"
+            (click)="closeInterrupted(attempt.id)"
+          >
+            {{
+              attempt.state === 'UNCERTAIN'
+                ? 'Close interrupted diagnostic'
+                : 'Confirm recorded diagnostic outcome'
+            }}
+          </button>
+        }
       </section>
     }
 
     <section class="request-activity" aria-label="Request activity">
       <div class="section-heading">
         <h4>{{ allActivity() ? 'Request activity' : 'Recent activity' }}</h4>
-        @if (activity().length > 5 || allActivity()) {
+        @if (activity().length > 5 || data()?.hasMoreEvents || allActivity()) {
           <button class="app-baseline-button small" (click)="allActivity.set(!allActivity())">
             {{ allActivity() ? 'Show recent activity' : 'Show all activity' }}
           </button>
@@ -129,13 +155,15 @@
       @if (historyError()) {
         <p role="status">
           {{ historyError() }}
-          <button
-            class="app-baseline-button small"
-            [disabled]="historyLoading()"
-            (click)="loadHistory()"
-          >
-            Retry history
-          </button>
+          @if (!inspectionOnly) {
+            <button
+              class="app-baseline-button small"
+              [disabled]="historyLoading()"
+              (click)="loadHistory()"
+            >
+              Retry history
+            </button>
+          }
         </p>
       }
       <ol [class.expanded]="allActivity()">
@@ -150,19 +178,24 @@
             >
           </li>
         } @empty {
-          <li class="muted">
-            {{ historyLoading() || busy() ? 'Loading activity…' : 'No recorded activity yet.' }}
-          </li>
+          @if (historyLoading() || (busy() && !data())) {
+            <li class="muted">Loading activity…</li>
+          } @else if (!historyError() && data()) {
+            <li class="muted">No recorded activity yet.</li>
+          }
         }
       </ol>
-      @if (allActivity() && data()?.hasMoreEvents) {
-        <button
-          class="app-baseline-button"
-          [disabled]="busy() || recoveryBusy()"
-          (click)="more('events')"
-        >
-          Older events
-        </button>
+      @if (data()?.hasMoreEvents) {
+        <p class="muted">More recorded events are available.</p>
+        @if (allActivity() && data()?.nextEventCursor) {
+          <button
+            class="app-baseline-button"
+            [disabled]="busy() || recoveryBusy()"
+            (click)="more('events')"
+          >
+            Older events
+          </button>
+        }
       }
     </section>
 
@@ -174,84 +207,139 @@
       >
         <summary>
           Search decisions
-          <span class="muted">{{
-            value.attempts.length ? outcome(value.attempts[0]) : 'No retained results'
-          }}</span>
+          @if (!searchExpanded()) {
+            <span class="muted">{{
+              value.attempts.length ? resultCount(value.attempts[0]) : 'No recorded history'
+            }}</span>
+          }
         </summary>
         @if (searchExpanded()) {
-          <p class="muted">
-            A diagnostic checks current releases without downloading. It uses indexer quota.
-          </p>
-          <div class="app-action-row">
-            <button
-              class="app-baseline-button"
-              [disabled]="busy() || running() || recoveryBusy()"
-              (click)="runSearch()"
-            >
-              Run diagnostic search
-            </button>
-            <app-hydra-search [inline]="true" [sceneId]="sceneId" [sceneTitle]="sceneTitle" />
-            @if (value.whisparrUrl; as url) {
-              <a class="app-baseline-button" [href]="url" target="_blank" rel="noopener noreferrer"
-                >Open in Whisparr</a
+          @if (value.sync?.incomplete || value.sync?.error) {
+            <p class="muted" role="status">
+              {{
+                value.sync?.incomplete
+                  ? 'Native history sync is incomplete. Saved history may be stale.'
+                  : 'Native history could not be refreshed. Saved history may be stale.'
+              }}
+              @if (value.sync?.retryAt; as retryAt) {
+                Next retry no earlier than
+                <time [attr.datetime]="retryAt">{{ retryAt | date: 'short' }}</time
+                >.
+              }
+            </p>
+          }
+          @if (!inspectionOnly) {
+            <p class="muted">
+              A diagnostic checks current releases without downloading. It uses indexer quota.
+            </p>
+            <div class="app-action-row">
+              <button
+                class="app-baseline-button"
+                [disabled]="busy() || running() || recoveryBusy()"
+                (click)="runSearch()"
               >
-            }
-          </div>
+                Run diagnostic search
+              </button>
+              <app-hydra-search [inline]="true" [sceneId]="sceneId" [sceneTitle]="sceneTitle" />
+              @if (value.whisparrUrl; as url) {
+                <a
+                  class="app-baseline-button"
+                  [href]="url"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  >Open in Whisparr</a
+                >
+              }
+            </div>
+          }
           @for (attempt of value.attempts; track attempt.id; let first = $first) {
             <details class="attempt" [open]="first">
               <summary>
-                {{ attempt.mode === 'DIAGNOSTIC' ? 'Diagnostic search' : 'Whisparr search' }} ·
-                {{ outcome(attempt)
-                }}<small class="muted"
-                  >{{ attempt.createdAt | date: 'short' }} · {{ attemptState(attempt.state)
-                  }}{{ attempt.currentIntegration ? '' : ' · Previous integration' }}</small
-                >
+                @let showCountsWithType =
+                  attempt.mode === 'DIAGNOSTIC' && (attempt.candidateCount ?? 0) > 0;
+                {{ attemptType(attempt.mode)
+                }}{{ showCountsWithType ? ' · ' + resultCount(attempt) : '' }}
+                <span class="attempt-state">
+                  {{ attemptState(attempt.state)
+                  }}{{ showCountsWithType ? '' : ' · ' + resultCount(attempt) }}
+                </span>
+                <small class="muted">
+                  <time [attr.datetime]="attempt.createdAt">{{
+                    attempt.createdAt | date: 'short'
+                  }}</time>
+                  @if (!attempt.currentIntegration) {
+                    · Previous integration
+                  }
+                </small>
               </summary>
+              @if (
+                attempt.mode === 'DIAGNOSTIC' &&
+                attempt.candidates &&
+                attempt.candidates.length < (attempt.candidateCount ?? 0)
+              ) {
+                <p class="muted">
+                  Showing {{ attempt.candidates.length }} of {{ attempt.candidateCount }} evaluated
+                  candidate decisions.
+                </p>
+              }
               @for (candidate of attempt.candidates ?? []; track candidate.rank) {
+                @let reasons = rejectionReasons(candidate);
                 <details class="candidate">
                   <summary>
                     <strong>#{{ candidate.rank }} {{ candidate.title }}</strong>
-                    <p>
+                    <span class="candidate-verdict">
                       {{
-                        candidate.rejections[0] ||
-                          (candidate.approved
+                        reasons.length
+                          ? 'Rejected: ' + reasons[0]
+                          : candidate.approved
                             ? 'Accepted by evaluation; no download submitted.'
-                            : 'No rejection explanation supplied.')
+                            : 'No rejection explanation supplied.'
                       }}
-                    </p>
+                    </span>
                   </summary>
                   <p>
                     {{ candidate.indexer }} · {{ candidate.quality || 'Quality unknown' }} ·
                     {{ bytes(candidate.size) }} · Seeders: {{ candidate.seeders ?? 'Unknown' }}
                   </p>
-                  @if (candidate.mappedMovieId && candidate.mappedMovieId !== attempt.movieId) {
-                    <p><strong>Mapped to a different Whisparr scene</strong></p>
-                  } @else if (!candidate.mappedMovieId) {
-                    <p>Scene identity not confirmed by Whisparr.</p>
+                  @if (!candidate.mappedMovieId) {
+                    @let note = 'Scene identity not confirmed by Whisparr.';
+                    @if (!reasons.includes(note)) {
+                      <p>{{ note }}</p>
+                    }
+                  } @else if (candidate.mappedMovieId !== attempt.movieId) {
+                    @let note = 'Mapped to a different Whisparr scene';
+                    @if (!reasons.includes(note)) {
+                      <p>
+                        <strong>{{ note }}</strong>
+                      </p>
+                    }
                   } @else if (candidate.rank === topRank(attempt)) {
                     <p>Top returned candidate for this scene</p>
                   }
-                  @for (reason of candidate.rejections; track $index) {
+                  @for (reason of reasons.slice(1); track reason) {
                     <p>Rejected: {{ reason }}</p>
                   }
                 </details>
               } @empty {
-                <p class="muted">
-                  No retained candidate decisions. This does not prove no search occurred.
-                </p>
+                <p class="muted">No retained candidate decisions.</p>
               }
             </details>
           } @empty {
-            <p class="muted">No retained search history. This does not mean no search occurred.</p>
+            <p class="muted">
+              No recorded history. Searches may have occurred outside saved coverage.
+            </p>
           }
           @if (value.hasMoreAttempts) {
-            <button
-              class="app-baseline-button"
-              [disabled]="busy() || recoveryBusy()"
-              (click)="more('attempts')"
-            >
-              Older search attempts
-            </button>
+            <p class="muted">Showing part of the recorded search history.</p>
+            @if (value.nextAttemptCursor) {
+              <button
+                class="app-baseline-button"
+                [disabled]="busy() || recoveryBusy()"
+                (click)="more('attempts')"
+              >
+                Older search attempts
+              </button>
+            }
           }
         }
       </details>

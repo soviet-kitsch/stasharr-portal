@@ -2,6 +2,7 @@
   #toolbar
   class="responsive-actions"
   [class.compact]="compactView()"
+  [class.pinned]="pinnedActions().length > 0"
   role="group"
   aria-label="Item actions"
 >
@@ -10,7 +11,7 @@
     @if (action.href) {
       <a
         class="app-baseline-button small"
-        [class.app-icon-button]="compactView()"
+        [class.app-icon-button]="compactView() && !isPinned(action.key)"
         [href]="action.disabled ? null : action.href"
         target="_blank"
         rel="noopener noreferrer"
@@ -18,7 +19,7 @@
         [attr.aria-disabled]="action.disabled || null"
         [attr.tabindex]="action.disabled ? -1 : null"
         [pTooltip]="action.label"
-        [tooltipDisabled]="!compactView()"
+        [tooltipDisabled]="!compactView() || isPinned(action.key)"
         tooltipEvent="both"
         tooltipPosition="top"
         [showDelay]="0"
@@ -27,19 +28,19 @@
         (click)="activate(action, $event)"
       >
         <i [class]="action.icon" aria-hidden="true"></i>
-        @if (!compactView()) {
+        @if (!compactView() || isPinned(action.key)) {
           {{ action.label }}
         }
       </a>
     } @else {
       <button
         class="app-baseline-button small"
-        [class.app-icon-button]="compactView()"
+        [class.app-icon-button]="compactView() && !isPinned(action.key)"
         type="button"
         [disabled]="action.disabled"
         [attr.aria-label]="action.label"
         [pTooltip]="action.label"
-        [tooltipDisabled]="!compactView()"
+        [tooltipDisabled]="!compactView() || isPinned(action.key)"
         tooltipEvent="both"
         tooltipPosition="top"
         [showDelay]="0"
@@ -48,7 +49,7 @@
         (click)="activate(action, $event)"
       >
         <i [class]="action.icon" aria-hidden="true"></i>
-        @if (!compactView()) {
+        @if (!compactView() || isPinned(action.key)) {
           {{ action.label }}
         }
       </button>

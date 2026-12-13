@@ -1,4 +1,4 @@
-import { TestBed } from '@angular/core/testing';
+import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { provideHttpClient } from '@angular/common/http';
 import { HttpTestingController, provideHttpClientTesting } from '@angular/common/http/testing';
 import { provideRouter } from '@angular/router';
@@ -32,6 +32,267 @@ describe('request diagnostics controls', () => {
     whisparrUrl: null,
     sync: null,
   };
+  const recordedAt = '2026-10-30T10:00:00Z';
+  const automatic = {
+    id: 'automatic',
+    movieId: 7,
+    mode: 'AUTOMATIC',
+    state: 'completed',
+    createdAt: recordedAt,
+    candidateCount: null,
+    rejectedCount: null,
+    currentIntegration: true,
+    candidates: null,
+  };
+
+  function openInspection() {
+    const fixture = TestBed.createComponent(RequestDiagnosticsComponent);
+    fixture.componentRef.setInput('sceneId', 'example');
+    fixture.componentRef.setInput('sceneTitle', 'Recorded scene');
+    fixture.componentRef.setInput('inspectionOnly', true);
+    fixture.detectChanges();
+    const trigger = fixture.nativeElement.querySelector('button') as HTMLButtonElement;
+    trigger.click();
+    fixture.detectChanges();
+    const dialog = document.querySelector<HTMLElement>('.app-review-dialog')!;
+    const diagnostics = http.expectOne({ method: 'GET', url: '/api/requests/example/diagnostics' });
+    const actions = http.expectOne({ method: 'GET', url: '/api/requests/example/history' });
+    return { fixture, trigger, dialog, diagnostics, actions };
+  }
+
+  function expandSearch(
+    fixture: ComponentFixture<RequestDiagnosticsComponent>,
+    dialog: HTMLElement,
+  ) {
+    const search = dialog.querySelector<HTMLDetailsElement>('details.detail-section')!;
+    expect(search.open).toBe(false);
+    search.open = true;
+    search.dispatchEvent(new Event('toggle'));
+    fixture.detectChanges();
+    return search;
+  }
+
+  it('renders independent automatic and diagnostic states and displays each candidate reason once', () => {
+    const { fixture, dialog, diagnostics, actions } = openInspection();
+    const reason = 'Release title did not match';
+    const otherReason = 'Required quality was missing';
+    diagnostics.flush({
+      ...details,
+      whisparrUrl: 'https://whisparr.test/movie/7',
+      attempts: [
+        automatic,
+        {
+          ...automatic,
+          id: 'diagnostic',
+          createdAt: '2026-10-30T09:00:00Z',
+          mode: 'DIAGNOSTIC',
+          state: 'COMPLETED',
+          candidateCount: 2,
+          rejectedCount: 2,
+          candidates: [1, 2].map((rank) => ({
+            rank,
+            title: 'Release ' + rank,
+            indexer: 'Mock indexer',
+            quality: 'Mock quality',
+            size: null,
+            seeders: null,
+            mappedMovieId: 7,
+            approved: false,
+            rejections: [reason, reason, otherReason, otherReason],
+          })),
+        },
+      ],
+    });
+    actions.flush({ ...history, activeActionId: 'pending', dismissed: true });
+    fixture.detectChanges();
+    const search = expandSearch(fixture, dialog);
+    const [automaticRow, diagnosticRow] = search.querySelectorAll<HTMLDetailsElement>('.attempt');
+    expect(automaticRow.textContent).toContain('Automatic Whisparr');
+    expect(automaticRow.textContent).toContain('Search completed · result count unavailable');
+    expect(automaticRow.textContent).not.toContain(reason);
+    expect(automaticRow.querySelector('time')?.dateTime).toBe(recordedAt);
+    expect(diagnosticRow.textContent).toContain('Diagnostic search · 2 evaluated · 2 rejected');
+    expect(diagnosticRow.textContent).toContain('Search completed');
+    diagnosticRow.open = true;
+    const candidates = diagnosticRow.querySelectorAll<HTMLDetailsElement>('.candidate');
+    expect(candidates).toHaveLength(2);
+    for (const candidate of candidates) {
+      candidate.open = true;
+      expect(candidate.textContent?.split(reason)).toHaveLength(2);
+      expect(candidate.textContent?.split(otherReason)).toHaveLength(2);
+    }
+    expect(dialog.querySelector('app-hydra-search, a[href], .app-action-row')).toBeNull();
+    expect(dialog.textContent).not.toMatch(
+      /Run diagnostic search|Refresh status|Check outcome|Restore request/,
+    );
+    http.expectNone(() => true);
+  });
+
+  it('explains an unmapped candidate once whether or not its saved reasons include the note', () => {
+    const { fixture, dialog, diagnostics, actions } = openInspection();
+    const note = 'Scene identity not confirmed by Whisparr.';
+    diagnostics.flush({
+      ...details,
+      attempts: [
+        {
+          ...automatic,
+          mode: 'DIAGNOSTIC',
+          candidateCount: 2,
+          rejectedCount: 2,
+          candidates: [1, 2].map((rank) => ({
+            rank,
+            title: 'Release ' + rank,
+            mappedMovieId: null,
+            approved: false,
+            size: null,
+            rejections: rank === 1 ? ['Quality mismatch', note] : ['Quality mismatch'],
+          })),
+        },
+      ],
+    });
+    actions.flush(history);
+    fixture.detectChanges();
+    const candidates = expandSearch(fixture, dialog).querySelectorAll('.candidate');
+    expect(candidates).toHaveLength(2);
+    for (const candidate of candidates) {
+      expect(candidate.textContent?.split(note)).toHaveLength(2);
+      expect(candidate.textContent).toContain('Quality mismatch');
+    }
+  });
+
+  it('distinguishes confirmed zero from failed, running and unknown attempts without deriving counts', () => {
+    const { fixture, dialog, diagnostics, actions } = openInspection();
+    diagnostics.flush({
+      ...details,
+      attempts: [
+        { ...automatic, id: 'zero', mode: 'DIAGNOSTIC', candidateCount: 0, rejectedCount: 0 },
+        { ...automatic, id: 'running', state: 'started' },
+        { ...automatic, id: 'failed', state: 'failed' },
+        { ...automatic, id: 'unknown', state: 'unexpected', candidates: [] },
+      ],
+    });
+    actions.flush(history);
+    fixture.detectChanges();
+    const text = expandSearch(fixture, dialog).textContent;
+    expect(text).toContain('Search completed · 0 results');
+    expect(text).toContain('Running · result count unavailable');
+    expect(text).toContain('Failed · result count unavailable');
+    expect(text).toContain('Unknown · result count unavailable');
+    expect(text).not.toContain('No recorded history');
+    http.expectNone((request) => request.method !== 'GET');
+  });
+
+  it('shows loading and HTTP failure separately from an empty saved history', () => {
+    const { fixture, dialog, diagnostics, actions, trigger } = openInspection();
+    expect(dialog.textContent).toContain('Loading request details');
+    expect(dialog.textContent).not.toContain('No recorded history');
+    diagnostics.flush({}, { status: 503, statusText: 'Unavailable' });
+    actions.flush(history);
+    fixture.detectChanges();
+    expect(dialog.textContent).toContain('Diagnostics could not be loaded');
+    expect(dialog.textContent).not.toContain('No recorded history');
+    Array.from(dialog.querySelectorAll('button'))
+      .find((button) => button.textContent?.trim() === 'Close history')!
+      .click();
+    fixture.detectChanges();
+    trigger.click();
+    fixture.detectChanges();
+    http.expectOne({ method: 'GET', url: '/api/requests/example/diagnostics' }).flush(details);
+    http.expectOne({ method: 'GET', url: '/api/requests/example/history' }).flush(history);
+    fixture.detectChanges();
+    const reopened = document.querySelector<HTMLElement>('.app-review-dialog')!;
+    expect(expandSearch(fixture, reopened).textContent).toContain('No recorded history');
+    expect(reopened.textContent).not.toMatch(/0 results|could not be loaded/);
+    http.expectNone((request) => request.method !== 'GET');
+  });
+
+  it('retains stale history through a failed older page and uses its cursor again on retry', () => {
+    const { fixture, dialog, diagnostics, actions } = openInspection();
+    const limits = 'Earlier native events may be unavailable.';
+    const retryAt = '2026-10-30T10:30:00Z';
+    diagnostics.flush({
+      ...details,
+      attempts: [automatic],
+      hasMoreAttempts: true,
+      nextAttemptCursor: 'saved-cursor',
+      limitations: [limits],
+      sync: {
+        checkedAt: recordedAt,
+        error: 'History backfill incomplete',
+        incomplete: true,
+        retryAt,
+      },
+    });
+    actions.flush(history);
+    fixture.detectChanges();
+    const search = expandSearch(fixture, dialog);
+    expect(search.textContent).toContain('Saved history may be stale');
+    expect(search.querySelector(`time[datetime="${retryAt}"]`)).not.toBeNull();
+    expect(dialog.textContent).toContain(limits);
+    expect(dialog.textContent).toContain('Native history checked');
+    const older = search.querySelector('button')!;
+    expect(older.textContent).toContain('Older search attempts');
+    const page = () =>
+      http.expectOne({
+        method: 'GET',
+        url: '/api/requests/example/diagnostics?attemptBefore=saved-cursor',
+      });
+    older.click();
+    page().flush({}, { status: 503, statusText: 'Unavailable' });
+    fixture.detectChanges();
+    expect(dialog.textContent).toContain('Your current history is retained');
+    expect(search.textContent).toContain('Showing part of the recorded search history');
+    expect(search.querySelectorAll('.attempt')).toHaveLength(1);
+    older.click();
+    page().flush({
+      ...details,
+      attempts: [
+        {
+          ...automatic,
+          id: 'older',
+          mode: 'DIAGNOSTIC',
+          candidateCount: 201,
+          rejectedCount: 0,
+          currentIntegration: false,
+          candidates: Array.from({ length: 200 }, (_, index) => ({
+            rank: index + 1,
+            title: 'Saved candidate ' + (index + 1),
+            indexer: 'Mock indexer',
+            quality: 'Mock quality',
+            size: null,
+            seeders: null,
+            mappedMovieId: 7,
+            approved: true,
+            rejections: [],
+          })),
+        },
+      ],
+    });
+    fixture.detectChanges();
+    expect(search.querySelectorAll('.attempt')).toHaveLength(2);
+    expect(search.textContent).toContain('Previous integration');
+    expect(search.textContent).toContain('Showing 200 of 201 evaluated candidate decisions');
+    expect(search.textContent).toContain('Saved history may be stale');
+    expect(search.textContent).not.toContain('Older search attempts');
+    expect(dialog.textContent).not.toContain('Older history could not be loaded');
+    http.expectNone(() => true);
+  });
+
+  it('focuses the heading at the top and restores the clicked trigger on Escape', async () => {
+    const { fixture, trigger, dialog, diagnostics, actions } = openInspection();
+    const content = dialog.querySelector<HTMLElement>('.p-dialog-content')!;
+    const heading = dialog.querySelector('h3')!;
+    diagnostics.flush(details);
+    actions.flush(history);
+    fixture.detectChanges();
+    await fixture.whenStable();
+    await vi.waitFor(() => expect(document.activeElement).toBe(heading));
+    expect(content.scrollTop).toBe(0);
+    heading.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    fixture.detectChanges();
+    await vi.waitFor(() => expect(document.activeElement).toBe(trigger));
+    http.expectNone(() => true);
+  });
   it('does not fetch native details or start searches until explicitly opened', () => {
     const fixture = TestBed.createComponent(RequestDiagnosticsComponent);
     fixture.componentRef.setInput('sceneId', 'example');
@@ -84,35 +345,31 @@ describe('request diagnostics controls', () => {
     const component = fixture.componentInstance as any;
     const at = '2026-10-30T10:00:00.000Z';
     component.show();
-    http
-      .expectOne('/api/requests/example/history')
-      .flush({
-        ...history,
-        actions: [
-          {
-            id: 'a',
-            kind: 'RE_REQUEST',
-            state: 'SUCCEEDED',
-            createdAt: at,
-            updatedAt: at,
-            result: { message: 'Existing download reused.' },
-          },
-        ],
-      });
-    http
-      .expectOne('/api/requests/example/diagnostics')
-      .flush({
-        ...details,
-        events: [
-          {
-            id: 'e',
-            source: 'PORTAL',
-            label: 'RE REQUEST: succeeded',
-            occurredAt: at,
-            observedAt: at,
-          },
-        ],
-      });
+    http.expectOne('/api/requests/example/history').flush({
+      ...history,
+      actions: [
+        {
+          id: 'a',
+          kind: 'RE_REQUEST',
+          state: 'SUCCEEDED',
+          createdAt: at,
+          updatedAt: at,
+          result: { message: 'Existing download reused.' },
+        },
+      ],
+    });
+    http.expectOne('/api/requests/example/diagnostics').flush({
+      ...details,
+      events: [
+        {
+          id: 'e',
+          source: 'PORTAL',
+          label: 'RE REQUEST: succeeded',
+          occurredAt: at,
+          observedAt: at,
+        },
+      ],
+    });
     fixture.detectChanges();
     expect(component.activity()).toHaveLength(1);
     expect(component.activity()[0].detail).toBe('Existing download reused.');
@@ -129,17 +386,15 @@ describe('request diagnostics controls', () => {
     const component = fixture.componentInstance as any;
     component.show();
     http.expectOne('/api/requests/example/history').flush(history);
-    http
-      .expectOne('/api/requests/example/diagnostics')
-      .flush({
-        ...details,
-        events: Array.from({ length: 9 }, (_, i) => ({
-          id: String(i),
-          source: 'native',
-          label: 'Event ' + i,
-          occurredAt: '2026-10-30T10:00:00.000Z',
-        })),
-      });
+    http.expectOne('/api/requests/example/diagnostics').flush({
+      ...details,
+      events: Array.from({ length: 9 }, (_, i) => ({
+        id: String(i),
+        source: 'native',
+        label: 'Event ' + i,
+        occurredAt: '2026-10-30T10:00:00.000Z',
+      })),
+    });
     fixture.detectChanges();
     expect(document.querySelectorAll('.request-activity li')).toHaveLength(5);
     expect(
@@ -185,17 +440,15 @@ describe('request diagnostics controls', () => {
     http
       .expectOne('/api/requests/example/history')
       .flush({}, { status: 503, statusText: 'Unavailable' });
-    http
-      .expectOne('/api/requests/example/diagnostics')
-      .flush({
-        ...details,
-        summary: {
-          code: 'ALL_REJECTED',
-          label: 'All candidates rejected',
-          detail: 'Size limit.',
-          checkedAt: '2026-10-30',
-        },
-      });
+    http.expectOne('/api/requests/example/diagnostics').flush({
+      ...details,
+      summary: {
+        code: 'ALL_REJECTED',
+        label: 'All candidates rejected',
+        detail: 'Size limit.',
+        checkedAt: '2026-10-30',
+      },
+    });
     fixture.detectChanges();
     expect(document.querySelector('.request-summary')?.textContent).toContain(
       'All candidates rejected',

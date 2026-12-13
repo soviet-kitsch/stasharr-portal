@@ -1,5 +1,16 @@
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
-import { Component, DestroyRef, OnDestroy, OnInit, computed, inject, signal } from '@angular/core';
+import {
+  AfterViewChecked,
+  Component,
+  DestroyRef,
+  ElementRef,
+  OnDestroy,
+  OnInit,
+  ViewChild,
+  computed,
+  inject,
+  signal,
+} from '@angular/core';
 import { NavigationEnd, Router, RouterLink, RouterOutlet } from '@angular/router';
 import { finalize, merge, of, switchMap, timer } from 'rxjs';
 import { catchError, filter } from 'rxjs/operators';
@@ -100,13 +111,15 @@ const MOBILE_SECONDARY_NAV_ITEMS: readonly ShellNavItem[] = [
   SETTINGS_NAV_ITEM,
 ];
 
+const MORE_MENU_FOCUSABLE_SELECTOR = 'a[href], button:not([disabled])';
+
 @Component({
   selector: 'app-shell-layout',
   imports: [RouterLink, RouterOutlet],
   templateUrl: './app-shell-layout.component.html',
   styleUrl: './app-shell-layout.component.scss',
 })
-export class AppShellLayoutComponent implements OnInit, OnDestroy {
+export class AppShellLayoutComponent implements OnInit, AfterViewChecked, OnDestroy {
   private static readonly SETUP_STATUS_POLL_INTERVAL_MS = 30_000;
   private static readonly PHONE_SHELL_MEDIA_QUERY = '(max-width: 720px)';
   private readonly destroyRef = inject(DestroyRef);
@@ -116,11 +129,20 @@ export class AppShellLayoutComponent implements OnInit, OnDestroy {
   private readonly runtimeHealthService = inject(RuntimeHealthService);
   private readonly setupStatusStore = inject(SetupStatusStore);
   private readonly notifications = inject(AppNotificationsService);
+  @ViewChild('moreTrigger') private moreTrigger?: ElementRef<HTMLButtonElement>;
+  @ViewChild('moreSheet') private moreSheet?: ElementRef<HTMLElement>;
   private readonly phoneShellMediaQuery = this.createPhoneShellMediaQuery();
+  private moreMenuFocusPending = false;
   private readonly phoneShellMediaChangeHandler = (event: MediaQueryListEvent) => {
     this.mobileShell.set(event.matches);
     if (!event.matches) {
+      this.moreMenuFocusPending = false;
+      const sheet = this.moreSheet?.nativeElement ?? null;
+      const activeElement = this.activeElement();
       this.moreMenuOpen.set(false);
+      if (sheet && activeElement && sheet.contains(activeElement)) {
+        activeElement.blur();
+      }
     }
   };
 
@@ -179,6 +201,7 @@ export class AppShellLayoutComponent implements OnInit, OnDestroy {
       )
       .subscribe((event) => {
         this.currentUrl.set(this.normalizeUrl(event.urlAfterRedirects));
+        this.moreMenuFocusPending = false;
         this.moreMenuOpen.set(false);
       });
 
@@ -205,6 +228,20 @@ export class AppShellLayoutComponent implements OnInit, OnDestroy {
       });
   }
 
+  ngAfterViewChecked(): void {
+    if (!this.moreMenuFocusPending || !this.moreMenuOpen()) {
+      return;
+    }
+
+    const sheet = this.moreSheet?.nativeElement;
+    if (!sheet) {
+      return;
+    }
+
+    this.moreMenuFocusPending = false;
+    this.focusableItems(sheet)[0]?.focus();
+  }
+
   ngOnDestroy(): void {
     this.phoneShellMediaQuery?.removeEventListener('change', this.phoneShellMediaChangeHandler);
     this.runtimeHealthService.stop();
@@ -215,11 +252,69 @@ export class AppShellLayoutComponent implements OnInit, OnDestroy {
   }
 
   protected toggleMoreMenu(): void {
-    this.moreMenuOpen.update((value) => !value);
+    if (this.moreMenuOpen()) {
+      this.closeMoreMenu();
+      return;
+    }
+
+    this.moreMenuFocusPending = true;
+    this.moreMenuOpen.set(true);
   }
 
-  protected closeMoreMenu(): void {
+  protected closeMoreMenu(returnFocus = true): void {
+    if (!this.moreMenuOpen()) {
+      return;
+    }
+
+    this.moreMenuFocusPending = false;
     this.moreMenuOpen.set(false);
+    if (returnFocus) {
+      this.focusMoreTrigger();
+    }
+  }
+
+  protected onMoreSheetKeydown(event: KeyboardEvent): void {
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      this.closeMoreMenu();
+      return;
+    }
+
+    if (event.key !== 'Tab') {
+      return;
+    }
+
+    const sheet = this.moreSheet?.nativeElement;
+    if (!sheet) {
+      return;
+    }
+
+    const items = this.focusableItems(sheet);
+    if (items.length === 0) {
+      return;
+    }
+
+    const first = items[0];
+    const last = items[items.length - 1];
+    const activeElement = this.activeElement();
+    const activeInsideSheet = Boolean(activeElement && sheet.contains(activeElement));
+
+    if (event.shiftKey) {
+      if (!activeInsideSheet || activeElement === first) {
+        event.preventDefault();
+        last.focus();
+      }
+      return;
+    }
+
+    if (!activeInsideSheet || activeElement === last) {
+      event.preventDefault();
+      first.focus();
+    }
+  }
+
+  protected navItemAriaCurrent(item: ShellNavItem): 'page' | null {
+    return this.isNavItemActive(item) ? 'page' : null;
   }
 
   protected isNavItemActive(item: ShellNavItem): boolean {
@@ -258,6 +353,24 @@ export class AppShellLayoutComponent implements OnInit, OnDestroy {
     }
 
     return window.matchMedia(AppShellLayoutComponent.PHONE_SHELL_MEDIA_QUERY);
+  }
+
+  private focusMoreTrigger(): void {
+    this.moreTrigger?.nativeElement.focus();
+  }
+
+  private focusableItems(container: HTMLElement): HTMLElement[] {
+    return Array.from(container.querySelectorAll<HTMLElement>(MORE_MENU_FOCUSABLE_SELECTOR)).filter(
+      (element) => element.getAttribute('aria-hidden') !== 'true',
+    );
+  }
+
+  private activeElement(): HTMLElement | null {
+    if (typeof document === 'undefined') {
+      return null;
+    }
+
+    return document.activeElement instanceof HTMLElement ? document.activeElement : null;
   }
 
   private matchesNavItem(item: ShellNavItem, currentUrl: string): boolean {

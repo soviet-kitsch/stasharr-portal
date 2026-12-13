@@ -2,6 +2,11 @@ import { BadRequestException, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { CatalogProviderService } from '../providers/catalog/catalog-provider.service';
 import { StashdbAdapter } from '../providers/stashdb/stashdb.adapter';
+import { TpdbAdapter } from '../providers/tpdb/tpdb.adapter';
+import {
+  createFakeTransport,
+  jsonResponse,
+} from '../../test/evaluation/fake-transport';
 import { StudiosService } from './studios.service';
 
 describe('StudiosService', () => {
@@ -149,6 +154,50 @@ describe('StudiosService', () => {
         source: 'FANSDB',
       },
     ]);
+  });
+
+  it('only offers a deep ALL page when a source can still serve it', async () => {
+    const other = {
+      ...stashdbIntegration,
+      providerKey: 'FANSDB',
+      baseUrl: 'http://fansdb.local',
+    };
+    catalogProviderService.getConfiguredCatalogProviders = jest
+      .fn()
+      .mockResolvedValue([stashdbIntegration, other]);
+    jest
+      .mocked(stashdbAdapter)
+      .getStudiosFeed.mockImplementation(({ baseUrl, page, perPage }) => {
+        const capped = baseUrl === other.baseUrl;
+        const limit = capped ? 200 : 100;
+        const start = (page - 1) * perPage;
+        const length = Math.max(0, Math.min(perPage, limit - start));
+        return Promise.resolve({
+          total: capped ? 300 : limit,
+          ...(capped ? { reachableTotal: limit, limited: true } : {}),
+          studios: Array.from({ length }, (_, i) => ({
+            id: String(start + i),
+            name: `${capped ? 'B' : 'A'}${start + i}`,
+            isFavorite: false,
+            canFavoriteNetwork: false,
+            imageUrl: null,
+            parentStudio: null,
+            childStudios: [],
+          })),
+        });
+      });
+
+    const read = (page: number) =>
+      service.getStudiosFeed(page, 24, { source: 'ALL' });
+    expect((await read(8)).hasMore).toBe(true);
+    const last = await read(9);
+    expect(last.items).toHaveLength(8);
+    expect(last).toMatchObject({
+      hasMore: false,
+      limited: true,
+      totalKind: 'ESTIMATED',
+    });
+    expect(await read(10)).toMatchObject({ items: [], hasMore: false });
   });
 
   it('uses default query behavior for studios feed', async () => {
@@ -407,5 +456,355 @@ describe('StudiosService', () => {
       multiCatalogService.setNetworkFavorite('tpdb:99', true),
     ).rejects.toThrow(BadRequestException);
     expect(studioNetworkFavorite.createMany).not.toHaveBeenCalled();
+  });
+
+  it('rejects unsupported explicit TPDB studio sorts before provider traffic', async () => {
+    const tpdbIntegration = {
+      integrationType: 'TPDB',
+      providerKey: 'TPDB',
+      label: 'ThePornDB',
+      baseUrl: 'https://api.theporndb.net',
+      apiKey: 'tpdb-key',
+    };
+    const tpdbAdapter = { getStudiosFeed: jest.fn() };
+    const serviceWithTpdb = new StudiosService(
+      {
+        getConfiguredCatalogProvider: jest
+          .fn()
+          .mockResolvedValue(tpdbIntegration),
+        getConfiguredCatalogProviders: jest
+          .fn()
+          .mockResolvedValue([tpdbIntegration]),
+      } as unknown as CatalogProviderService,
+      stashdbAdapter,
+      { studioNetworkFavorite } as unknown as PrismaService,
+      tpdbAdapter as any,
+    );
+
+    await expect(
+      serviceWithTpdb.getStudiosFeed(1, 24, {
+        source: 'TPDB',
+        sort: 'UPDATED_AT',
+      }),
+    ).rejects.toThrow(/cannot sort by Updated At/);
+    expect(tpdbAdapter.getStudiosFeed).not.toHaveBeenCalled();
+    expect(
+      (stashdbAdapter.getStudiosFeed as unknown as jest.Mock).mock.calls,
+    ).toHaveLength(0);
+  });
+
+  it('routes a primary TPDB studio directory to the TPDB adapter and maps local favorites', async () => {
+    const tpdbIntegration = {
+      integrationType: 'TPDB',
+      providerKey: 'TPDB',
+      label: 'ThePornDB',
+      baseUrl: 'https://api.theporndb.net',
+      apiKey: 'tpdb-key',
+    };
+    const tpdbAdapter = {
+      getStudiosFeed: jest.fn().mockResolvedValue({
+        total: 1,
+        studios: [
+          {
+            id: '88',
+            name: 'TPDB Site',
+            isFavorite: false,
+            canFavoriteNetwork: false,
+            imageUrl: null,
+            parentStudio: null,
+            childStudios: [],
+          },
+        ],
+      }),
+    };
+    const catalogFavorite = {
+      findMany: jest.fn().mockResolvedValue([{ entityId: '88' }]),
+    };
+    const serviceWithTpdb = new StudiosService(
+      {
+        getConfiguredCatalogProvider: jest
+          .fn()
+          .mockResolvedValue(tpdbIntegration),
+        getConfiguredCatalogProviders: jest
+          .fn()
+          .mockResolvedValue([tpdbIntegration]),
+      } as unknown as CatalogProviderService,
+      stashdbAdapter,
+      {
+        studioNetworkFavorite,
+        catalogFavorite,
+      } as unknown as PrismaService,
+      tpdbAdapter as any,
+    );
+
+    const result = await serviceWithTpdb.getStudiosFeed();
+    expect(tpdbAdapter.getStudiosFeed).toHaveBeenCalledWith({
+      baseUrl: tpdbIntegration.baseUrl,
+      apiKey: tpdbIntegration.apiKey,
+      page: 1,
+      perPage: 24,
+      name: undefined,
+      sort: 'NAME',
+      direction: 'ASC',
+    });
+    expect(
+      (stashdbAdapter.getStudiosFeed as unknown as jest.Mock).mock.calls,
+    ).toHaveLength(0);
+    expect(result.items).toEqual([
+      expect.objectContaining({
+        id: '88',
+        name: 'TPDB Site',
+        isFavorite: true,
+        isNetworkFavorite: false,
+      }),
+    ]);
+  });
+
+  it('filters TPDB favorite studios by search before paging, dedupes and sorts them', async () => {
+    const tpdbIntegration = {
+      integrationType: 'TPDB',
+      providerKey: 'TPDB',
+      label: 'ThePornDB',
+      baseUrl: 'https://api.theporndb.net',
+      apiKey: 'tpdb-key',
+    };
+    const studioDetail = (id: string, name: string) => ({
+      id,
+      name,
+      aliases: [],
+      deleted: false,
+      isFavorite: true,
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-02T00:00:00.000Z',
+      imageUrl: null,
+      images: [],
+      urls: [],
+      parentStudio: null,
+      childStudios: [],
+    });
+    const details: Record<string, ReturnType<typeof studioDetail>> = {
+      z: studioDetail('z', 'Zeta Site'),
+      'a-z': studioDetail('a-z', 'Alpha Zeta'),
+      b: studioDetail('b', 'Beta Site'),
+      'a-a': studioDetail('a-a', 'Alpha Alpha'),
+    };
+    const tpdbAdapter = {
+      getStudioById: jest.fn((id: string) => Promise.resolve(details[id])),
+    };
+    const serviceWithTpdb = new StudiosService(
+      {
+        getConfiguredCatalogProvider: jest
+          .fn()
+          .mockResolvedValue(tpdbIntegration),
+        getConfiguredCatalogProviders: jest
+          .fn()
+          .mockResolvedValue([tpdbIntegration]),
+      } as unknown as CatalogProviderService,
+      stashdbAdapter,
+      {
+        studioNetworkFavorite,
+        catalogFavorite: {
+          findMany: jest
+            .fn()
+            .mockResolvedValue([
+              { entityId: 'z' },
+              { entityId: 'a-z' },
+              { entityId: 'b' },
+              { entityId: 'a-a' },
+              { entityId: 'a-a' },
+            ]),
+        },
+      } as unknown as PrismaService,
+      tpdbAdapter as any,
+    );
+
+    const secondPage = await serviceWithTpdb.getStudiosFeed(2, 1, {
+      source: 'TPDB',
+      favoritesOnly: true,
+      name: 'alpha',
+      sort: 'NAME',
+      direction: 'ASC',
+    });
+
+    expect(tpdbAdapter.getStudioById).toHaveBeenCalledTimes(4);
+    expect(secondPage.items).toEqual([
+      expect.objectContaining({
+        id: 'a-z',
+        name: 'Alpha Zeta',
+        isFavorite: true,
+        source: 'TPDB',
+      }),
+    ]);
+    expect(secondPage.total).toBe(2);
+    expect(secondPage).not.toHaveProperty('totalKind');
+    expect(secondPage).not.toHaveProperty('limited');
+  });
+
+  it('does not report an exact zero when TPDB favorite studio details fail', async () => {
+    const tpdbIntegration = {
+      integrationType: 'TPDB',
+      providerKey: 'TPDB',
+      label: 'ThePornDB',
+      baseUrl: 'https://api.theporndb.net',
+      apiKey: 'tpdb-key',
+    };
+    const serviceWithTpdb = new StudiosService(
+      {
+        getConfiguredCatalogProvider: jest
+          .fn()
+          .mockResolvedValue(tpdbIntegration),
+        getConfiguredCatalogProviders: jest
+          .fn()
+          .mockResolvedValue([tpdbIntegration]),
+      } as unknown as CatalogProviderService,
+      stashdbAdapter,
+      {
+        studioNetworkFavorite,
+        catalogFavorite: {
+          findMany: jest.fn().mockResolvedValue([{ entityId: 'gone' }]),
+        },
+      } as unknown as PrismaService,
+      {
+        getStudioById: jest.fn().mockRejectedValue(new Error('upstream down')),
+      } as any,
+    );
+
+    const result = await serviceWithTpdb.getStudiosFeed(1, 24, {
+      source: 'TPDB',
+      favoritesOnly: true,
+    });
+
+    expect(result.total).toBe(0);
+    expect(result.items).toEqual([]);
+    expect(result.totalKind).toBe('UNKNOWN');
+    expect(result).not.toHaveProperty('limited');
+  });
+
+  it('stops TPDB studio paging at the last reachable /sites row through the service', async () => {
+    const sites = Array.from({ length: 25 }, (_, index) => ({
+      id: index + 1,
+      name: `Site ${String(index + 1).padStart(2, '0')}`,
+    }));
+    const transport = createFakeTransport(
+      [
+        {
+          method: 'GET',
+          path: '/sites',
+          handler: (request) => {
+            const page = Number(request.url.searchParams.get('page'));
+            return jsonResponse({
+              data: sites,
+              meta: { total: 300, current_page: page, per_page: 25 },
+            });
+          },
+        },
+      ],
+      { origin: 'http://tpdb.fixture' },
+    );
+    const originalFetch = global.fetch;
+    global.fetch = transport.fetch;
+    try {
+      const tpdbIntegration = {
+        integrationType: 'TPDB',
+        providerKey: 'TPDB',
+        label: 'ThePornDB',
+        baseUrl: 'http://tpdb.fixture',
+        apiKey: 'tpdb-key',
+      };
+      const serviceWithTpdb = new StudiosService(
+        {
+          getConfiguredCatalogProvider: jest
+            .fn()
+            .mockResolvedValue(tpdbIntegration),
+          getConfiguredCatalogProviders: jest
+            .fn()
+            .mockResolvedValue([tpdbIntegration]),
+        } as unknown as CatalogProviderService,
+        stashdbAdapter,
+        {
+          catalogFavorite: { findMany: jest.fn().mockResolvedValue([]) },
+          studioNetworkFavorite,
+        } as unknown as PrismaService,
+        new TpdbAdapter(),
+      );
+
+      const secondPage = await serviceWithTpdb.getStudiosFeed(2, 24, {
+        source: 'TPDB',
+      });
+      expect(secondPage.total).toBe(300);
+      expect(secondPage.totalKind).toBe('ESTIMATED');
+      expect(secondPage.limited).toBe(true);
+      expect(secondPage.hasMore).toBe(false);
+      expect(secondPage.items).toHaveLength(1);
+
+      const lastPage = await serviceWithTpdb.getStudiosFeed(9, 24, {
+        source: 'TPDB',
+      });
+      expect(lastPage.items).toEqual([]);
+      expect(lastPage.hasMore).toBe(false);
+    } finally {
+      global.fetch = originalFetch;
+    }
+  });
+
+  it('keeps a missing TPDB /sites total honest through the studio service', async () => {
+    const sites = Array.from({ length: 25 }, (_, index) => ({
+      id: index + 1,
+      name: `Site ${String(index + 1).padStart(2, '0')}`,
+    }));
+    const transport = createFakeTransport(
+      [
+        {
+          method: 'GET',
+          path: '/sites',
+          handler: (request) => {
+            const page = Number(request.url.searchParams.get('page'));
+            return jsonResponse({
+              data: page === 1 ? sites : [],
+              meta: { current_page: page, per_page: 25 },
+            });
+          },
+        },
+      ],
+      { origin: 'http://tpdb.fixture' },
+    );
+    const originalFetch = global.fetch;
+    global.fetch = transport.fetch;
+    try {
+      const tpdbIntegration = {
+        integrationType: 'TPDB',
+        providerKey: 'TPDB',
+        label: 'ThePornDB',
+        baseUrl: 'http://tpdb.fixture',
+        apiKey: 'tpdb-key',
+      };
+      const serviceWithTpdb = new StudiosService(
+        {
+          getConfiguredCatalogProvider: jest
+            .fn()
+            .mockResolvedValue(tpdbIntegration),
+          getConfiguredCatalogProviders: jest
+            .fn()
+            .mockResolvedValue([tpdbIntegration]),
+        } as unknown as CatalogProviderService,
+        stashdbAdapter,
+        {
+          catalogFavorite: { findMany: jest.fn().mockResolvedValue([]) },
+          studioNetworkFavorite,
+        } as unknown as PrismaService,
+        new TpdbAdapter(),
+      );
+
+      const secondPage = await serviceWithTpdb.getStudiosFeed(2, 24, {
+        source: 'TPDB',
+      });
+      expect(secondPage.total).toBe(25);
+      expect(secondPage.totalKind).toBe('UNKNOWN');
+      expect(secondPage).not.toHaveProperty('limited');
+      expect(secondPage.hasMore).toBe(false);
+      expect(secondPage.items).toHaveLength(1);
+    } finally {
+      global.fetch = originalFetch;
+    }
   });
 });

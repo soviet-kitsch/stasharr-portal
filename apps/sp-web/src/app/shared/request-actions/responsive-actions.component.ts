@@ -13,7 +13,7 @@ import {
 } from '@angular/core';
 import { Menu } from 'primeng/menu';
 import { Tooltip } from 'primeng/tooltip';
-import { MenuItem } from 'primeng/api';
+import { MenuItem, MenuItemCommandEvent } from 'primeng/api';
 
 export interface RowAction {
   key: string;
@@ -21,12 +21,14 @@ export interface RowAction {
   icon: string;
   disabled?: boolean;
   href?: string;
-  run?: () => void;
+  run?: (trigger?: HTMLElement) => void;
 }
 
 export function visibleActionCount(total: number, slots: number): number {
   return total <= slots ? total : Math.max(0, slots - 1);
 }
+
+const NO_PINNED_KEYS: string[] = [];
 
 @Component({
   selector: 'app-responsive-actions',
@@ -37,6 +39,7 @@ export function visibleActionCount(total: number, slots: number): number {
 export class ResponsiveActionsComponent implements OnDestroy {
   private readonly items = signal<RowAction[]>([]);
   private readonly iconOnly = signal(true);
+  private readonly pinnedKeys = signal(NO_PINNED_KEYS);
   protected readonly slots = signal(Number.POSITIVE_INFINITY);
   @Input({ required: true }) set actions(value: RowAction[]) {
     this.items.set(value);
@@ -44,9 +47,25 @@ export class ResponsiveActionsComponent implements OnDestroy {
   @Input() set compact(value: boolean) {
     this.iconOnly.set(value);
   }
+  /** Keys that always render as labelled controls, in this order; the rest go to overflow. */
+  @Input() set pinned(value: string[] | null | undefined) {
+    this.pinnedKeys.set(value?.length ? value : NO_PINNED_KEYS);
+  }
   protected readonly compactView = this.iconOnly.asReadonly();
-  protected readonly visible = computed(() => this.items().slice(0, this.inlineCount()));
-  protected readonly hidden = computed(() => this.items().slice(this.inlineCount()));
+  protected readonly pinnedActions = computed(() => {
+    const items = this.items();
+    return this.pinnedKeys()
+      .map((key) => items.find((action) => action.key === key))
+      .filter((action): action is RowAction => !!action);
+  });
+  protected readonly visible = computed(() =>
+    this.pinnedKeys().length ? this.pinnedActions() : this.items().slice(0, this.inlineCount()),
+  );
+  protected readonly hidden = computed(() => {
+    if (!this.pinnedKeys().length) return this.items().slice(this.inlineCount());
+    const pinned = new Set(this.pinnedKeys());
+    return this.items().filter((action) => !pinned.has(action.key));
+  });
   protected readonly menuItems = computed<MenuItem[]>(() =>
     this.hidden().map((action) => ({
       label: action.label,
@@ -55,9 +74,12 @@ export class ResponsiveActionsComponent implements OnDestroy {
       url: action.href,
       target: action.href ? '_blank' : undefined,
       command: action.run
-        ? () => {
+        ? (event: MenuItemCommandEvent) => {
             this.hideTooltips();
-            action.run?.();
+            action.run?.(
+              this.overflowTrigger?.nativeElement ??
+                (event.originalEvent?.target as HTMLElement | undefined),
+            );
           }
         : undefined,
     })),
@@ -95,6 +117,9 @@ export class ResponsiveActionsComponent implements OnDestroy {
       this.measure();
     });
   }
+  protected isPinned(key: string): boolean {
+    return this.pinnedKeys().includes(key);
+  }
   private measure() {
     const element = this.toolbar.nativeElement;
     const width = element.getBoundingClientRect().width;
@@ -116,7 +141,7 @@ export class ResponsiveActionsComponent implements OnDestroy {
       event.preventDefault();
       return;
     }
-    action.run?.();
+    action.run?.((event.currentTarget as HTMLElement | null) ?? undefined);
   }
   protected toggleOverflow(event: Event) {
     this.hideTooltips();

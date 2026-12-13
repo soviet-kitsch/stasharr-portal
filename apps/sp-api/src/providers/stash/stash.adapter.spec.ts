@@ -1,6 +1,17 @@
 import { BadGatewayException } from '@nestjs/common';
 import { RuntimeHealthService } from '../../runtime-health/runtime-health.service';
-import { StashAdapter } from './stash.adapter';
+import {
+  StashAdapter,
+  StashAvailabilityIncompleteException,
+} from './stash.adapter';
+import {
+  createFakeTransport,
+  jsonResponse,
+} from '../../../test/evaluation/fake-transport';
+import {
+  completeStashAvailability,
+  truncatedStashAvailability,
+} from '../../../test/evaluation/synthetic-fixtures';
 
 describe('StashAdapter', () => {
   let adapter: StashAdapter;
@@ -122,6 +133,288 @@ describe('StashAdapter', () => {
       ),
     ).toEqual([]);
   });
+  it.each([
+    [
+      'a count that disagrees with the rows',
+      {
+        count: 2,
+        scenes: [{ id: '1', files: [{ height: 1080 }], stash_ids: [] }],
+      },
+    ],
+    [
+      'duplicate normalized ids',
+      {
+        count: 2,
+        scenes: [
+          { id: '1', files: [{ height: 1080 }], stash_ids: [] },
+          { id: ' 1 ', files: [{ height: 720 }], stash_ids: [] },
+        ],
+      },
+    ],
+    [
+      'an invalid id',
+      {
+        count: 1,
+        scenes: [{ id: 1, files: [{ height: 1080 }], stash_ids: [] }],
+      },
+    ],
+    [
+      'a missing file array',
+      {
+        count: 1,
+        scenes: [{ id: '1', stash_ids: [] }],
+      },
+    ],
+    [
+      'a null file entry',
+      {
+        count: 1,
+        scenes: [{ id: '1', files: [null], stash_ids: [] }],
+      },
+    ],
+    [
+      'a scalar file entry',
+      {
+        count: 1,
+        scenes: [{ id: '1', files: ['file.mp4'], stash_ids: [] }],
+      },
+    ],
+    [
+      'a missing link array',
+      {
+        count: 1,
+        scenes: [{ id: '1', files: [{ height: 1080 }], stash_ids: null }],
+      },
+    ],
+    [
+      'a null link entry',
+      {
+        count: 1,
+        scenes: [{ id: '1', files: [{ height: 1080 }], stash_ids: [null] }],
+      },
+    ],
+    [
+      'an incomplete link entry',
+      {
+        count: 1,
+        scenes: [
+          {
+            id: '1',
+            files: [{ height: 1080 }],
+            stash_ids: [{ endpoint: '', stash_id: 'scene-1' }],
+          },
+        ],
+      },
+    ],
+  ])(
+    'rejects %s in a provider-key lookup even without an explicit completeness flag',
+    async (_label, result) => {
+      fetchMock.mockResolvedValue({
+        ok: true,
+        json: async () => ({ data: { findScenes: result } }),
+      } as Response);
+
+      await expect(
+        adapter.findScenesByStashId(
+          'scene-1',
+          { baseUrl: 'http://stash.local' },
+          { providerKey: 'STASHDB' },
+        ),
+      ).rejects.toBeInstanceOf(StashAvailabilityIncompleteException);
+    },
+  );
+
+  it('does not ask the source identity fallback to explain an incomplete provider set', async () => {
+    const identities = { get: jest.fn() };
+    const guardedAdapter = new StashAdapter(
+      runtimeHealthService as unknown as RuntimeHealthService,
+      identities as never,
+    );
+    fetchMock.mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        data: { findScenes: { count: 2, scenes: [] } },
+      }),
+    } as Response);
+
+    await expect(
+      guardedAdapter.findScenesByStashId(
+        'scene-1',
+        { baseUrl: 'http://stash.local' },
+        { providerKey: 'STASHDB' },
+      ),
+    ).rejects.toBeInstanceOf(StashAvailabilityIncompleteException);
+    expect(identities.get).not.toHaveBeenCalled();
+  });
+
+  it('accepts a complete provider set with no eligible file-backed copy as absence', async () => {
+    const identities = { get: jest.fn().mockResolvedValue(null) };
+    const completeAdapter = new StashAdapter(
+      runtimeHealthService as unknown as RuntimeHealthService,
+      identities as never,
+    );
+    fetchMock.mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        data: {
+          findScenes: {
+            count: 2,
+            scenes: [
+              {
+                id: 'metadata-only',
+                files: [],
+                stash_ids: [
+                  {
+                    endpoint: 'https://stashdb.org/graphql',
+                    stash_id: 'scene-1',
+                  },
+                ],
+              },
+              {
+                id: 'wrong-provider',
+                files: [{ height: 1080 }],
+                stash_ids: [
+                  {
+                    endpoint: 'https://fansdb.cc/graphql',
+                    stash_id: 'scene-1',
+                  },
+                ],
+              },
+            ],
+          },
+        },
+      }),
+    } as Response);
+
+    await expect(
+      completeAdapter.findScenesByStashId(
+        'scene-1',
+        { baseUrl: 'http://stash.local' },
+        { providerKey: 'STASHDB' },
+      ),
+    ).resolves.toEqual([]);
+    expect(identities.get).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects an incomplete source-identity response instead of reporting absence', async () => {
+    const sourceUrl = 'https://example.test/1791548/scene.html';
+    const identities = {
+      get: jest.fn().mockResolvedValue({
+        urls: [sourceUrl],
+        studioId: 'studio-1',
+        duration: 3675,
+      }),
+    };
+    const completeAdapter = new StashAdapter(
+      runtimeHealthService as unknown as RuntimeHealthService,
+      identities as never,
+    );
+    fetchMock
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          data: { findScenes: { count: 0, scenes: [] } },
+        }),
+      } as Response)
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          data: {
+            findScenes: {
+              count: 2,
+              scenes: [
+                {
+                  id: '128',
+                  urls: [sourceUrl],
+                  stash_ids: [],
+                  studio: {
+                    stash_ids: [
+                      {
+                        endpoint: 'https://stashdb.org/graphql',
+                        stash_id: 'studio-1',
+                      },
+                    ],
+                  },
+                  files: [
+                    {
+                      path: '/library/video.mp4',
+                      size: 2807983842,
+                      duration: 3668.07,
+                    },
+                  ],
+                },
+              ],
+            },
+          },
+        }),
+      } as Response);
+
+    await expect(
+      completeAdapter.findScenesByStashId(
+        'scene-1',
+        { baseUrl: 'http://stash.local' },
+        { providerKey: 'STASHDB' },
+      ),
+    ).rejects.toBeInstanceOf(StashAvailabilityIncompleteException);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('validates every source-identity file entry before trusting linked evidence', async () => {
+    const sourceUrl = 'https://example.test/1791548/scene.html';
+    const identities = {
+      get: jest.fn().mockResolvedValue({
+        urls: [sourceUrl],
+        studioId: 'studio-1',
+        duration: 3675,
+      }),
+    };
+    const completeAdapter = new StashAdapter(
+      runtimeHealthService as unknown as RuntimeHealthService,
+      identities as never,
+    );
+    fetchMock
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          data: { findScenes: { count: 0, scenes: [] } },
+        }),
+      } as Response)
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          data: {
+            findScenes: {
+              count: 1,
+              scenes: [
+                {
+                  id: '128',
+                  urls: [sourceUrl],
+                  stash_ids: [],
+                  studio: {
+                    stash_ids: [
+                      {
+                        endpoint: 'https://stashdb.org/graphql',
+                        stash_id: 'studio-1',
+                      },
+                    ],
+                  },
+                  files: [null],
+                },
+              ],
+            },
+          },
+        }),
+      } as Response);
+
+    await expect(
+      completeAdapter.findScenesByStashId(
+        'scene-1',
+        { baseUrl: 'http://stash.local' },
+        { providerKey: 'STASHDB' },
+      ),
+    ).rejects.toBeInstanceOf(StashAvailabilityIncompleteException);
+  });
+
   it('uses browser URL for scene links while API traffic keeps its internal address and key', async () => {
     fetchMock.mockResolvedValue({
       ok: true,
@@ -635,7 +928,7 @@ describe('StashAdapter', () => {
         Promise.resolve({
           data: {
             findScenes: {
-              count: 2,
+              count: 1,
               scenes: [
                 {
                   id: '411',
@@ -707,7 +1000,7 @@ describe('StashAdapter', () => {
         'STASHDB',
       ),
     ).resolves.toEqual({
-      total: 2,
+      total: 1,
       page: 1,
       perPage: 100,
       hasMore: false,
@@ -716,6 +1009,7 @@ describe('StashAdapter', () => {
           id: '411',
           activeCatalogSceneId: 'stash-411',
           linkedCatalogRefs: ['STASHDB|stash-411', 'FANSDB|fans-411'],
+          hasFile: true,
           title: 'Fresh Library Scene',
           description: 'Already local.',
           imageUrl: 'http://stash.local/images/411.jpg',
@@ -752,6 +1046,266 @@ describe('StashAdapter', () => {
     expect(String(body.query)).toContain('tags');
     expect(String(body.query)).toContain('created_at');
     expect(String(body.query)).toContain('updated_at');
+  });
+
+  it.each([
+    ['a missing file array', { id: '1', stash_ids: [] }],
+    ['a null file array', { id: '1', files: null, stash_ids: [] }],
+    [
+      'a scalar file entry',
+      { id: '1', files: ['/library/clip.mp4'], stash_ids: [] },
+    ],
+    ['a null file entry', { id: '1', files: [null], stash_ids: [] }],
+    ['a null link array', { id: '1', files: [], stash_ids: null }],
+    ['a null link entry', { id: '1', files: [], stash_ids: [null] }],
+    [
+      'an incomplete link entry',
+      {
+        id: '1',
+        files: [],
+        stash_ids: [{ endpoint: '', stash_id: 'scene-1' }],
+      },
+    ],
+    ['an invalid id', { id: 7, files: [], stash_ids: [] }],
+  ])(
+    'rejects %s in a local-library page instead of projecting a fileless scene',
+    async (_label, scene) => {
+      fetchMock.mockResolvedValue({
+        ok: true,
+        json: () =>
+          Promise.resolve({
+            data: { findScenes: { count: 1, scenes: [scene] } },
+          }),
+      } as Response);
+
+      await expect(
+        adapter.getLocalLibraryScenePage(
+          { baseUrl: 'http://stash.local' },
+          { page: 1, perPage: 100 },
+          'STASHDB',
+        ),
+      ).rejects.toBeInstanceOf(StashAvailabilityIncompleteException);
+    },
+  );
+
+  it('rejects duplicate normalized scene ids in one local-library page', async () => {
+    fetchMock.mockResolvedValue({
+      ok: true,
+      json: () =>
+        Promise.resolve({
+          data: {
+            findScenes: {
+              count: 2,
+              scenes: [
+                { id: '7', files: [], stash_ids: [] },
+                { id: ' 7 ', files: [], stash_ids: [] },
+              ],
+            },
+          },
+        }),
+    } as Response);
+
+    await expect(
+      adapter.getLocalLibraryScenePage(
+        { baseUrl: 'http://stash.local' },
+        { page: 1, perPage: 100 },
+        'STASHDB',
+      ),
+    ).rejects.toBeInstanceOf(StashAvailabilityIncompleteException);
+  });
+
+  it.each([
+    [
+      'a page shorter than the reported overall count requires',
+      { total: 2, page: 1, scenes: [{ id: '1', files: [], stash_ids: [] }] },
+    ],
+    [
+      'rows on a page beyond the reported overall count',
+      {
+        total: 2,
+        page: 2,
+        scenes: [
+          { id: '1', files: [], stash_ids: [] },
+          { id: '2', files: [], stash_ids: [] },
+        ],
+      },
+    ],
+  ])(
+    'rejects %s in a local-library page',
+    async (_label, { total, page, scenes }) => {
+      fetchMock.mockResolvedValue({
+        ok: true,
+        json: () =>
+          Promise.resolve({
+            data: { findScenes: { count: total, scenes } },
+          }),
+      } as Response);
+
+      await expect(
+        adapter.getLocalLibraryScenePage(
+          { baseUrl: 'http://stash.local' },
+          { page, perPage: 100 },
+          'STASHDB',
+        ),
+      ).rejects.toBeInstanceOf(StashAvailabilityIncompleteException);
+    },
+  );
+
+  it('keeps a fileless metadata-only record as metadata-only in a complete local-library page', async () => {
+    fetchMock.mockResolvedValue({
+      ok: true,
+      json: () =>
+        Promise.resolve({
+          data: {
+            findScenes: {
+              count: 1,
+              scenes: [
+                {
+                  id: 'metadata-only',
+                  title: 'Metadata Only',
+                  files: [],
+                  stash_ids: [
+                    {
+                      endpoint: 'https://stashdb.org/graphql',
+                      stash_id: 'scene-1',
+                    },
+                    {
+                      endpoint: 'https://unknown.invalid/graphql',
+                      stash_id: 'other-1',
+                    },
+                  ],
+                },
+              ],
+            },
+          },
+        }),
+    } as Response);
+
+    await expect(
+      adapter.getLocalLibraryScenePage(
+        { baseUrl: 'http://stash.local' },
+        { page: 1, perPage: 100 },
+        'STASHDB',
+      ),
+    ).resolves.toEqual({
+      total: 1,
+      page: 1,
+      perPage: 100,
+      hasMore: false,
+      items: [
+        expect.objectContaining({
+          id: 'metadata-only',
+          hasFile: false,
+          activeCatalogSceneId: 'scene-1',
+          linkedCatalogRefs: ['STASHDB|scene-1'],
+        }),
+      ],
+    });
+  });
+
+  it('accepts a complete empty local-library snapshot', async () => {
+    fetchMock.mockResolvedValue({
+      ok: true,
+      json: () =>
+        Promise.resolve({
+          data: { findScenes: { count: 0, scenes: [] } },
+        }),
+    } as Response);
+
+    await expect(
+      adapter.getLocalLibraryScenePage(
+        { baseUrl: 'http://stash.local' },
+        { page: 1, perPage: 100 },
+        'STASHDB',
+      ),
+    ).resolves.toEqual({
+      total: 0,
+      page: 1,
+      perPage: 100,
+      hasMore: false,
+      items: [],
+    });
+  });
+
+  it('reads every page of a complete multi-page local-library snapshot', async () => {
+    const libraryScenes = Array.from({ length: 101 }, (_, index) => ({
+      id: `local-${index}`,
+      title: `Local ${index}`,
+      files: [{ duration: 600 + index }],
+      stash_ids: [
+        {
+          endpoint: 'https://stashdb.fixture/graphql',
+          stash_id: `scene-${index}`,
+        },
+      ],
+    }));
+    const transport = createFakeTransport(
+      [
+        {
+          method: 'POST',
+          path: '/graphql',
+          handler: (request) => {
+            const body = JSON.parse(request.body ?? '{}') as {
+              variables?: {
+                filter?: { page?: number; per_page?: number };
+              };
+            };
+            const page = Number(body.variables?.filter?.page ?? 1);
+            const perPage = Number(body.variables?.filter?.per_page ?? 100);
+            const start = (page - 1) * perPage;
+            return jsonResponse({
+              data: {
+                findScenes: {
+                  count: libraryScenes.length,
+                  scenes: libraryScenes.slice(start, start + perPage),
+                },
+              },
+            });
+          },
+        },
+      ],
+      { origin: 'http://stash.fixture' },
+    );
+    Object.assign(global, { fetch: transport.fetch });
+    try {
+      const firstPage = await adapter.getLocalLibraryScenePage(
+        { baseUrl: 'http://stash.fixture' },
+        { page: 1, perPage: 100 },
+        'STASHDB',
+      );
+      const secondPage = await adapter.getLocalLibraryScenePage(
+        { baseUrl: 'http://stash.fixture' },
+        { page: 2, perPage: 100 },
+        'STASHDB',
+      );
+
+      expect(firstPage.total).toBe(101);
+      expect(firstPage.hasMore).toBe(true);
+      expect(firstPage.items).toHaveLength(100);
+      expect(firstPage.items[0]).toMatchObject({
+        id: 'local-0',
+        hasFile: true,
+        activeCatalogSceneId: 'scene-0',
+      });
+      expect(secondPage.total).toBe(101);
+      expect(secondPage.hasMore).toBe(false);
+      expect(secondPage.items).toHaveLength(1);
+      expect(secondPage.items[0]).toMatchObject({
+        id: 'local-100',
+        activeCatalogSceneId: 'scene-100',
+      });
+    } finally {
+      Object.assign(global, { fetch: fetchMock });
+    }
+    expect(transport.requests).toHaveLength(2);
+    expect(
+      transport.requests.map((request) => {
+        const body = JSON.parse(request.body ?? '{}') as {
+          variables?: { filter?: { page?: number } };
+        };
+        return body.variables?.filter?.page;
+      }),
+    ).toEqual([1, 2]);
   });
 
   it('selects the active-provider catalog id without discarding other provider refs', async () => {
@@ -1246,5 +1800,52 @@ describe('StashAdapter', () => {
         ],
       },
     ]);
+  });
+
+  it('closes a provider-key absence only from a complete in-memory fixture', async () => {
+    const transport = createFakeTransport([
+      {
+        method: 'POST',
+        path: '/graphql',
+        handler: () => jsonResponse(completeStashAvailability(0)),
+      },
+    ]);
+    Object.assign(global, { fetch: transport.fetch });
+    try {
+      await expect(
+        adapter.findScenesByStashId(
+          'scene-1',
+          { baseUrl: 'http://stash.fixture' },
+          { providerKey: 'STASHDB' },
+        ),
+      ).resolves.toEqual([]);
+    } finally {
+      Object.assign(global, { fetch: fetchMock });
+    }
+    expect(transport.requests).toHaveLength(1);
+    expect(transport.requests[0].method).toBe('POST');
+  });
+
+  it('rejects the truncated in-memory fixture for the same provider-key lookup', async () => {
+    const transport = createFakeTransport([
+      {
+        method: 'POST',
+        path: '/graphql',
+        handler: () => jsonResponse(truncatedStashAvailability()),
+      },
+    ]);
+    Object.assign(global, { fetch: transport.fetch });
+    try {
+      await expect(
+        adapter.findScenesByStashId(
+          'scene-1',
+          { baseUrl: 'http://stash.fixture' },
+          { providerKey: 'STASHDB' },
+        ),
+      ).rejects.toBeInstanceOf(StashAvailabilityIncompleteException);
+    } finally {
+      Object.assign(global, { fetch: fetchMock });
+    }
+    expect(transport.requests).toHaveLength(1);
   });
 });

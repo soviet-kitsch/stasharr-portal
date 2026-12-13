@@ -38,6 +38,15 @@ import { FullscreenService } from '../../core/display/fullscreen.service';
         border-radius: 0.4rem;
         font-size: 0.85rem;
       }
+      @media (max-width: 720px) {
+        button {
+          inline-size: 44px;
+          block-size: 44px;
+        }
+        .fullscreen-message {
+          top: 3.6rem;
+        }
+      }
     `,
   ],
   template: `<button

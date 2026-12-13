@@ -161,8 +161,9 @@ header p {
 }
 
 .studio-link-stretch:focus-visible {
+  /* Inset ring: the card clips its own overflow, so an outer ring is invisible. */
   outline: 2px solid var(--focus-ring);
-  outline-offset: 3px;
+  outline-offset: -3px;
 }
 
 .favorite-star {
@@ -203,6 +204,7 @@ header p {
   font-size: 1rem;
   font-weight: 700;
   line-height: 1.25;
+  overflow-wrap: anywhere;
 }
 
 .child-summary {
@@ -246,6 +248,89 @@ header p {
   margin-top: 0.5rem;
 }
 
+.load-more-paused {
+  margin-top: 0.5rem;
+}
+
+.partial-marker {
+  margin-left: 0.45rem;
+  padding: 0.08rem 0.4rem;
+  border-radius: 999px;
+  border: 1px solid var(--chip-border);
+  background: var(--chip-bg);
+  color: var(--chip-text);
+  font-size: 0.72rem;
+  font-weight: 600;
+}
+
+.discovery-notice {
+  margin-top: 0.75rem;
+  padding: 0.55rem 0.7rem;
+  border-radius: 8px;
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-1);
+  color: var(--text-muted);
+  font-size: 0.82rem;
+  line-height: 1.4;
+}
+
+.discovery-notice-link {
+  margin-left: 0.4rem;
+  color: var(--focus-ring);
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.discovery-notice-link:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+.active-scope {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  margin-top: 0.65rem;
+}
+
+.scope-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  max-width: 100%;
+  padding: 0.2rem 0.5rem;
+  border-radius: 999px;
+  border: 1px solid var(--chip-border);
+  background: var(--chip-bg);
+  color: var(--chip-text);
+  font-size: 0.76rem;
+  line-height: 1.3;
+  cursor: pointer;
+}
+
+.scope-chip-label {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.scope-chip i {
+  font-size: 0.7rem;
+}
+
+.scope-chip:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .scope-chip,
+  .discovery-notice-link {
+    transition: none;
+  }
+}
+
 @media (max-width: 980px) {
   .controls-row {
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -260,4 +345,9 @@ header p {
   .studio-grid {
     grid-template-columns: 1fr;
   }
+}
+
+.scope-chip,
+.discovery-notice-link {
+  scroll-margin-block: 1rem 5rem;
 }

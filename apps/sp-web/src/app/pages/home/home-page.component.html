@@ -8,7 +8,7 @@
       <button class="app-baseline-button" type="button" (click)="openEditor()">
         Customize Home
       </button>
-      <a class="app-baseline-button" routerLink="/scenes">Search scenes</a>
+      <a class="app-baseline-button" routerLink="/scenes">Browse scenes</a>
       <a class="app-baseline-button" routerLink="/performers">Search performers</a>
       <a class="app-baseline-button" routerLink="/studios">Search studios</a>
       <a
@@ -25,6 +25,23 @@
       >
     </nav>
   </header>
+
+  @if (discovery.notice; as notice) {
+    <p role="status">{{ notice }}</p>
+  }
+  @if (trendingChoices.length) {
+    <nav class="app-action-row home-trending" aria-label="Trending by source">
+      @for (choice of trendingChoices; track choice.source) {
+        <a
+          class="app-baseline-button"
+          routerLink="/scenes"
+          [queryParams]="{ sort: 'TRENDING', source: choice.source }"
+        >
+          {{ choice.label }} Trending
+        </a>
+      }
+    </nav>
+  }
 
   @if (pageAlert(); as alert) {
     <section class="home-alert app-page-alert" data-testid="home-readiness-alert" role="status">
@@ -322,6 +339,7 @@
                   [ngModel]="form.direction"
                   (ngModelChange)="updateRailForm('direction', $event)"
                   [options]="directionOptions"
+                  [disabled]="discovery.capabilities !== null && form.sort === 'TRENDING'"
                   optionLabel="label"
                   optionValue="value"
                   [appendTo]="'body'"
@@ -336,7 +354,7 @@
                     inputId="home-rail-favorites"
                     [ngModel]="form.favorites"
                     (ngModelChange)="updateRailForm('favorites', $event)"
-                    [options]="favoritesOptions"
+                    [options]="railFormFavoritesOptions()"
                     optionLabel="label"
                     optionValue="value"
                     [appendTo]="'body'"
@@ -350,7 +368,7 @@
                     inputId="home-rail-tag-mode"
                     [ngModel]="form.tagMode"
                     (ngModelChange)="updateRailForm('tagMode', $event)"
-                    [options]="tagMatchOptions"
+                    [options]="railFormTagModes()"
                     optionLabel="label"
                     optionValue="value"
                     [appendTo]="'body'"
@@ -375,7 +393,7 @@
                     inputId="home-rail-stash-tag-mode"
                     [ngModel]="form.tagMode"
                     (ngModelChange)="updateRailForm('tagMode', $event)"
-                    [options]="tagMatchOptions"
+                    [options]="railFormTagModes()"
                     optionLabel="label"
                     optionValue="value"
                     [appendTo]="'body'"
@@ -391,6 +409,7 @@
                   <span class="app-control-label">Tags</span>
                   <p-multiselect
                     inputId="home-rail-tags"
+                    [selectionLimit]="railFormBounds()?.maxTags"
                     [ngModel]="formTagSelectedIdsModel()"
                     (ngModelChange)="onRailFormTagSelectionChanged($event)"
                     (onFilter)="onRailFormTagFilterChanged($event.filter)"
@@ -422,6 +441,7 @@
                   <span class="app-control-label">Studios</span>
                   <p-multiselect
                     inputId="home-rail-studios"
+                    [selectionLimit]="railFormBounds()?.maxStudios"
                     [ngModel]="formStudioSelectedIdsModel()"
                     (ngModelChange)="onRailFormStudioSelectionChanged($event)"
                     (onFilter)="onRailFormStudioFilterChanged($event.filter)"
@@ -522,7 +542,7 @@
         <p>{{ emptyStateMessage() }}</p>
         <p>{{ indexingGuidance() }}</p>
         <div class="empty-links app-action-row">
-          <a class="hero-link" [routerLink]="['/scenes']">Browse Scenes</a>
+          <a class="hero-link" [routerLink]="['/scenes']">Browse scenes</a>
           <a class="hero-link secondary" [routerLink]="['/settings/indexing']">Open Indexing</a>
           <a class="hero-link secondary" [routerLink]="['/library']">Browse Library</a>
           <button type="button" class="hero-link secondary" (click)="openEditor()">
@@ -543,6 +563,9 @@
                     <p>{{ rail.subtitle }}</p>
                   }
                   <div class="rail-summary-line">
+                    @if (rail.sourceLabel) {
+                      <span>{{ rail.sourceLabel }}</span>
+                    }
                     <span>{{ rail.summary.sortLabel }}</span>
                     <span>{{ rail.summary.favoritesLabel }}</span>
                     @if (rail.summary.stashLocalFavoritesLabel) {
@@ -551,7 +574,7 @@
                     @if (rail.summary.titleQueryLabel) {
                       <span>{{ rail.summary.titleQueryLabel }}</span>
                     }
-                    <span>{{ rail.summary.limit }} items</span>
+                    <span>Up to {{ rail.summary.limit }} items</span>
                     @if (rail.summary.tagCount > 0) {
                       <span>{{ rail.summary.tagCount }} tags</span>
                     }
@@ -559,6 +582,19 @@
                       <span>{{ rail.summary.studioCount }} studios</span>
                     }
                   </div>
+                  @if (rail.notice) {
+                    <p role="status">{{ rail.notice }}</p>
+                  }
+                  @if (rail.limited || rail.totalKind === 'UNKNOWN') {
+                    <p role="status">
+                      @if (rail.limited) {
+                        Partial results.
+                      }
+                      @if (rail.totalKind === 'UNKNOWN') {
+                        Total scenes: unknown.
+                      }
+                    </p>
+                  }
                 </div>
 
                 <div class="rail-actions app-action-row">
@@ -593,19 +629,25 @@
               </header>
 
               @if (rail.items.length > 0) {
-                <div class="rail-viewport" #railViewport [attr.data-rail-id]="rail.id">
+                <div
+                  class="rail-viewport"
+                  #railViewport
+                  [attr.data-rail-id]="rail.id"
+                  (scroll)="onRailScrolled(rail.id, $event)"
+                  (focusin)="onRailCardFocusIn($event)"
+                >
                   <div class="rail-track">
                     @for (item of rail.items; track item.id) {
                       <app-scene-card
                         class="rail-card"
+                        [attr.data-home-rail-card]="item.id"
                         [item]="item"
                         [requestable]="isRequestable(item)"
                         variant="rail"
                         [primaryLinkMode]="isInternalSceneRoute(item) ? 'scene' : 'external'"
-                        [sceneQueryParams]="
-                          isInternalSceneRoute(item) ? { returnTo: currentRouteUrl() } : null
-                        "
-                        [externalHref]="isInternalSceneRoute(item) ? null : item.viewUrl"
+                        [sceneRouteId]="sceneRouteId(item)"
+                        [sceneQueryParams]="sceneQueryParams(rail.id, item)"
+                        [externalHref]="externalHref(item)"
                         (request)="openRequestModal($event)"
                       />
                     }
@@ -613,8 +655,23 @@
                 </div>
               } @else if (rail.error) {
                 <div class="rail-state error">
-                  <p>{{ rail.error }}</p>
+                  <p role="status">{{ rail.error }}</p>
+                  @if (rail.seeAllLink; as link) {
+                    <a
+                      class="see-all-link"
+                      [routerLink]="[link.path]"
+                      [queryParams]="link.queryParams"
+                    >
+                      {{
+                        link.clearsFilters
+                          ? 'Browse with filters cleared'
+                          : 'Open the supported view'
+                      }}
+                    </a>
+                  }
                 </div>
+              } @else {
+                <p>No scenes matched this rail.</p>
               }
             </section>
           }

@@ -7,6 +7,7 @@ import { TpdbModule } from '../providers/tpdb/tpdb.module';
 import { WhisparrModule } from '../providers/whisparr/whisparr.module';
 import { SceneStatusModule } from '../scene-status/scene-status.module';
 import { TpdbTrendingModule } from '../tpdb-trending/tpdb-trending.module';
+import { DiscoveryCapabilitiesController } from '../discover/discovery-capabilities.controller';
 import { ScenesController } from './scenes.controller';
 import { ScenesService } from './scenes.service';
 
@@ -21,7 +22,7 @@ import { ScenesService } from './scenes.service';
     WhisparrModule,
     TpdbTrendingModule,
   ],
-  controllers: [ScenesController],
+  controllers: [ScenesController, DiscoveryCapabilitiesController],
   providers: [ScenesService],
   exports: [ScenesService],
 })

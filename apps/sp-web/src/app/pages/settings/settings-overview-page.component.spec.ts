@@ -64,4 +64,72 @@ describe('SettingsOverviewPageComponent', () => {
     expect(heroCard?.classList.contains('tone-warn')).toBe(true);
     expect(statusPill?.classList.contains('tone-warn')).toBe(true);
   });
+
+  it('retries the readiness summary after a failed load', async () => {
+    const setupService = {
+      getStatus: vi
+        .fn()
+        .mockReturnValueOnce(throwError(() => new Error('boom')))
+        .mockReturnValue(
+          of({
+            setupComplete: true,
+            required: { stash: true, catalog: true, whisparr: true },
+            catalogProvider: 'STASHDB',
+          }),
+        ),
+    };
+    const setupStatusStore = {
+      sync: vi.fn(),
+    };
+    const healthService = {
+      getStatus: vi.fn().mockReturnValue(
+        of({
+          status: 'ok',
+          database: 'ok',
+          service: 'sp-api',
+          version: '1.2.3',
+        }),
+      ),
+    };
+
+    await TestBed.configureTestingModule({
+      imports: [SettingsOverviewPageComponent],
+      providers: [
+        {
+          provide: SetupService,
+          useValue: setupService,
+        },
+        {
+          provide: SetupStatusStore,
+          useValue: setupStatusStore,
+        },
+        {
+          provide: HealthService,
+          useValue: healthService,
+        },
+      ],
+    }).compileComponents();
+
+    const fixture = TestBed.createComponent(SettingsOverviewPageComponent);
+    fixture.detectChanges();
+    await fixture.whenStable();
+    fixture.detectChanges();
+
+    const retry = fixture.nativeElement.querySelector(
+      '[data-testid="overview-retry"]',
+    ) as HTMLButtonElement | null;
+    expect(retry).toBeTruthy();
+    expect(fixture.nativeElement.textContent).toContain('Unavailable');
+
+    retry?.click();
+    await fixture.whenStable();
+    fixture.detectChanges();
+
+    expect(setupService.getStatus).toHaveBeenCalledTimes(2);
+    expect(fixture.nativeElement.textContent).toContain('3 of 3 required services ready');
+    expect(fixture.nativeElement.textContent).toContain('Healthy');
+    expect(fixture.nativeElement.textContent).not.toContain(
+      'Failed to load the latest integration readiness summary.',
+    );
+  });
 });

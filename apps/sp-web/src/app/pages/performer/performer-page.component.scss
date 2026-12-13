@@ -2,13 +2,12 @@
   display: block;
   min-height: 100dvh;
   color: var(--text-primary);
-  background:
-    linear-gradient(
-      180deg,
-      color-mix(in srgb, var(--app-bg) 84%, var(--surface-raised)) 0%,
-      color-mix(in srgb, var(--app-bg) 92%, var(--surface-2)) 22%,
-      var(--app-bg) 55%
-    );
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--app-bg) 84%, var(--surface-raised)) 0%,
+    color-mix(in srgb, var(--app-bg) 92%, var(--surface-2)) 22%,
+    var(--app-bg) 55%
+  );
   font-family: var(--app-font-family);
 }
 
@@ -297,6 +296,10 @@ main > button {
   margin-top: 0.5rem;
 }
 
+.load-more-paused {
+  margin-top: 0.5rem;
+}
+
 @media (max-width: 1080px) {
   .hero-layout {
     grid-template-columns: 1fr;
@@ -315,4 +318,56 @@ main > button {
   .grid {
     grid-template-columns: 1fr;
   }
+}
+
+.discovery-scope {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-block: 0.5rem;
+}
+
+.discovery-link,
+.discovery-chip {
+  max-inline-size: 100%;
+  overflow-wrap: anywhere;
+  scroll-margin-block: 1rem 5rem;
+}
+
+.discovery-link {
+  color: var(--p-primary-color);
+  text-decoration: underline;
+}
+
+.discovery-link[aria-current] {
+  font-weight: 700;
+}
+
+.discovery-chip {
+  padding: 0.25rem 0.6rem;
+  border: 1px solid var(--p-content-border-color);
+  border-radius: 1rem;
+  background: var(--p-content-background);
+  color: var(--p-text-color);
+  cursor: pointer;
+}
+
+.discovery-chip:focus-visible,
+.discovery-link:focus-visible {
+  outline: 2px solid var(--p-primary-color);
+  outline-offset: 2px;
+}
+
+h1,
+.hierarchy-title {
+  overflow-wrap: anywhere;
+}
+
+.discovery-count {
+  color: var(--p-text-muted-color);
+}
+.tag-option-label {
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }

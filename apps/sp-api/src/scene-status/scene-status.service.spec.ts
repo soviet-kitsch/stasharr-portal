@@ -7,7 +7,10 @@ import { IndexingService } from '../indexing/indexing.service';
 import { IntegrationsService } from '../integrations/integrations.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { CatalogProviderService } from '../providers/catalog/catalog-provider.service';
-import { StashAdapter } from '../providers/stash/stash.adapter';
+import {
+  StashAdapter,
+  StashAvailabilityIncompleteException,
+} from '../providers/stash/stash.adapter';
 import { WhisparrAdapter } from '../providers/whisparr/whisparr.adapter';
 import { SceneStatusService } from './scene-status.service';
 
@@ -134,6 +137,17 @@ describe('SceneStatusService', () => {
       await expect(service.resolveForScene('scene-1')).resolves.toEqual({
         state: 'NOT_REQUESTED',
       });
+    });
+
+    it('does not cache an incomplete Stash answer as a negative', async () => {
+      findScenesByStashIdMock.mockRejectedValue(
+        new StashAvailabilityIncompleteException(),
+      );
+
+      await service.resolveForScene('scene-1');
+      await service.resolveForScene('scene-1');
+
+      expect(findScenesByStashIdMock).toHaveBeenCalledTimes(2);
     });
 
     it('returns a fresh indexed lifecycle without provider lookups', async () => {

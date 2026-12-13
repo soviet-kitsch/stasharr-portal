@@ -133,16 +133,51 @@
       class="section controls-shell app-section-panel app-control-shell"
       aria-label="Performer scene filters"
     >
-      <h2>Scenes</h2>
+      <h2 #scenesHeading tabindex="-1">Scenes</h2>
+      @if (discovery().notice; as notice) {
+        <p role="status">{{ notice }}</p>
+      }
+      @if (sceneSelectionNotice(); as notice) {
+        <p role="status">
+          {{ notice.message }}
+          <a
+            class="discovery-link"
+            [routerLink]="[]"
+            [queryParams]="notice.actionQueryParams"
+            queryParamsHandling="merge"
+          >
+            {{ notice.actionLabel }}
+          </a>
+        </p>
+      }
+      @if (trendingChoices().length) {
+        <nav class="discovery-scope" aria-label="Trending by source">
+          @for (choice of trendingChoices(); track choice.source) {
+            <a
+              class="discovery-link"
+              [routerLink]="[]"
+              [queryParams]="{ sort: 'TRENDING', source: choice.source }"
+              queryParamsHandling="merge"
+              [attr.aria-current]="
+                sceneSelection().source === choice.source && sceneSelection().sort === 'TRENDING'
+                  ? 'true'
+                  : null
+              "
+            >
+              {{ choice.label }} Trending
+            </a>
+          }
+        </nav>
+      }
       <div class="controls-row">
         <div class="control-field app-control-field">
           <span class="app-control-label">Sort</span>
           <div class="sort-with-direction app-control-inline">
             <p-select
               inputId="performer-sort"
-              [ngModel]="sceneSort()"
+              [ngModel]="sceneSelection().sort"
               (ngModelChange)="onSceneSortChanged($event)"
-              [options]="sceneSortOptions"
+              [options]="sceneSortOptions()"
               optionLabel="label"
               optionValue="value"
               [appendTo]="'body'"
@@ -153,6 +188,7 @@
               class="sort-direction-toggle app-sort-direction-toggle"
               [attr.aria-label]="sceneSortDirectionToggleLabel()"
               [attr.title]="sceneSortDirectionToggleLabel()"
+              [disabled]="discovery().capabilities !== null && sceneSelection().sort === 'TRENDING'"
               (click)="toggleSceneSortDirection()"
             >
               <i [class]="sceneSortDirectionIconClass()" aria-hidden="true"></i>
@@ -160,24 +196,28 @@
           </div>
         </div>
 
-        <label class="control-field checkbox-field app-control-field">
-          <span class="app-control-label">Only Favorite Studios</span>
-          <label class="toggle-label">
-            <p-toggleswitch
-              inputId="performer-favorite-studios"
-              [ngModel]="onlyFavoriteStudios()"
-              (ngModelChange)="onOnlyFavoriteStudiosChanged($event)"
-            />
-            <span>Enabled</span>
+        @if (favoriteStudioSupported()) {
+          <label class="control-field checkbox-field app-control-field">
+            <span class="app-control-label">Only Favorite Studios</span>
+            <label class="toggle-label">
+              <p-toggleswitch
+                inputId="performer-favorite-studios"
+                [ngModel]="onlyFavoriteStudios()"
+                (ngModelChange)="onOnlyFavoriteStudiosChanged($event)"
+              />
+              <span>Enabled</span>
+            </label>
           </label>
-        </label>
+        } @else {
+          <small>Favorite studio filtering is unavailable for {{ sceneSourceLabel() }}.</small>
+        }
 
         @if (showSourceFilter()) {
           <label class="control-field app-control-field">
             <span class="app-control-label">Source</span>
             <p-select
               inputId="performer-scenes-source"
-              [ngModel]="selectedSource()"
+              [ngModel]="sceneSelection().source"
               (ngModelChange)="onSceneSourceChanged($event)"
               [options]="sourceOptions()"
               optionLabel="label"
@@ -195,6 +235,7 @@
             <span class="app-control-label">Studios</span>
             <p-multiselect
               inputId="performer-studios"
+              [selectionLimit]="sceneBounds()?.maxStudios"
               [ngModel]="studioSelectedIds()"
               (ngModelChange)="onStudioSelectionChanged($event)"
               (onFilter)="onStudioFilterChanged($event.filter)"
@@ -226,11 +267,15 @@
           <label class="control-field app-control-field">
             <span class="app-control-label">Tags</span>
             <p-multiselect
+              #tagPicker
               inputId="performer-tags"
+              [selectionLimit]="sceneBounds()?.maxTags"
               [ngModel]="tagSelectedIds()"
               (ngModelChange)="onTagSelectionChanged($event)"
               (onFilter)="onTagFilterChanged($event.filter)"
+              (onPanelShow)="onTagFilterPanelShow(tagPicker, $event)"
               (onPanelHide)="onTagFilterPanelHide()"
+              [panelStyle]="tagPanelStyle"
               [filter]="true"
               [filterValue]="tagSearchTerm()"
               filterPlaceHolder="Search scene tags"
@@ -247,13 +292,99 @@
               panelStyleClass="app-overlay-panel"
               placeholder="Select tags"
               scrollHeight="16rem"
-            />
+            >
+              <ng-template #item let-option>
+                <span class="tag-option-label">{{ option.label }}</span>
+              </ng-template>
+            </p-multiselect>
           </label>
         </div>
       </div>
+
+      @if (discovery().capabilities) {
+        <div class="discovery-scope" aria-label="Scene filters in use">
+          @if (sceneSelection().source !== 'ALL') {
+            <button
+              type="button"
+              class="discovery-chip"
+              (click)="clearSceneSource(); scenesHeading.focus()"
+              [attr.aria-label]="'Remove source filter ' + sceneSourceLabel()"
+            >
+              {{ sceneSourceLabel() }} <span aria-hidden="true">&times;</span>
+            </button>
+          }
+          @if (sceneSelection().sort !== 'DATE' || sceneSortDirection() !== 'DESC') {
+            <button
+              type="button"
+              class="discovery-chip"
+              (click)="clearSceneSort(); scenesHeading.focus()"
+              [attr.aria-label]="'Reset sort for ' + sceneSourceLabel()"
+            >
+              {{ sceneSourceLabel() }} · Sort: {{ sceneSortLabel() }}
+              <span aria-hidden="true">&times;</span>
+            </button>
+          }
+
+          @for (studio of selectedStudios(); track studio.id) {
+            <button
+              type="button"
+              class="discovery-chip"
+              (click)="removeStudioChip(studio.id); scenesHeading.focus()"
+              [attr.aria-label]="
+                'Remove studio filter ' + studio.label + ' from ' + sceneSourceLabel()
+              "
+            >
+              {{ sceneSourceLabel() }} · Studio: {{ studio.label }}
+              <span aria-hidden="true">&times;</span>
+            </button>
+          }
+          @if (onlyFavoriteStudios()) {
+            <button
+              type="button"
+              class="discovery-chip"
+              (click)="onOnlyFavoriteStudiosChanged(false); scenesHeading.focus()"
+              [attr.aria-label]="'Remove favorite studio filter for ' + sceneSourceLabel()"
+            >
+              {{ sceneSourceLabel() }} · Favorite studios <span aria-hidden="true">&times;</span>
+            </button>
+          }
+          @for (tag of selectedTags(); track tag.id) {
+            <button
+              type="button"
+              class="discovery-chip"
+              (click)="removeTagChip(tag.id); scenesHeading.focus()"
+              [attr.aria-label]="'Remove tag filter ' + tag.name + ' from ' + sceneSourceLabel()"
+            >
+              {{ sceneSourceLabel() }} · Tag: {{ tag.name }} <span aria-hidden="true">&times;</span>
+            </button>
+          }
+        </div>
+      }
     </section>
 
-    @if (loadingScenes()) {
+    @if (scenesPage() > 0) {
+      <p class="discovery-count" role="status">
+        Total scenes: {{ scenesCountText() }}.
+        @if (scenesLimited()) {
+          Partial results.
+        }
+      </p>
+    }
+
+    @if (sceneSelection().unavailable) {
+      <p role="status">
+        {{ sceneSelection().reason ?? 'No configured source can show scenes here.' }}
+      </p>
+    } @else if (sceneFilterIssues().length > 0) {
+      <div role="status" class="discovery-count">
+        <p>{{ sceneSourceLabel() }} cannot use this filter selection.</p>
+        <ul>
+          @for (issue of sceneFilterIssues(); track issue) {
+            <li>{{ issue }}</li>
+          }
+        </ul>
+      </div>
+    } @else if (loadingScenes()) {
       <div class="app-blocking-loader" role="status" aria-live="polite">
         <p-progressspinner
           styleClass="app-blocking-spinner"
@@ -265,7 +396,7 @@
     } @else if (scenesError()) {
       <p-message severity="error" styleClass="app-page-message">{{ scenesError() }}</p-message>
       <button type="button" (click)="retryInitialScenesLoad()">Retry</button>
-    } @else if (!hasScenes()) {
+    } @else if (!hasScenes() && !loadMoreScenesPaused()) {
       <p class="state">No scenes found for this performer and filters.</p>
     } @else {
       <section class="grid">
@@ -283,11 +414,25 @@
           />
         }
       </section>
+    }
 
+    @if (
+      !loadingScenes() &&
+      !scenesError() &&
+      !sceneSelection().unavailable &&
+      !sceneFilterIssues().length
+    ) {
       <div #loadMoreSentinel class="load-sentinel"></div>
 
       @if (loadingMoreScenes()) {
         <p class="state">Loading more scenes...</p>
+      }
+
+      @if (loadMoreScenesPaused()) {
+        <div class="load-more-paused">
+          <p class="state">No new results on this page.</p>
+          <button type="button" (click)="continueLoadMoreScenes()">Load next page</button>
+        </div>
       }
 
       @if (loadMoreScenesError()) {

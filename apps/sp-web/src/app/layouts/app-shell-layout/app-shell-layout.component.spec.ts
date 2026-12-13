@@ -1,4 +1,4 @@
-import { signal } from '@angular/core';
+import { Component, signal } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { Router, provideRouter } from '@angular/router';
 import { of } from 'rxjs';
@@ -9,6 +9,22 @@ import { AppNotificationsService } from '../../core/notifications/app-notificati
 import { SetupService } from '../../core/api/setup.service';
 import { SetupStatusResponse } from '../../core/api/setup.types';
 import { AppShellLayoutComponent } from './app-shell-layout.component';
+
+@Component({
+  selector: 'app-shell-test-page',
+  template: '<main data-testid="routed-page-main">Routed page</main>',
+})
+class ShellTestPageComponent {}
+
+const SHELL_TEST_ROUTES = [
+  'home',
+  'scenes',
+  'acquisition',
+  'library',
+  'performers',
+  'studios',
+  'settings',
+].map((path) => ({ path, component: ShellTestPageComponent }));
 
 describe('AppShellLayoutComponent', () => {
   function installMatchMedia(isPhone = false) {
@@ -120,17 +136,15 @@ describe('AppShellLayoutComponent', () => {
     };
   }
 
-  async function renderComponent(
-    {
-      setupStatus = buildSetupStatus(),
-      runtimeHealth = buildRuntimeHealth(),
-      isPhone = false,
-    }: {
-      setupStatus?: SetupStatusResponse;
-      runtimeHealth?: RuntimeHealthResponse;
-      isPhone?: boolean;
-    } = {},
-  ) {
+  async function renderComponent({
+    setupStatus = buildSetupStatus(),
+    runtimeHealth = buildRuntimeHealth(),
+    isPhone = false,
+  }: {
+    setupStatus?: SetupStatusResponse;
+    runtimeHealth?: RuntimeHealthResponse;
+    isPhone?: boolean;
+  } = {}) {
     const viewport = installMatchMedia(isPhone);
     const runtimeHealthState = signal(runtimeHealth);
     const authStatus = signal({
@@ -165,7 +179,7 @@ describe('AppShellLayoutComponent', () => {
     await TestBed.configureTestingModule({
       imports: [AppShellLayoutComponent],
       providers: [
-        provideRouter([]),
+        provideRouter(SHELL_TEST_ROUTES),
         {
           provide: AuthService,
           useValue: authService,
@@ -482,5 +496,168 @@ describe('AppShellLayoutComponent', () => {
     expect(banner?.textContent).toContain('Repair needed');
     expect(banner?.textContent).toContain('Whisparr needs repair.');
     expect(banner?.textContent).not.toContain('Stash is currently unavailable.');
+  });
+
+  it('names every collapsed desktop link, marks the current page, and leaves the main landmark to the routed page', async () => {
+    const { fixture, router } = await renderComponent();
+
+    await router.navigateByUrl('/home');
+    fixture.detectChanges();
+    await fixture.whenStable();
+    fixture.detectChanges();
+
+    const collapseButton = fixture.nativeElement.querySelector(
+      '.collapse-btn',
+    ) as HTMLButtonElement;
+    collapseButton.click();
+    fixture.detectChanges();
+
+    const navLinks = Array.from(
+      fixture.nativeElement.querySelectorAll('a.nav-item') as NodeListOf<HTMLAnchorElement>,
+    );
+
+    expect(navLinks).toHaveLength(7);
+    expect(navLinks.map((link) => link.getAttribute('aria-label'))).toEqual([
+      'Home',
+      'Scenes',
+      'Acquisition',
+      'Library',
+      'Performers',
+      'Studios',
+      'Settings',
+    ]);
+    expect(
+      navLinks.find((link) => link.getAttribute('aria-label') === 'Scenes')?.textContent?.trim(),
+    ).toBe('');
+
+    const currentLinks = navLinks.filter((link) => link.getAttribute('aria-current') === 'page');
+
+    expect(currentLinks).toHaveLength(1);
+    expect(currentLinks[0]?.getAttribute('href')).toContain('/home');
+
+    const content = fixture.nativeElement.querySelector('.content') as HTMLElement | null;
+
+    expect(content?.tagName).toBe('DIV');
+    expect(fixture.nativeElement.querySelector('.layout > main')).toBeNull();
+    expect(content?.querySelectorAll('main')).toHaveLength(1);
+  });
+
+  it('opens More as a modal dialog, moves focus inside, contains Tab and returns focus on Escape', async () => {
+    const { fixture } = await renderComponent({ isPhone: true });
+    const moreTrigger = fixture.nativeElement.querySelector(
+      '[data-testid="mobile-more-trigger"]',
+    ) as HTMLButtonElement;
+
+    moreTrigger.focus();
+    moreTrigger.click();
+    fixture.detectChanges();
+    await fixture.whenStable();
+    fixture.detectChanges();
+
+    const sheet = fixture.nativeElement.querySelector(
+      '[data-testid="mobile-more-sheet"]',
+    ) as HTMLElement | null;
+    const firstItem = sheet?.querySelector('a.mobile-more-item') as HTMLAnchorElement | null;
+    const lastItem = sheet?.querySelector('.mobile-logout-btn') as HTMLButtonElement | null;
+
+    expect(sheet?.getAttribute('role')).toBe('dialog');
+    expect(sheet?.getAttribute('aria-modal')).toBe('true');
+    expect(moreTrigger.getAttribute('aria-expanded')).toBe('true');
+    expect(moreTrigger.getAttribute('aria-controls')).toBe('mobile-more-sheet');
+    expect(moreTrigger.getAttribute('aria-haspopup')).toBe('dialog');
+    expect(sheet?.contains(document.activeElement)).toBe(true);
+    expect(document.activeElement).toBe(firstItem);
+
+    lastItem?.focus();
+    lastItem?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true }));
+    expect(document.activeElement).toBe(firstItem);
+
+    firstItem?.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Tab', shiftKey: true, bubbles: true }),
+    );
+    expect(document.activeElement).toBe(lastItem);
+
+    firstItem?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    fixture.detectChanges();
+
+    expect(fixture.nativeElement.querySelector('[data-testid="mobile-more-sheet"]')).toBeNull();
+    expect(document.activeElement).toBe(moreTrigger);
+    expect(moreTrigger.getAttribute('aria-expanded')).toBe('false');
+    expect(moreTrigger.getAttribute('aria-controls')).toBeNull();
+  });
+
+  it('keeps More secondary current state, closes from the backdrop and closes on route changes', async () => {
+    const { fixture, router } = await renderComponent({ isPhone: true });
+
+    await router.navigateByUrl('/settings');
+    fixture.detectChanges();
+    await fixture.whenStable();
+    fixture.detectChanges();
+
+    const moreTrigger = fixture.nativeElement.querySelector(
+      '[data-testid="mobile-more-trigger"]',
+    ) as HTMLButtonElement;
+
+    moreTrigger.click();
+    fixture.detectChanges();
+    await fixture.whenStable();
+    fixture.detectChanges();
+
+    const settingsLink = fixture.nativeElement.querySelector(
+      '[data-testid="mobile-settings-link"]',
+    ) as HTMLAnchorElement | null;
+
+    expect(settingsLink?.getAttribute('aria-current')).toBe('page');
+
+    const backdrop = fixture.nativeElement.querySelector(
+      '.mobile-more-backdrop',
+    ) as HTMLButtonElement;
+
+    expect(backdrop.getAttribute('tabindex')).toBe('-1');
+    backdrop.click();
+    fixture.detectChanges();
+
+    expect(fixture.nativeElement.querySelector('[data-testid="mobile-more-sheet"]')).toBeNull();
+    expect(document.activeElement).toBe(moreTrigger);
+
+    moreTrigger.click();
+    fixture.detectChanges();
+    await fixture.whenStable();
+    fixture.detectChanges();
+    expect(fixture.nativeElement.querySelector('[data-testid="mobile-more-sheet"]')).toBeTruthy();
+
+    await router.navigateByUrl('/library');
+    fixture.detectChanges();
+    await fixture.whenStable();
+    fixture.detectChanges();
+
+    expect(fixture.nativeElement.querySelector('[data-testid="mobile-more-sheet"]')).toBeNull();
+    expect(
+      fixture.nativeElement
+        .querySelector('a.mobile-nav-item[aria-current="page"]')
+        ?.getAttribute('href'),
+    ).toContain('/library');
+  });
+
+  it('closes More when the viewport leaves the phone shell', async () => {
+    const { fixture, viewport } = await renderComponent({ isPhone: true });
+
+    (
+      fixture.nativeElement.querySelector('[data-testid="mobile-more-trigger"]') as HTMLElement
+    ).click();
+    fixture.detectChanges();
+    await fixture.whenStable();
+    fixture.detectChanges();
+
+    expect(fixture.nativeElement.querySelector('[data-testid="mobile-more-sheet"]')).toBeTruthy();
+
+    viewport.setMatches(false);
+    fixture.detectChanges();
+    await fixture.whenStable();
+    fixture.detectChanges();
+
+    expect(fixture.nativeElement.querySelector('[data-testid="mobile-more-sheet"]')).toBeNull();
+    expect(fixture.nativeElement.querySelector('[data-testid="mobile-bottom-nav"]')).toBeNull();
+    expect(fixture.nativeElement.querySelector('[data-testid="desktop-sidebar"]')).toBeTruthy();
   });
 });

@@ -3,6 +3,7 @@ import { of } from 'rxjs';
 import { catchError, finalize } from 'rxjs/operators';
 import { Message } from 'primeng/message';
 import { ProgressSpinner } from 'primeng/progressspinner';
+import { ButtonDirective } from 'primeng/button';
 import { HealthService } from '../../core/api/health.service';
 import { HealthStatusResponse } from '../../core/api/health.types';
 import { integrationLabel } from '../../core/api/integrations.types';
@@ -12,7 +13,7 @@ import { SetupStatusResponse, summarizeDegradedSetupState } from '../../core/api
 
 @Component({
   selector: 'app-settings-overview-page',
-  imports: [Message, ProgressSpinner],
+  imports: [Message, ProgressSpinner, ButtonDirective],
   templateUrl: './settings-overview-page.component.html',
   styleUrl: './settings-overview-page.component.scss',
 })
@@ -36,11 +37,17 @@ export class SettingsOverviewPageComponent implements OnInit {
       return 0;
     }
 
-    return Number(status.required.catalog) + Number(status.required.stash) + Number(status.required.whisparr);
+    return (
+      Number(status.required.catalog) +
+      Number(status.required.stash) +
+      Number(status.required.whisparr)
+    );
   });
 
   protected readonly progressSummary = computed(() =>
-    this.setupStatus() ? `${this.readyCount()} of 3 required services ready` : 'Required service status unavailable',
+    this.setupStatus()
+      ? `${this.readyCount()} of 3 required services ready`
+      : 'Required service status unavailable',
   );
 
   protected readonly catalogProviderLabel = computed(() => {
@@ -77,6 +84,10 @@ export class SettingsOverviewPageComponent implements OnInit {
   });
 
   ngOnInit(): void {
+    this.loadOverview();
+  }
+
+  protected retry(): void {
     this.loadOverview();
   }
 

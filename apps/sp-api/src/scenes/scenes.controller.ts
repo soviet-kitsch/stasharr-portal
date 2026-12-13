@@ -30,6 +30,12 @@ export class ScenesController {
       query.studioName
         ? { name: query.studioName, parentName: query.studioParentName }
         : undefined,
+      {
+        ...(query.cursor ? { cursor: query.cursor } : {}),
+        ...(query.retryFailed !== undefined
+          ? { retryFailed: query.retryFailed }
+          : {}),
+      },
     );
   }
 

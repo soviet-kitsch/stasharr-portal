@@ -28,6 +28,20 @@
     <div class="controls-header app-control-shell__header">
       <span class="controls-title app-control-title">Local Library</span>
       <div class="controls-actions app-action-row">
+        @if (compactViewport()) {
+          <button
+            type="button"
+            class="filters-toggle"
+            aria-controls="library-secondary-filters"
+            [attr.aria-expanded]="!secondaryFiltersHidden()"
+            (click)="toggleSecondaryFilters()"
+          >
+            Filters
+            @if (secondaryFilterCount() > 0) {
+              <span class="filters-count"> ({{ secondaryFilterCount() }})</span>
+            }
+          </button>
+        }
         <button
           type="button"
           class="reset-filters-button"
@@ -40,9 +54,9 @@
       </div>
     </div>
 
-    <div class="controls-row app-control-grid">
-      <label class="control-field app-control-field">
-        <span>Source</span>
+    <div class="controls-row controls-primary app-control-grid">
+      <label class="control-field control-field--source app-control-field">
+        <span class="app-control-label">Source</span>
         <p-select
           inputId="library-source"
           [ngModel]="selectedSource()"
@@ -55,85 +69,6 @@
         />
       </label>
 
-      <label class="control-field control-field--query app-control-field">
-        <span class="app-control-label">Text Query</span>
-        <input
-          class="app-control-input"
-          type="search"
-          inputmode="search"
-          [ngModel]="queryTerm()"
-          (ngModelChange)="onQueryChanged($event)"
-          placeholder="Search titles, descriptions, or studios"
-        />
-      </label>
-
-      <label class="control-field control-field--studio app-control-field">
-        <span class="app-control-label">Studio Filter</span>
-        <p-multiselect
-          inputId="library-studios"
-          [ngModel]="studioSelectedIdsModel()"
-          (ngModelChange)="onStudioSelectionChanged($event)"
-          (onFilter)="onStudioFilterChanged($event.filter)"
-          (onPanelHide)="onStudioFilterPanelHide()"
-          [filter]="true"
-          [filterValue]="studioSearchTerm()"
-          filterPlaceHolder="Search local studios"
-          [loading]="studioSearchLoading()"
-          [options]="studioSelectOptions()"
-          optionLabel="label"
-          optionValue="value"
-          [showToggleAll]="false"
-          display="chip"
-          [emptyMessage]="studioSelectEmptyMessage()"
-          [emptyFilterMessage]="studioSelectEmptyMessage()"
-          [resetFilterOnHide]="true"
-          [appendTo]="'body'"
-          panelStyleClass="app-overlay-panel"
-          placeholder="Choose local studios"
-          scrollHeight="16rem"
-        />
-      </label>
-
-      <label class="control-field control-field--tag app-control-field">
-        <span class="app-control-label">Tag Filter</span>
-        <div class="tag-input-row app-control-inline">
-          <p-multiselect
-            inputId="library-tags"
-            [ngModel]="selectedTagIdsModel()"
-            (ngModelChange)="onTagSelectionChanged($event)"
-            (onFilter)="onTagFilterChanged($event.filter)"
-            (onPanelHide)="onTagFilterPanelHide()"
-            [filter]="true"
-            [filterValue]="tagSearchTerm()"
-            filterPlaceHolder="Search local tags"
-            [loading]="tagSearchLoading()"
-            [options]="tagSelectOptions()"
-            optionLabel="label"
-            optionValue="value"
-            [showToggleAll]="false"
-            display="chip"
-            [emptyMessage]="tagSelectEmptyMessage()"
-            [emptyFilterMessage]="tagSelectEmptyMessage()"
-            [resetFilterOnHide]="true"
-            [appendTo]="'body'"
-            panelStyleClass="app-overlay-panel"
-            placeholder="Select matching tags"
-            scrollHeight="16rem"
-          />
-          <p-select
-            class="tag-mode-select"
-            inputId="library-tag-mode"
-            [ngModel]="selectedTagMode()"
-            (ngModelChange)="onTagMatchModeChanged($event)"
-            [options]="tagMatchOptions"
-            optionLabel="label"
-            optionValue="value"
-            [appendTo]="'body'"
-            panelStyleClass="app-overlay-panel"
-          />
-        </div>
-      </label>
-
       <div class="control-field control-field--sort app-control-field">
         <span class="app-control-label">Sort By</span>
         <div class="sort-with-direction app-control-inline">
@@ -141,7 +76,7 @@
             inputId="library-sort"
             [ngModel]="selectedSort()"
             (ngModelChange)="onSortChanged($event)"
-            [options]="sortOptions"
+            [options]="sortOptionsForViewport()"
             optionLabel="label"
             optionValue="value"
             [appendTo]="'body'"
@@ -159,41 +94,18 @@
         </div>
       </div>
 
-      <div class="control-field control-field--favorites app-control-field">
-        <span class="app-control-label">Local Favorite Overlays</span>
-        <div class="local-favorites-toggles">
-          <button
-            type="button"
-            class="filter-toggle"
-            [class.is-active]="favoritePerformersOnly()"
-            [attr.aria-pressed]="favoritePerformersOnly()"
-            (click)="onFavoritePerformersOnlyChanged(!favoritePerformersOnly())"
-          >
-            Favorite performers
-          </button>
-          <button
-            type="button"
-            class="filter-toggle"
-            [class.is-active]="favoriteStudiosOnly()"
-            [attr.aria-pressed]="favoriteStudiosOnly()"
-            (click)="onFavoriteStudiosOnlyChanged(!favoriteStudiosOnly())"
-          >
-            Favorite studios
-          </button>
-          <button
-            type="button"
-            class="filter-toggle"
-            [class.is-active]="favoriteTagsOnly()"
-            [attr.aria-pressed]="favoriteTagsOnly()"
-            (click)="onFavoriteTagsOnlyChanged(!favoriteTagsOnly())"
-          >
-            Favorite tags
-          </button>
-        </div>
-      </div>
+      <label class="control-field control-field--query app-control-field">
+        <span class="app-control-label">Text Query</span>
+        <input
+          class="app-control-input"
+          type="search"
+          inputmode="search"
+          [ngModel]="queryTerm()"
+          (ngModelChange)="onQueryChanged($event)"
+          placeholder="Search titles, descriptions, or studios"
+        />
+      </label>
     </div>
-
-    <p class="controls-note app-control-note">{{ libraryControlsNote() }}</p>
 
     @if (hasNarrowingFilters()) {
       <div class="active-filters" data-testid="library-active-filters">
@@ -243,10 +155,133 @@
         </div>
       </div>
     }
+
+    <div
+      id="library-secondary-filters"
+      class="controls-secondary app-control-grid"
+      [attr.hidden]="secondaryFiltersHidden() ? '' : null"
+    >
+      <label class="control-field control-field--studio app-control-field">
+        <span class="app-control-label">Studio Filter</span>
+        <p-multiselect
+          inputId="library-studios"
+          [ngModel]="studioSelectedIdsModel()"
+          (ngModelChange)="onStudioSelectionChanged($event)"
+          (onFilter)="onStudioFilterChanged($event.filter)"
+          (onPanelHide)="onStudioFilterPanelHide()"
+          [filter]="true"
+          [filterValue]="studioSearchTerm()"
+          filterPlaceHolder="Search local studios"
+          [loading]="studioSearchLoading()"
+          [options]="studioSelectOptions()"
+          optionLabel="label"
+          optionValue="value"
+          [showToggleAll]="false"
+          display="chip"
+          [emptyMessage]="studioSelectEmptyMessage()"
+          [emptyFilterMessage]="studioSelectEmptyMessage()"
+          [resetFilterOnHide]="true"
+          [appendTo]="'body'"
+          [panelStyle]="libraryOverlayPanelStyle"
+          panelStyleClass="app-overlay-panel library-overlay-panel"
+          placeholder="Choose local studios"
+          scrollHeight="16rem"
+        >
+          <ng-template #item let-option>
+            <span class="library-overlay-option">{{ option.label }}</span>
+          </ng-template>
+        </p-multiselect>
+      </label>
+
+      <label class="control-field control-field--tag app-control-field">
+        <span class="app-control-label">Tag Filter</span>
+        <div class="tag-input-row app-control-inline">
+          <p-multiselect
+            inputId="library-tags"
+            [ngModel]="selectedTagIdsModel()"
+            (ngModelChange)="onTagSelectionChanged($event)"
+            (onFilter)="onTagFilterChanged($event.filter)"
+            (onPanelHide)="onTagFilterPanelHide()"
+            [filter]="true"
+            [filterValue]="tagSearchTerm()"
+            filterPlaceHolder="Search local tags"
+            [loading]="tagSearchLoading()"
+            [options]="tagSelectOptions()"
+            optionLabel="label"
+            optionValue="value"
+            [showToggleAll]="false"
+            display="chip"
+            [emptyMessage]="tagSelectEmptyMessage()"
+            [emptyFilterMessage]="tagSelectEmptyMessage()"
+            [resetFilterOnHide]="true"
+            [appendTo]="'body'"
+            [panelStyle]="libraryOverlayPanelStyle"
+            panelStyleClass="app-overlay-panel library-overlay-panel"
+            placeholder="Select matching tags"
+            scrollHeight="16rem"
+          >
+            <ng-template #item let-option>
+              <span class="library-overlay-option">{{ option.label }}</span>
+            </ng-template>
+          </p-multiselect>
+          <p-select
+            class="tag-mode-select"
+            inputId="library-tag-mode"
+            [ngModel]="selectedTagMode()"
+            (ngModelChange)="onTagMatchModeChanged($event)"
+            [options]="tagMatchOptions"
+            optionLabel="label"
+            optionValue="value"
+            [appendTo]="'body'"
+            panelStyleClass="app-overlay-panel"
+          />
+        </div>
+      </label>
+
+      <div class="control-field control-field--favorites app-control-field">
+        <span class="app-control-label">Local Favorite Overlays</span>
+        <div class="local-favorites-toggles">
+          <button
+            type="button"
+            class="filter-toggle"
+            [class.is-active]="favoritePerformersOnly()"
+            [attr.aria-pressed]="favoritePerformersOnly()"
+            (click)="onFavoritePerformersOnlyChanged(!favoritePerformersOnly())"
+          >
+            Favorite performers
+          </button>
+          <button
+            type="button"
+            class="filter-toggle"
+            [class.is-active]="favoriteStudiosOnly()"
+            [attr.aria-pressed]="favoriteStudiosOnly()"
+            (click)="onFavoriteStudiosOnlyChanged(!favoriteStudiosOnly())"
+          >
+            Favorite studios
+          </button>
+          <button
+            type="button"
+            class="filter-toggle"
+            [class.is-active]="favoriteTagsOnly()"
+            [attr.aria-pressed]="favoriteTagsOnly()"
+            (click)="onFavoriteTagsOnlyChanged(!favoriteTagsOnly())"
+          >
+            Favorite tags
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <p class="controls-note app-control-note">{{ libraryControlsNote() }}</p>
   </section>
 
   @if (loading()) {
-    <div class="app-blocking-loader" role="status" aria-live="polite">
+    <div
+      class="app-blocking-loader"
+      role="status"
+      aria-live="polite"
+      data-testid="library-loading-state"
+    >
       <p-progressspinner
         styleClass="app-blocking-spinner"
         strokeWidth="4"
@@ -255,9 +290,16 @@
       <p>Loading local library...</p>
     </div>
   } @else if (error()) {
-    <p-message severity="error" styleClass="app-page-message">{{ error() }}</p-message>
-    <button type="button" class="retry-button" (click)="retryInitialLoad()">Retry</button>
-  } @else if (!hasItems()) {
+    <section
+      class="state-shell error-shell app-state-block"
+      role="alert"
+      data-testid="library-error-state"
+    >
+      <h2>Could not load the local library</h2>
+      <p class="state-copy app-state-copy">{{ error() }}</p>
+      <button type="button" class="retry-button" (click)="retryInitialLoad()">Retry</button>
+    </section>
+  } @else if (!hasItems() && !loadMorePaused()) {
     <section class="state-shell empty-shell app-state-block" data-testid="library-empty-state">
       <h2>{{ emptyStateTitle() }}</h2>
       <p class="state-copy app-state-copy">{{ emptyStateMessage() }}</p>
@@ -285,27 +327,57 @@
       </div>
     </section>
   } @else {
-    <section class="grid">
-      @for (item of items(); track item.id) {
-        <app-scene-card
-          [item]="item"
-          [primaryLinkMode]="item.activeCatalogSceneId ? 'scene' : 'external'"
-          [sceneRouteId]="item.activeCatalogSceneId"
-          [sceneQueryParams]="item.activeCatalogSceneId ? { returnTo: currentRouteUrl() } : null"
-          [externalHref]="item.activeCatalogSceneId ? null : item.viewUrl"
-          studioBadgeRoute="library"
-          [topBadges]="localCardBadges.concat(librarySourceBadges(item))"
-          [footerLink]="libraryFooterLink(item)"
-          [footerLinkLabel]="item.activeCatalogSceneId ? 'View in Stash' : null"
-          [footerBadgeLabel]="item.activeCatalogSceneId ? null : 'Local only'"
-        />
-      }
-    </section>
+    @for (group of resultGroups(); track group.id) {
+      @let linked = group.id === 'linked';
+      <section
+        class="result-group"
+        [attr.data-testid]="'library-group-' + group.id"
+        [attr.aria-labelledby]="'library-' + group.id + '-heading'"
+      >
+        <header class="group-header">
+          <h2 [id]="'library-' + group.id + '-heading'">{{ group.heading }}</h2>
+          <p class="group-meta">{{ group.meta }}</p>
+          @if (group.sources.length > 0) {
+            <p class="group-meta group-sources">{{ group.sources }}</p>
+          }
+          <p class="group-note">{{ group.note }}</p>
+        </header>
 
+        <div class="grid">
+          @for (item of group.items; track item.id) {
+            <app-scene-card
+              [item]="item"
+              [primaryLinkMode]="linked ? 'scene' : 'external'"
+              [sceneRouteId]="linked ? item.activeCatalogSceneId : null"
+              [sceneQueryParams]="linked ? { returnTo: currentRouteUrl() } : null"
+              [externalHref]="linked ? null : item.viewUrl"
+              studioBadgeRoute="library"
+              [topBadges]="localCardBadges.concat(librarySourceBadges(item))"
+              [footerLink]="libraryFooterLink(item)"
+              [footerLinkLabel]="linked ? 'View in Stash' : null"
+              [footerBadgeLabel]="linked ? null : 'Local only'"
+              [attr.data-link-state]="group.id"
+            />
+          }
+        </div>
+      </section>
+    }
+  }
+
+  @if (!loading() && !error()) {
     <div #loadMoreSentinel class="load-sentinel"></div>
 
     @if (loadingMore()) {
       <p class="state">Loading more local scenes...</p>
+    }
+
+    @if (loadMorePaused()) {
+      <div class="load-more-paused">
+        <p class="state">No new results on this page.</p>
+        <button type="button" class="retry-button" (click)="continueLoadMore()">
+          Load next page
+        </button>
+      </div>
     }
 
     @if (loadMoreError()) {

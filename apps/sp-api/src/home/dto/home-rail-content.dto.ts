@@ -22,6 +22,8 @@ export class HomeRailItemDto {
 export class HomeRailContentDto {
   items!: HomeRailItemDto[];
   message!: string | null;
+  /** True when the rail stopped at its configured limit. */
+  limited?: boolean;
 }
 
 export { HOME_RAIL_SOURCE_VALUES };

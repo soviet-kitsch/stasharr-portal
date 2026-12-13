@@ -11,6 +11,12 @@ import {
 } from '@nestjs/common';
 import { RuntimeHealthServiceKey } from '@prisma/client';
 import { RuntimeHealthService } from '../../runtime-health/runtime-health.service';
+import {
+  CatalogFeedRateLimitError,
+  markTimeoutFailure,
+  normalizeFeedCount,
+  parseRetryAfterMs,
+} from '../catalog/catalog-feed-error';
 import { fetchWithTimeout } from '../fetch-with-timeout';
 
 export interface StashdbAdapterBaseConfig {
@@ -160,9 +166,21 @@ export interface StashdbStudioFeedItem {
   }>;
 }
 
+export type StashdbFeedTotalKind = 'EXACT' | 'ESTIMATED' | 'UNKNOWN';
+
 export interface StashdbStudiosFeedResult {
   total: number;
   studios: StashdbStudioFeedItem[];
+  /** Additive honesty flag; absent means the legacy exact count is retained. */
+  totalKind?: StashdbFeedTotalKind;
+  /** True only when a bounded local pool could not cover the advertised order. */
+  limited?: boolean;
+  /**
+   * Highest row offset (count of unique rows) this result can actually reach
+   * from its bounded pool. Directory consumers use it to stop advertising pages
+   * past the last reachable row; absent means it equals `total`.
+   */
+  reachableTotal?: number;
 }
 
 export interface StashdbStudioUrl {
@@ -230,6 +248,12 @@ export interface StashdbScene {
   releaseDate: string | null;
   productionDate: string | null;
   duration: number | null;
+  /**
+   * Internal normalized provider timestamps. Public DTOs map explicit fields,
+   * so these never leave the API on their own.
+   */
+  createdAt?: string;
+  updatedAt?: string;
   sourceUrls?: string[];
   performerNames?: string[];
 }
@@ -250,6 +274,10 @@ export interface StashdbSceneMetadata {
 export interface StashdbTrendingScenesResult {
   total: number;
   scenes: StashdbScene[];
+  /** False only when the upstream total/count is missing or invalid. */
+  totalKnown?: boolean;
+  /** True when rows were lost or the provider payload was partial or faulty. */
+  incomplete?: boolean;
 }
 
 export interface StashdbSceneImage {
@@ -277,6 +305,8 @@ export interface StashdbPerformerFeedItem {
   name: string;
   gender: StashdbPerformerGender | null;
   sceneCount: number;
+  /** False only when the provider omitted the count; `sceneCount` stays 0. */
+  sceneCountKnown?: false;
   isFavorite: boolean;
   imageUrl: string | null;
   aliases?: string[];
@@ -286,6 +316,10 @@ export interface StashdbPerformerFeedItem {
 export interface StashdbPerformersFeedResult {
   total: number;
   performers: StashdbPerformerFeedItem[];
+  /** Additive honesty flag; absent means the legacy exact count is retained. */
+  totalKind?: StashdbFeedTotalKind;
+  /** True only when a bounded local pool could not cover the requested slice. */
+  limited?: boolean;
 }
 
 export interface StashdbScenePerformer {
@@ -573,6 +607,16 @@ interface StashdbGraphqlResponse {
   }>;
 }
 
+export class StashdbRateLimitError extends CatalogFeedRateLimitError {
+  constructor(
+    retryAfterMs: number | null,
+    message = 'StashDB provider responded with status 429.',
+  ) {
+    super(retryAfterMs, message);
+    this.name = 'StashdbRateLimitError';
+  }
+}
+
 @Injectable()
 export class StashdbAdapter {
   private readonly logger = new Logger(StashdbAdapter.name);
@@ -782,10 +826,7 @@ export class StashdbAdapter {
     if (studioId) variables.studioId = studioId;
 
     const payload = await this.executeQuery(config, query, variables);
-    const total =
-      typeof payload.data?.queryPerformers?.count === 'number'
-        ? payload.data.queryPerformers.count
-        : 0;
+    const count = normalizeFeedCount(payload.data?.queryPerformers?.count);
     const rawPerformers = payload.data?.queryPerformers?.performers ?? [];
 
     const performers = rawPerformers
@@ -803,15 +844,19 @@ export class StashdbAdapter {
         const birthDate = this.normalizeOptionalString(
           (performer as { birth_date?: unknown }).birth_date,
         );
+        const sceneCount =
+          typeof performer.scene_count === 'number' &&
+          Number.isFinite(performer.scene_count)
+            ? performer.scene_count
+            : null;
+        const sceneCountKnown = sceneCount !== null;
 
         return {
           id: performer.id,
           name: performer.name,
           gender: this.normalizePerformerGender(performer.gender),
-          sceneCount:
-            typeof performer.scene_count === 'number'
-              ? performer.scene_count
-              : 0,
+          sceneCount: sceneCount ?? 0,
+          ...(sceneCountKnown ? {} : { sceneCountKnown: false as const }),
           isFavorite: performer.is_favorite === true,
           imageUrl:
             this.selectPrimaryImage(this.normalizeImages(performer.images))
@@ -825,10 +870,12 @@ export class StashdbAdapter {
           performer !== null,
       );
 
-    return {
-      total,
-      performers,
-    };
+    const total = count ?? performers.length;
+    const result: StashdbPerformersFeedResult = { total, performers };
+    if (count === null) {
+      result.totalKind = 'UNKNOWN';
+    }
+    return result;
   }
 
   async getStudiosFeed(
@@ -890,10 +937,7 @@ export class StashdbAdapter {
     }
 
     const payload = await this.executeQuery(config, query, variables);
-    const total =
-      typeof payload.data?.queryStudios?.count === 'number'
-        ? payload.data.queryStudios.count
-        : 0;
+    const count = normalizeFeedCount(payload.data?.queryStudios?.count);
     const rawStudios = payload.data?.queryStudios?.studios ?? [];
 
     const studios = rawStudios
@@ -941,10 +985,12 @@ export class StashdbAdapter {
       })
       .filter((studio): studio is StashdbStudioFeedItem => studio !== null);
 
-    return {
-      total,
-      studios,
-    };
+    const total = count ?? studios.length;
+    const result: StashdbStudiosFeedResult = { total, studios };
+    if (count === null) {
+      result.totalKind = 'UNKNOWN';
+    }
+    return result;
   }
 
   async getPerformerById(
@@ -1562,15 +1608,55 @@ export class StashdbAdapter {
 
     const payload = await this.executeQuery(config, query, variables);
 
-    const total =
-      typeof payload.data?.queryScenes?.count === 'number'
-        ? payload.data.queryScenes.count
-        : 0;
-    const scenes = this.normalizeSceneFeedItems(
-      payload.data?.queryScenes?.scenes ?? [],
-    );
+    const collection = payload.data?.queryScenes;
+    const count = normalizeFeedCount(collection?.count);
+    const total = count ?? 0;
+    let scenes: StashdbScene[] = [];
+    let incomplete = false;
 
-    return { total, scenes };
+    if (!Array.isArray(collection?.scenes)) {
+      incomplete = true;
+    } else {
+      scenes = this.normalizeSceneFeedItems(collection.scenes);
+      if (scenes.length !== collection.scenes.length) {
+        incomplete = true;
+      }
+      if (count !== null) {
+        const offset =
+          config.page > 0 && config.perPage > 0
+            ? (config.page - 1) * config.perPage
+            : null;
+        if (offset !== null) {
+          if (offset >= count && collection.scenes.length > 0) {
+            incomplete = true;
+          } else if (
+            offset < count &&
+            offset + collection.scenes.length > count
+          ) {
+            incomplete = true;
+          } else if (collection.scenes.length === 0 && offset < count) {
+            incomplete = true;
+          }
+        } else if (collection.scenes.length > count) {
+          incomplete = true;
+        } else if (
+          config.page === 1 &&
+          count > 0 &&
+          collection.scenes.length === 0
+        ) {
+          incomplete = true;
+        }
+      }
+    }
+
+    const result: StashdbTrendingScenesResult = { total, scenes };
+    if (count === null) {
+      result.totalKnown = false;
+    }
+    if (incomplete) {
+      result.incomplete = true;
+    }
+    return result;
   }
 
   async getSceneById(
@@ -1913,6 +1999,8 @@ export class StashdbAdapter {
       date?: unknown;
       release_date?: unknown;
       production_date?: unknown;
+      created?: unknown;
+      updated?: unknown;
       images?: Array<{
         id?: unknown;
         url?: unknown;
@@ -1958,6 +2046,8 @@ export class StashdbAdapter {
               )
               .filter((name): name is string => !!name)
           : [];
+        const createdAt = this.normalizeOptionalString(scene.created);
+        const updatedAt = this.normalizeOptionalString(scene.updated);
 
         return {
           id: scene.id,
@@ -1992,6 +2082,8 @@ export class StashdbAdapter {
               ? scene.production_date
               : null,
           duration: typeof scene.duration === 'number' ? scene.duration : null,
+          ...(createdAt ? { createdAt } : {}),
+          ...(updatedAt ? { updatedAt } : {}),
           ...(sourceUrls.length > 0 ? { sourceUrls } : {}),
           ...(performerNames.length > 0 ? { performerNames } : {}),
         };
@@ -2270,7 +2362,15 @@ export class StashdbAdapter {
       if (trackRuntimeHealth) {
         await this.reportRuntimeFailure(message);
       }
-      throw new BadGatewayException(message);
+      throw markTimeoutFailure(new BadGatewayException(message), error);
+    }
+
+    if (response.status === 429) {
+      const message = 'StashDB provider returned 429.';
+      if (trackRuntimeHealth) {
+        await this.reportRuntimeFailure(message);
+      }
+      throw new StashdbRateLimitError(parseRetryAfterMs(response.headers));
     }
 
     if (!response.ok) {

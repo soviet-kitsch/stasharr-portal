@@ -8,9 +8,17 @@ import {
 import { IntegrationsService } from '../integrations/integrations.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { CatalogProviderService } from '../providers/catalog/catalog-provider.service';
-import { StashAdapter } from '../providers/stash/stash.adapter';
+import {
+  StashAdapter,
+  StashAvailabilityIncompleteException,
+} from '../providers/stash/stash.adapter';
 import { StashdbAdapter } from '../providers/stashdb/stashdb.adapter';
 import { WhisparrAdapter } from '../providers/whisparr/whisparr.adapter';
+import { RuntimeHealthService } from '../runtime-health/runtime-health.service';
+import {
+  createFakeTransport,
+  jsonResponse,
+} from '../../test/evaluation/fake-transport';
 import { INDEXING_JOB_NAMES, IndexingService } from './indexing.service';
 import { SyncStateService } from './sync-state.service';
 
@@ -1787,6 +1795,293 @@ describe('IndexingService', () => {
         stashAvailable: true,
       }),
     );
+  });
+
+  it('keeps the last verified Stash availability when a targeted lookup is incomplete', async () => {
+    const previousVerifiedAt = new Date('2026-12-11T08:00:00.000Z');
+    const { prisma, sceneIndexStore } = createPrismaMock({
+      sceneIndexRows: [
+        buildSceneIndexRow({
+          stashId: 'scene-1',
+          stashAvailable: true,
+          stashLastSyncedAt: previousVerifiedAt,
+          computedLifecycle: 'AVAILABLE',
+          lifecycleSortOrder: 90,
+        }),
+      ],
+    });
+    findScenesByStashIdMock.mockRejectedValue(
+      new StashAvailabilityIncompleteException(),
+    );
+
+    const service = new IndexingService(
+      prisma,
+      integrationsService,
+      catalogProviderService,
+      whisparrAdapter,
+      stashAdapter,
+      stashdbAdapter,
+      syncStateService,
+    );
+
+    await service.syncStashAvailability('incomplete-contract', ['scene-1']);
+
+    expect(sceneIndexStore.get('scene-1')).toMatchObject({
+      stashAvailable: true,
+      stashLastSyncedAt: previousVerifiedAt,
+      computedLifecycle: 'AVAILABLE',
+    });
+  });
+
+  it('does not mark a fileless projection item available even when it carries a catalog link', async () => {
+    const { prisma, sceneIndexStore } = createPrismaMock({
+      sceneIndexRows: [
+        buildSceneIndexRow({
+          stashId: 'primary-1',
+          stashAvailable: true,
+          computedLifecycle: 'AVAILABLE',
+          lifecycleSortOrder: 90,
+        }),
+      ],
+    });
+    getLocalLibraryScenePageMock.mockResolvedValue({
+      total: 1,
+      page: 1,
+      perPage: 100,
+      hasMore: false,
+      items: [
+        {
+          id: 'local-1',
+          activeCatalogSceneId: 'primary-1',
+          linkedCatalogRefs: ['STASHDB|primary-1'],
+          hasFile: false,
+          title: 'Metadata only',
+          description: null,
+          imageUrl: null,
+          studioId: null,
+          studio: null,
+          studioImageUrl: null,
+          performerIds: [],
+          performerNames: [],
+          tagIds: [],
+          tagNames: [],
+          releaseDate: null,
+          duration: null,
+          viewUrl: 'http://stash.local/scenes/local-1',
+          createdAt: null,
+          updatedAt: null,
+          hasFavoritePerformer: false,
+          favoriteStudio: false,
+          hasFavoriteTag: false,
+        },
+      ],
+    });
+
+    const service = new IndexingService(
+      prisma,
+      integrationsService,
+      catalogProviderService,
+      whisparrAdapter,
+      stashAdapter,
+      stashdbAdapter,
+      syncStateService,
+    );
+
+    await service.syncLibraryProjection('fileless');
+
+    expect(sceneIndexStore.get('primary-1')).toMatchObject({
+      stashAvailable: false,
+      computedLifecycle: 'NOT_REQUESTED',
+    });
+  });
+
+  it('does not clear verified availability when no catalog provider can qualify the projection', async () => {
+    const { prisma, sceneIndexStore } = createPrismaMock({
+      sceneIndexRows: [
+        buildSceneIndexRow({
+          stashId: 'primary-1',
+          stashAvailable: true,
+          computedLifecycle: 'AVAILABLE',
+          lifecycleSortOrder: 90,
+        }),
+      ],
+    });
+    catalogProviderService.getConfiguredCatalogProviderOrNull = jest
+      .fn()
+      .mockResolvedValue(null);
+    getLocalLibraryScenePageMock.mockResolvedValue({
+      total: 0,
+      page: 1,
+      perPage: 100,
+      hasMore: false,
+      items: [],
+    });
+
+    const service = new IndexingService(
+      prisma,
+      integrationsService,
+      catalogProviderService,
+      whisparrAdapter,
+      stashAdapter,
+      stashdbAdapter,
+      syncStateService,
+    );
+
+    await service.syncLibraryProjection('no-provider');
+
+    expect(sceneIndexStore.get('primary-1')).toMatchObject({
+      stashAvailable: true,
+      computedLifecycle: 'AVAILABLE',
+    });
+  });
+
+  it('keeps verified library evidence when a malformed page interrupts the snapshot, then recovers on a complete run', async () => {
+    const previousVerifiedAt = new Date('2026-12-11T08:00:00.000Z');
+    const recoveryVerifiedAt = new Date('2026-12-12T09:30:00.000Z');
+    const { prisma, sceneIndexStore, librarySceneIndexStore } =
+      createPrismaMock({
+        sceneIndexRows: [
+          buildSceneIndexRow({
+            stashId: 'scene-1',
+            stashAvailable: true,
+            stashLastSyncedAt: previousVerifiedAt,
+            computedLifecycle: 'AVAILABLE',
+            lifecycleSortOrder: 90,
+          }),
+        ],
+        librarySceneIndexRows: [
+          {
+            stashSceneId: 'existing-local',
+            lastSyncedAt: new Date('2026-01-01'),
+          },
+        ],
+      });
+    configuredStashIntegration.baseUrl = 'http://stash.fixture';
+    const libraryScenes = Array.from({ length: 101 }, (_, index) => ({
+      id: `local-${index}`,
+      title: `Local ${index}`,
+      files: [{ duration: 600 + index }],
+      stash_ids: [
+        {
+          endpoint: 'https://stashdb.fixture/graphql',
+          stash_id: index === 0 ? 'scene-1' : `scene-${index}`,
+        },
+      ],
+    }));
+    let complete = false;
+    const transport = createFakeTransport(
+      [
+        {
+          method: 'POST',
+          path: '/graphql',
+          handler: (request) => {
+            if (!complete) {
+              return jsonResponse({
+                data: {
+                  findScenes: {
+                    count: 1,
+                    scenes: [
+                      {
+                        id: 'local-0',
+                        files: null,
+                        stash_ids: [
+                          {
+                            endpoint: 'https://stashdb.fixture/graphql',
+                            stash_id: 'scene-1',
+                          },
+                        ],
+                      },
+                    ],
+                  },
+                },
+              });
+            }
+            const body = JSON.parse(request.body ?? '{}') as {
+              variables?: {
+                filter?: { page?: number; per_page?: number };
+              };
+            };
+            const page = Number(body.variables?.filter?.page ?? 1);
+            const perPage = Number(body.variables?.filter?.per_page ?? 100);
+            const start = (page - 1) * perPage;
+            return jsonResponse({
+              data: {
+                findScenes: {
+                  count: libraryScenes.length,
+                  scenes: libraryScenes.slice(start, start + perPage),
+                },
+              },
+            });
+          },
+        },
+      ],
+      { origin: 'http://stash.fixture' },
+    );
+    const runtimeHealth = {
+      recordSuccess: jest.fn().mockResolvedValue(undefined),
+      recordFailure: jest.fn().mockResolvedValue(undefined),
+    };
+    const realStashAdapter = new StashAdapter(
+      runtimeHealth as unknown as RuntimeHealthService,
+    );
+    const service = new IndexingService(
+      prisma,
+      integrationsService,
+      catalogProviderService,
+      whisparrAdapter,
+      realStashAdapter,
+      stashdbAdapter,
+      syncStateService,
+    );
+    const originalFetch = global.fetch;
+
+    // Pin the clock so the recovered verification time is deterministic on any
+    // host, independent of the real date.
+    jest.useFakeTimers({ now: recoveryVerifiedAt });
+    Object.assign(global, { fetch: transport.fetch });
+    try {
+      await expect(
+        service.syncLibraryProjection('malformed'),
+      ).rejects.toBeInstanceOf(StashAvailabilityIncompleteException);
+
+      expect(sceneIndexStore.get('scene-1')).toMatchObject({
+        stashAvailable: true,
+        stashLastSyncedAt: previousVerifiedAt,
+        computedLifecycle: 'AVAILABLE',
+        lastSyncedAt: null,
+      });
+      expect(librarySceneIndexStore.get('existing-local')).toMatchObject({
+        lastSyncedAt: new Date('2026-01-01'),
+      });
+      expect(librarySceneIndexStore.has('local-0')).toBe(false);
+      expect(transport.requests).toHaveLength(1);
+
+      complete = true;
+      await service.syncLibraryProjection('recovery');
+
+      const recovered = sceneIndexStore.get('scene-1');
+      expect(recovered).toMatchObject({
+        stashAvailable: true,
+        computedLifecycle: 'AVAILABLE',
+      });
+      expect(recovered?.stashLastSyncedAt).toBeInstanceOf(Date);
+      expect(recovered?.stashLastSyncedAt).toEqual(recoveryVerifiedAt);
+      expect((recovered?.stashLastSyncedAt as Date).getTime()).toBeGreaterThan(
+        previousVerifiedAt.getTime(),
+      );
+      expect(librarySceneIndexStore.has('existing-local')).toBe(false);
+      expect(librarySceneIndexStore.get('local-0')).toEqual(
+        expect.objectContaining({
+          linkedStashId: 'scene-1',
+          lastSyncedAt: recoveryVerifiedAt,
+        }),
+      );
+      expect(librarySceneIndexStore.get('local-100')).toBeDefined();
+      expect(transport.requests).toHaveLength(3);
+    } finally {
+      Object.assign(global, { fetch: originalFetch });
+      jest.useRealTimers();
+    }
   });
 
   it('exposes persisted sync metrics and freshness details in indexing status', async () => {

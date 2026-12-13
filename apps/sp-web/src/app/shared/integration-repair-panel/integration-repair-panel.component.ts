@@ -7,6 +7,7 @@ import {
   WhisparrDefaultOptions,
   integrationReadinessLabel,
 } from '../../core/api/integrations.types';
+import { IntegrationFact } from '../integration-repair/integration-repair.utils';
 import { IntegrationFormFieldsComponent } from '../integration-form-fields/integration-form-fields.component';
 
 export interface IntegrationRepairPanelMessage {
@@ -24,7 +25,9 @@ export class IntegrationRepairPanelComponent {
   @Input({ required: true }) label!: string;
   @Input() sectionLabel = '';
   @Input({ required: true }) state!: ReadinessState;
+  @Input() stateLabel = '';
   @Input({ required: true }) summary!: string;
+  @Input() facts: readonly IntegrationFact[] = [];
   @Input() helpText: string | null = null;
   @Input({ required: true }) form!: FormGroup;
   @Input() hasStoredApiKey = false;
@@ -50,7 +53,7 @@ export class IntegrationRepairPanelComponent {
   @Output() secondaryAction = new EventEmitter<void>();
 
   protected readinessLabel(): string {
-    return integrationReadinessLabel(this.state);
+    return this.stateLabel || integrationReadinessLabel(this.state);
   }
 
   protected stateClass(): string {
@@ -65,6 +68,10 @@ export class IntegrationRepairPanelComponent {
       default:
         return 'is-pending';
     }
+  }
+
+  protected factClass(fact: IntegrationFact): string {
+    return `provider-fact is-${fact.tone}`;
   }
 
   protected onPrimaryClick(): void {

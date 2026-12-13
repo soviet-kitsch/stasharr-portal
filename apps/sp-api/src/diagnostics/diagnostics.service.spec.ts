@@ -1,5 +1,9 @@
 import { DiagnosticsService } from './diagnostics.service';
 import { evidenceId } from './diagnostics.util';
+import {
+  FIXED_NOW,
+  buildHistoryRecords,
+} from '../../test/evaluation/synthetic-fixtures';
 
 function fixture() {
   const eventRows = new Map<string, any>();
@@ -184,6 +188,78 @@ describe('automatic request observations', () => {
       ),
     ).toBe(false);
     expect(f.db.requestDiagnosticSync.updateMany).toHaveBeenCalled();
+  });
+  it('imports exactly 5,000 valid history events and advances the checkpoint once', async () => {
+    jest.useFakeTimers({ now: FIXED_NOW });
+    try {
+      const f = fixture();
+      f.native.mockImplementation((_cfg: any, path: any) =>
+        path === 'command' ? [] : buildHistoryRecords(5000),
+      );
+
+      await f.service.observe();
+
+      expect(f.eventRows.size).toBe(5000);
+      expect(f.native.mock.calls.map((call) => call[1])).toEqual([
+        'command',
+        `history/since?date=${encodeURIComponent(
+          new Date(FIXED_NOW.getTime() - 86400_000 - 300_000).toISOString(),
+        )}`,
+      ]);
+      expect(f.db.requestDiagnosticSync.update).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: { source: f.source },
+          data: { since: FIXED_NOW, checkedAt: FIXED_NOW, error: null },
+        }),
+      );
+      expect(f.operations.run).not.toHaveBeenCalled();
+      expect(f.whis.getSearchCommands).not.toHaveBeenCalled();
+      expect(f.db.$executeRaw).not.toHaveBeenCalled();
+      expect(f.db.requestAction.update).not.toHaveBeenCalled();
+      expect(f.db.request.updateMany).not.toHaveBeenCalled();
+      expect(
+        f.native.mock.calls.some((call) =>
+          String(call[1]).startsWith('release'),
+        ),
+      ).toBe(false);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+  it('keeps the old checkpoint when history exceeds the 5,000-event boundary', async () => {
+    jest.useFakeTimers({ now: FIXED_NOW });
+    try {
+      const f = fixture();
+      f.native.mockImplementation((_cfg: any, path: any) =>
+        path === 'command' ? [] : buildHistoryRecords(5001),
+      );
+
+      await expect(f.service.observe()).rejects.toThrow(
+        'History incomplete; previous checkpoint retained.',
+      );
+
+      expect(f.eventRows.size).toBe(0);
+      expect(
+        f.db.requestDiagnosticSync.update.mock.calls.some(
+          ([arg]: any) => arg.where.source === f.source,
+        ),
+      ).toBe(false);
+      expect(f.db.requestDiagnosticSync.updateMany).toHaveBeenCalledWith(
+        expect.objectContaining({ where: { source: f.source } }),
+      );
+      expect(f.operations.run).not.toHaveBeenCalled();
+      expect(f.whis.getSearchCommands).not.toHaveBeenCalled();
+      expect(f.db.$executeRaw).not.toHaveBeenCalled();
+      expect(f.db.requestAction.update).not.toHaveBeenCalled();
+      expect(f.db.request.updateMany).not.toHaveBeenCalled();
+      expect(
+        f.native.mock.calls.some((call) =>
+          String(call[1]).startsWith('release'),
+        ),
+      ).toBe(false);
+    } finally {
+      jest.useRealTimers();
+    }
   });
   it('keeps Portal action evidence even if Whisparr is disabled', async () => {
     const f = fixture();

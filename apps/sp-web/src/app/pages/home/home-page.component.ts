@@ -1,3 +1,14 @@
+import {
+  discoveryFilterBounds,
+  discoveryFilterIssues,
+  discoverySortChoices,
+  discoverySourceChoices,
+  discoveryTrendingChoices,
+  readDiscoverySurface,
+  resolveDiscoverySelection,
+  supportsDiscoverySort,
+} from '../performers/discovery-surface';
+import { Location } from '@angular/common';
 import { studioOptionsForGroup } from '../../shared/studio-options';
 import {
   Component,
@@ -11,7 +22,7 @@ import {
   signal,
 } from '@angular/core';
 import { FormsModule } from '@angular/forms';
-import { Router, RouterLink } from '@angular/router';
+import { ActivatedRoute, NavigationEnd, Params, Router, RouterLink } from '@angular/router';
 import { MultiSelect } from 'primeng/multiselect';
 import { ProgressSpinner } from 'primeng/progressspinner';
 import { Select } from 'primeng/select';
@@ -21,17 +32,22 @@ import {
   catchError,
   debounceTime,
   distinctUntilChanged,
+  filter,
   finalize,
-  forkJoin,
+  from,
+  mergeMap,
+  toArray,
   map,
   of,
   switchMap,
+  take,
 } from 'rxjs';
 import { DiscoverService } from '../../core/api/discover.service';
 import {
   PerformerStudioOption,
   SceneFavoritesFilter,
   SceneFeedSort,
+  SceneFeedTotalKind,
   SceneRequestContext,
   SceneTagMatchMode,
   SceneTagOption,
@@ -67,19 +83,27 @@ type HomeRailView = HomeRailConfig & {
   seeAllLink: {
     path: '/library' | '/scenes';
     queryParams: Record<string, string>;
+    clearsFilters: boolean;
   } | null;
   summary: HomeRailViewSummary;
+  sourceLabel: string | null;
+  notice: string | null;
+  limited: boolean;
+  totalKind?: SceneFeedTotalKind;
 };
 
 interface RailLoadResult {
   id: string;
   items: HomeRailItem[];
   error: string | null;
+  limited?: boolean;
+  totalKind?: SceneFeedTotalKind;
 }
 
 interface RailContentState {
   itemsById: Record<string, HomeRailItem[]>;
   errorsById: Record<string, string>;
+  coverageById: Record<string, Pick<RailLoadResult, 'limited' | 'totalKind'>>;
 }
 
 interface MultiSelectOption {
@@ -93,6 +117,18 @@ interface MultiSelectGroup {
 }
 
 type RailFavoritesOption = SceneFavoritesFilter | 'NONE';
+
+const HOME_RETURN_RAIL_PARAM = 'rail';
+const HOME_RETURN_CARD_PARAM = 'card';
+const HOME_RETURN_SCROLL_PARAM = 'scroll';
+const HOME_RETURN_STATE_KEY = 'stasharr.homeRailReturn';
+const OVERLAY_SAMPLE_FRACTIONS = [0.2, 0.5, 0.8] as const;
+
+interface HomeRailReturnTarget {
+  railId: string;
+  cardId: string;
+  scrollLeft: number | null;
+}
 
 @Component({
   selector: 'app-home-page',
@@ -111,6 +147,7 @@ type RailFavoritesOption = SceneFavoritesFilter | 'NONE';
 export class HomePageComponent implements OnInit, OnDestroy {
   private static readonly SEARCH_DEBOUNCE_MS = 250;
   private static readonly DEFAULT_LIMIT = 16;
+  private static readonly MAX_CONCURRENT_RAIL_LOADS = 3;
   private static readonly LIMIT_MIN = 6;
   private static readonly LIMIT_MAX = 30;
   private static readonly DEFAULT_SORT: SceneFeedSort = 'DATE';
@@ -165,6 +202,14 @@ export class HomePageComponent implements OnInit, OnDestroy {
   private readonly runtimeHealthService = inject(RuntimeHealthService);
   private readonly setupStatusStore = inject(SetupStatusStore);
   private readonly router = inject(Router);
+  private readonly route = inject(ActivatedRoute);
+  protected readonly discovery = readDiscoverySurface(this.route.snapshot?.data);
+  protected readonly trendingChoices = discoveryTrendingChoices(
+    this.discovery.capabilities,
+    'HOME',
+  );
+  private readonly location = inject(Location);
+  private readonly host = inject<ElementRef<HTMLElement>>(ElementRef);
   private readonly tagSearchTerms = new Subject<string>();
   private readonly studioSearchTerms = new Subject<string>();
   private loadSubscription: Subscription | null = null;
@@ -173,6 +218,13 @@ export class HomePageComponent implements OnInit, OnDestroy {
   private studioSearchSubscription: Subscription | null = null;
   private railFormMutationSubscription: Subscription | null = null;
   private railDeleteSubscription: Subscription | null = null;
+  private pendingRailReturn: HomeRailReturnTarget | null = null;
+  private railReturnRestoreScheduled = false;
+  private railReturnRestoreAttempts = 0;
+  private railReturnVerificationTimer: number | null = null;
+  private cardActivationCaptureAttached = false;
+  private returnUrlCleanupScheduled = false;
+  private destroyed = false;
 
   @ViewChildren('railViewport')
   private railViewports?: QueryList<ElementRef<HTMLDivElement>>;
@@ -208,7 +260,9 @@ export class HomePageComponent implements OnInit, OnDestroy {
   protected readonly formStudioSelectedIdsModel = signal<string[]>([]);
 
   protected readonly railItemsById = signal<Record<string, HomeRailItem[]>>({});
+  private readonly railCoverageById = signal<RailContentState['coverageById']>({});
   protected readonly railErrorsById = signal<Record<string, string>>({});
+  protected readonly railScrollLeftById = signal<Record<string, number>>({});
   protected readonly requestModalOpen = signal(false);
   protected readonly requestContext = signal<SceneRequestContext | null>(null);
   protected readonly pageAlert = computed(() =>
@@ -222,11 +276,15 @@ export class HomePageComponent implements OnInit, OnDestroy {
   protected readonly sortOptions = HomePageComponent.SORT_OPTIONS;
   protected readonly stashSortOptions = HomePageComponent.STASH_SORT_OPTIONS;
   protected readonly directionOptions = HomePageComponent.DIRECTION_OPTIONS;
-  protected readonly sourceOptions = HomePageComponent.SOURCE_OPTIONS;
+  protected readonly sourceOptions = HomePageComponent.SOURCE_OPTIONS.filter((entry) =>
+    this.discovery.capabilities ? this.railSource(entry.value) !== null : true,
+  );
   protected readonly favoritesOptions = HomePageComponent.FAVORITES_OPTIONS;
   protected readonly tagMatchOptions = HomePageComponent.TAG_MATCH_OPTIONS;
 
   ngOnInit(): void {
+    this.attachCardActivationCapture();
+    this.consumeHomeReturnState();
     this.runtimeHealthService.ensureStarted();
     this.setupTagSearch();
     this.setupStudioSearch();
@@ -234,6 +292,9 @@ export class HomePageComponent implements OnInit, OnDestroy {
   }
 
   ngOnDestroy(): void {
+    this.destroyed = true;
+    this.detachCardActivationCapture();
+    this.cancelRailReturnVerification();
     this.loadSubscription?.unsubscribe();
     this.saveSubscription?.unsubscribe();
     this.tagSearchSubscription?.unsubscribe();
@@ -257,6 +318,7 @@ export class HomePageComponent implements OnInit, OnDestroy {
           this.draftRails.set(this.cloneRails(rails));
           this.railItemsById.set({});
           this.railErrorsById.set({});
+          this.railCoverageById.set({});
           return this.loadRailContent(rails);
         }),
         finalize(() => this.loading.set(false)),
@@ -265,11 +327,14 @@ export class HomePageComponent implements OnInit, OnDestroy {
         next: (content) => {
           this.railItemsById.set(content.itemsById);
           this.railErrorsById.set(content.errorsById);
+          this.railCoverageById.set(content.coverageById);
+          this.scheduleRailReturnRestore();
         },
         error: () => {
           this.configError.set('Unable to load Home rail configuration right now.');
           this.railConfigs.set([]);
           this.draftRails.set([]);
+          this.pendingRailReturn = null;
         },
       });
   }
@@ -277,17 +342,36 @@ export class HomePageComponent implements OnInit, OnDestroy {
   protected rails(): HomeRailView[] {
     return this.railConfigs()
       .filter((rail) => rail.enabled)
-      .map((rail) => ({
-        ...rail,
-        items: this.railItemsById()[rail.id] ?? [],
-        error: this.railErrorsById()[rail.id] ?? null,
-        seeAllLink: this.buildSeeAllLink(rail),
-        summary: this.summarizeRail(rail),
-      }));
+      .map((rail) => {
+        const scope = this.railSelection(rail.source, rail.config.sort);
+        const issues = this.railFilterIssues(rail);
+        const coverage = this.railCoverageById()[rail.id];
+        const sourceLabel =
+          scope && this.discovery.capabilities
+            ? (this.discovery.capabilities.sources.find((entry) => entry.source === scope.source)
+                ?.label ?? scope.source)
+            : null;
+        return {
+          ...rail,
+          items: this.railItemsById()[rail.id] ?? [],
+          error: this.railErrorsById()[rail.id] ?? null,
+          seeAllLink: this.buildSeeAllLink(rail, scope, issues.length > 0),
+          summary: {
+            ...this.summarizeRail(rail),
+            sortLabel: this.sortLabelForRail(rail, scope?.sort),
+          },
+          sourceLabel,
+          notice: scope?.adjusted
+            ? (scope.reason ?? 'The configured sort is unavailable. Showing the supported sort.')
+            : null,
+          limited: coverage?.limited === true,
+          totalKind: coverage?.totalKind,
+        };
+      });
   }
 
   protected showRail(rail: HomeRailView): boolean {
-    return rail.items.length > 0 || rail.error !== null;
+    return rail.items.length > 0 || rail.error !== null || rail.notice !== null || rail.limited;
   }
 
   protected totalLoadedScenes(): number {
@@ -320,7 +404,7 @@ export class HomePageComponent implements OnInit, OnDestroy {
       return false;
     }
 
-    return enabledRails.every((rail) => rail.items.length === 0 && rail.error === null);
+    return enabledRails.every((rail) => !this.showRail(rail));
   }
 
   protected emptyStateTitle(): string {
@@ -494,6 +578,8 @@ export class HomePageComponent implements OnInit, OnDestroy {
         next: ({ content }) => {
           this.railItemsById.set(content.itemsById);
           this.railErrorsById.set(content.errorsById);
+          this.railCoverageById.set(content.coverageById);
+          this.scheduleRailReturnRestore();
           this.editorOpen.set(false);
         },
         error: () => {
@@ -515,6 +601,34 @@ export class HomePageComponent implements OnInit, OnDestroy {
     }
 
     this.railFormMutationSubscription?.unsubscribe();
+    if (this.discovery.capabilities) {
+      const source = this.railSource(form.source);
+      if (
+        !source ||
+        !supportsDiscoverySort(this.discovery.capabilities, 'HOME', source, form.sort)
+      ) {
+        this.railFormError.set('Choose a supported source and sort for this rail.');
+        return;
+      }
+
+      const issues = discoveryFilterIssues(
+        this.railFormBounds(),
+        source,
+        {
+          tags: form.selectedTags.map((tag) => tag.id),
+          studios: form.selectedStudios.map((studio) => studio.id),
+          tagMode: form.tagMode,
+          favorites:
+            form.source === 'STASHDB' && form.favorites !== 'NONE' ? form.favorites : undefined,
+        },
+        this.discovery.capabilities.primarySource,
+      );
+      if (issues.length) {
+        this.railFormError.set(issues.join(' '));
+        return;
+      }
+    }
+
     this.railFormSaving.set(true);
     this.railFormError.set(null);
 
@@ -730,12 +844,106 @@ export class HomePageComponent implements OnInit, OnDestroy {
     return 'No matching studios.';
   }
 
-  protected currentRouteUrl(): string {
-    return this.router.url;
+  protected isRequestable(item: HomeRailItem): boolean {
+    if (item.source === 'TPDB') {
+      return false;
+    }
+
+    return item.requestable && isSceneStatusRequestable(item.status);
   }
 
-  protected isRequestable(item: HomeRailItem): boolean {
-    return item.requestable && isSceneStatusRequestable(item.status);
+  protected isInternalSceneRoute(item: HomeRailItem): boolean {
+    return item.source === 'STASHDB' || item.source === 'FANSDB' || item.source === 'TPDB';
+  }
+
+  protected sceneRouteId(item: HomeRailItem): string | null {
+    if (!this.isInternalSceneRoute(item)) {
+      return null;
+    }
+
+    const id = item.id.trim();
+    if (id.length === 0) {
+      return null;
+    }
+
+    return item.source === 'TPDB' ? this.qualifyTpdbRouteId(id) : id;
+  }
+
+  protected sceneQueryParams(railId: string, item: HomeRailItem): Params | null {
+    if (!this.isInternalSceneRoute(item)) {
+      return null;
+    }
+
+    return { returnTo: this.buildHomeReturnUrl(railId, item.id) };
+  }
+
+  protected externalHref(item: HomeRailItem): string | null {
+    if (this.isInternalSceneRoute(item)) {
+      return null;
+    }
+
+    const href = item.viewUrl?.trim() ?? '';
+    return href.length > 0 ? href : null;
+  }
+
+  protected onRailScrolled(railId: string, event: Event): void {
+    const viewport = event.target as HTMLElement | null;
+    const scrollLeft = Math.max(0, Math.round(viewport?.scrollLeft ?? 0));
+    this.railScrollLeftById.update((current) =>
+      current[railId] === scrollLeft ? current : { ...current, [railId]: scrollLeft },
+    );
+  }
+
+  /**
+   * One-shot departure marker for browser Back. The card query keeps the Back
+   * link safe and shareable; this covers the browser history route.
+   */
+  protected rememberRailCardActivation(
+    railId: string,
+    item: HomeRailItem,
+    event: MouseEvent,
+  ): void {
+    if (!this.isInternalSceneRoute(item)) {
+      return;
+    }
+
+    if (
+      event.button !== 0 ||
+      event.metaKey ||
+      event.ctrlKey ||
+      event.shiftKey ||
+      event.altKey ||
+      !(event.target instanceof Element) ||
+      !event.target.closest('.media-link-stretch')
+    ) {
+      return;
+    }
+
+    const viewport = this.findRailViewport(railId);
+    this.writeHomeRailHistoryState({
+      railId,
+      cardId: item.id,
+      scrollLeft: Math.max(0, Math.round(viewport?.scrollLeft ?? 0)),
+    });
+  }
+
+  /**
+   * Reveals a focused card completely. Native focus scrolling stops as soon as any
+   * part of the card is visible, which can leave the title or the focus ring cut off.
+   */
+  protected onRailCardFocusIn(event: FocusEvent): void {
+    const target = event.target;
+    if (!(target instanceof Element) || !target.closest('.media-link-stretch')) {
+      return;
+    }
+
+    const card = target.closest<HTMLElement>('[data-home-rail-card]');
+    const viewport = card?.closest<HTMLDivElement>('.rail-viewport') ?? null;
+    if (!card || !viewport) {
+      return;
+    }
+
+    this.revealRailCard(viewport, card, null);
   }
 
   protected openRequestModal(item: SceneRequestContext): void {
@@ -774,7 +982,9 @@ export class HomePageComponent implements OnInit, OnDestroy {
     const delta = Math.max(viewport.clientWidth * 0.82, 320);
     viewport.scrollBy({
       left: direction === 'next' ? delta : -delta,
-      behavior: 'smooth',
+      behavior: window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+        ? 'instant'
+        : 'smooth',
     });
   }
 
@@ -797,7 +1007,74 @@ export class HomePageComponent implements OnInit, OnDestroy {
   }
 
   protected railFormSortOptions() {
-    return this.isStashForm() ? this.stashSortOptions : this.sortOptions;
+    const options = this.isStashForm() ? this.stashSortOptions : this.sortOptions;
+    const source = this.railSource(this.railForm()?.source ?? 'STASHDB');
+    return source
+      ? (discoverySortChoices(this.discovery.capabilities, 'HOME', source, options) ?? options)
+      : [];
+  }
+
+  protected railFormBounds() {
+    const form = this.railForm();
+    const source = form ? this.railSource(form.source) : null;
+    return form && source
+      ? discoveryFilterBounds(this.discovery.capabilities, 'HOME', source, form.sort)
+      : null;
+  }
+
+  protected railFormFavoritesOptions() {
+    const bounds = this.railFormBounds();
+    return this.favoritesOptions.filter(
+      (option) => option.value === 'NONE' || (bounds?.favorites.includes(option.value) ?? true),
+    );
+  }
+
+  protected railFormTagModes() {
+    const bounds = this.railFormBounds();
+    return this.tagMatchOptions.filter((option) => bounds?.tagModes.includes(option.value) ?? true);
+  }
+
+  private railSource(source: HomeRailSource) {
+    const capabilities = this.discovery.capabilities;
+    if (!capabilities) return source;
+    const sources = discoverySourceChoices(capabilities, 'HOME') ?? [];
+    if (source === 'STASH') {
+      return sources.some((entry) => entry.value === 'STASH') ? 'STASH' : null;
+    }
+
+    return (
+      capabilities.primarySource ??
+      sources.find((entry) => entry.value !== 'STASH' && entry.value !== 'ALL')?.value ??
+      null
+    );
+  }
+
+  private railSelection(storedSource: HomeRailSource, sort: SceneFeedSort) {
+    const source = this.railSource(storedSource);
+    if (!source) return null;
+    const scope = resolveDiscoverySelection(
+      this.discovery.capabilities,
+      'HOME',
+      { source, sort },
+      { source, sort: storedSource === 'STASH' ? 'CREATED_AT' : 'DATE' },
+    );
+    return scope.unavailable || scope.source !== source ? null : scope;
+  }
+
+  private railFilterIssues(rail: HomeRailConfig) {
+    const scope = this.railSelection(rail.source, rail.config.sort);
+    if (!scope) return [];
+    return discoveryFilterIssues(
+      discoveryFilterBounds(this.discovery.capabilities, 'HOME', scope.source, scope.sort),
+      scope.source,
+      {
+        tags: rail.config.tagIds,
+        studios: rail.config.studioIds,
+        tagMode: rail.config.tagMode ?? 'OR',
+        favorites: rail.source === 'STASHDB' ? (rail.config.favorites ?? undefined) : undefined,
+      },
+      this.discovery.capabilities?.primarySource,
+    );
   }
 
   protected railFavoritesValue(rail: HomeRailConfig): string | null {
@@ -816,48 +1093,37 @@ export class HomePageComponent implements OnInit, OnDestroy {
     return rail.config.studioIds.length;
   }
 
-  protected isInternalSceneRoute(item: HomeRailItem): boolean {
-    return item.source === 'STASHDB' || item.source === 'FANSDB';
-  }
-
   private loadRailContent(rails: HomeRailConfig[]) {
     const enabledRails = rails.filter((rail) => rail.enabled);
-    if (enabledRails.length === 0) {
-      return of<RailContentState>({
-        itemsById: {},
-        errorsById: {},
-      });
-    }
-
-    return forkJoin(
-      enabledRails.map((rail) =>
-        this.loadSingleRail(rail).pipe(
-          map((response): RailLoadResult => response),
-          catchError(() =>
-            of<RailLoadResult>({
-              id: rail.id,
-              items: [],
-              error: this.railLoadErrorMessage(rail),
-            }),
+    return from(enabledRails).pipe(
+      mergeMap(
+        (rail) =>
+          this.loadSingleRail(rail).pipe(
+            catchError(() =>
+              of<RailLoadResult>({
+                id: rail.id,
+                items: [],
+                error: this.railLoadErrorMessage(rail),
+              }),
+            ),
           ),
-        ),
+        HomePageComponent.MAX_CONCURRENT_RAIL_LOADS,
       ),
-    ).pipe(
-      map((results) => {
-        const itemsById: Record<string, HomeRailItem[]> = {};
-        const errorsById: Record<string, string> = {};
+      toArray(),
+      map((results): RailContentState => {
+        const itemsById: RailContentState['itemsById'] = {};
+        const errorsById: RailContentState['errorsById'] = {};
+        const coverageById: RailContentState['coverageById'] = {};
 
         for (const result of results) {
           itemsById[result.id] = result.items;
+          coverageById[result.id] = { limited: result.limited, totalKind: result.totalKind };
           if (result.error) {
             errorsById[result.id] = result.error;
           }
         }
 
-        return {
-          itemsById,
-          errorsById,
-        } satisfies RailContentState;
+        return { itemsById, errorsById, coverageById };
       }),
     );
   }
@@ -867,6 +1133,19 @@ export class HomePageComponent implements OnInit, OnDestroy {
   }
 
   private loadSingleRail(rail: HomeRailConfig) {
+    const scope = this.railSelection(rail.source, rail.config.sort);
+    const issues = this.railFilterIssues(rail);
+    if (!scope || issues.length || (rail.source === 'STASH' && scope.adjusted)) {
+      return of<RailLoadResult>({
+        id: rail.id,
+        items: [],
+        error: !scope
+          ? 'No configured source can load this rail.'
+          : issues.length
+            ? issues.join(' ')
+            : 'Open the library to browse using the supported sort.',
+      });
+    }
     if (rail.source === 'STASH') {
       return this.homeService.getRailItems(rail.id).pipe(
         map(
@@ -874,56 +1153,72 @@ export class HomePageComponent implements OnInit, OnDestroy {
             id: rail.id,
             items: response.items,
             error: response.message,
+            limited: 'limited' in response && response.limited === true,
           }),
         ),
       );
     }
 
-    return this.discoverService
-      .getScenesFeed(
-        1,
-        rail.config.limit,
-        rail.config.sort,
-        rail.config.direction,
-        rail.config.tagIds,
-        rail.config.tagIds.length > 0 ? (rail.config.tagMode ?? 'OR') : undefined,
-        rail.config.favorites ?? undefined,
-        rail.config.studioIds,
-      )
-      .pipe(
-        map(
-          (response): RailLoadResult => ({
-            id: rail.id,
-            items: response.items.map((item) => ({
-              ...item,
-              requestable: item.requestable,
-              viewUrl: null,
-            })),
-            error: null,
-          }),
-        ),
-      );
+    const catalogArgs = [
+      1,
+      rail.config.limit,
+      scope.sort,
+      rail.config.direction,
+      rail.config.tagIds,
+      rail.config.tagIds.length ? (rail.config.tagMode ?? 'OR') : undefined,
+      rail.config.favorites ?? undefined,
+      rail.config.studioIds,
+    ] as const;
+    const feed = this.discovery.capabilities
+      ? this.discoverService.getScenesFeed(...catalogArgs, undefined, undefined, scope.source)
+      : this.discoverService.getScenesFeed(...catalogArgs);
+
+    return feed.pipe(
+      map(
+        (response): RailLoadResult => ({
+          id: rail.id,
+          items: response.items.map((item) => ({ ...item, viewUrl: null })),
+          error: null,
+          totalKind: response.totalKind,
+          limited:
+            response.limited === true ||
+            response.coverage?.some(
+              (entry) => entry.state === 'FAILED' || entry.state === 'DEGRADED',
+            ) === true,
+        }),
+      ),
+    );
   }
 
-  private buildSeeAllLink(rail: HomeRailConfig): {
-    path: '/library' | '/scenes';
-    queryParams: Record<string, string>;
-  } | null {
+  private buildSeeAllLink(
+    rail: HomeRailConfig,
+    scope: ReturnType<HomePageComponent['railSelection']>,
+    clearFilters: boolean,
+  ): HomeRailView['seeAllLink'] {
+    if (!scope) return null;
+
     if (rail.source === 'STASHDB') {
       return {
         path: '/scenes',
-        queryParams: this.buildDiscoverySeeAllQueryParams(rail.config),
+        clearsFilters: clearFilters,
+        queryParams: {
+          ...(clearFilters
+            ? { sort: scope.sort, dir: rail.config.direction }
+            : this.buildDiscoverySeeAllQueryParams({ ...rail.config, sort: scope.sort })),
+          ...(this.discovery.capabilities ? { source: scope.source } : {}),
+        },
       };
     }
 
-    if (rail.source === 'STASH') {
-      return {
-        path: '/library',
-        queryParams: this.buildLibrarySeeAllQueryParams(rail.config),
-      };
-    }
-
-    return null;
+    const sort = this.stashSortOptions.find((option) => option.value === scope.sort)?.value;
+    if (!sort) return null;
+    return {
+      path: '/library',
+      clearsFilters: clearFilters,
+      queryParams: clearFilters
+        ? { sort, dir: rail.config.direction }
+        : this.buildLibrarySeeAllQueryParams({ ...rail.config, sort }),
+    };
   }
 
   private buildDiscoverySeeAllQueryParams(
@@ -1060,12 +1355,13 @@ export class HomePageComponent implements OnInit, OnDestroy {
   }
 
   private createEmptyRailForm(): HomeRailFormDraft {
+    const source = this.sourceOptions[0]?.value ?? 'STASHDB';
     return {
       title: '',
       subtitle: '',
       enabled: true,
-      source: 'STASHDB',
-      sort: HomePageComponent.DEFAULT_SORT,
+      source,
+      sort: source === 'STASH' ? 'CREATED_AT' : HomePageComponent.DEFAULT_SORT,
       direction: HomePageComponent.DEFAULT_DIRECTION,
       titleQuery: '',
       favorites: 'NONE',
@@ -1227,7 +1523,10 @@ export class HomePageComponent implements OnInit, OnDestroy {
       (this.railForm()?.selectedStudios ?? []).map((studio) => [studio.id, studio.label]),
     );
     const grouped = options.map((network) => {
-      const groupItems = studioOptionsForGroup(network);
+      const groupItems = studioOptionsForGroup(network).filter(
+        (entry) =>
+          this.railFormBounds()?.networkStudios !== false || !entry.value.startsWith('network:'),
+      );
 
       return {
         label: network.name,
@@ -1271,6 +1570,433 @@ export class HomePageComponent implements OnInit, OnDestroy {
     return [...deduped];
   }
 
+  private qualifyTpdbRouteId(id: string): string {
+    return id.toLowerCase().startsWith('tpdb:') ? id : `tpdb:${id}`;
+  }
+
+  private buildHomeReturnUrl(railId: string, cardId: string): string {
+    const queryParams: Record<string, string> = {
+      [HOME_RETURN_RAIL_PARAM]: railId,
+      [HOME_RETURN_CARD_PARAM]: cardId,
+    };
+    const scrollLeft = this.railScrollLeftById()[railId];
+    if (scrollLeft !== undefined && scrollLeft > 0) {
+      queryParams[HOME_RETURN_SCROLL_PARAM] = String(Math.round(scrollLeft));
+    }
+
+    return this.router.serializeUrl(this.router.createUrlTree(['/home'], { queryParams }));
+  }
+
+  /**
+   * Reads the return state a Home card left behind, then makes it one-shot so a
+   * later unrelated Home visit never scrolls or focuses on its own. The query
+   * copy is cleaned after navigation settles; the history copy is only present
+   * on the Home entry that the browser restores.
+   */
+  private consumeHomeReturnState(): void {
+    const query = this.route.snapshot.queryParamMap;
+    const railId = query.get(HOME_RETURN_RAIL_PARAM)?.trim() ?? '';
+    const cardId = query.get(HOME_RETURN_CARD_PARAM)?.trim() ?? '';
+    const rawScroll = query.get(HOME_RETURN_SCROLL_PARAM);
+    const queryTarget: HomeRailReturnTarget | null =
+      railId.length > 0 && cardId.length > 0
+        ? { railId, cardId, scrollLeft: this.parseScrollOffset(rawScroll) }
+        : null;
+
+    if (
+      queryTarget ||
+      rawScroll !== null ||
+      query.has(HOME_RETURN_RAIL_PARAM) ||
+      query.has(HOME_RETURN_CARD_PARAM)
+    ) {
+      this.scheduleReturnUrlCleanup();
+    }
+
+    const historyTarget = queryTarget ? null : this.readHomeRailHistoryState();
+    this.pendingRailReturn = queryTarget ?? historyTarget;
+    this.railReturnRestoreAttempts = 0;
+
+    if (queryTarget || historyTarget) {
+      this.clearHomeRailHistoryState();
+    }
+  }
+
+  private parseScrollOffset(rawValue: string | null): number | null {
+    if (rawValue === null || rawValue.trim().length === 0) {
+      return null;
+    }
+
+    const value = Number(rawValue);
+    if (!Number.isFinite(value) || value < 0) {
+      return null;
+    }
+
+    return Math.round(value);
+  }
+
+  private scheduleReturnUrlCleanup(): void {
+    if (this.returnUrlCleanupScheduled) {
+      return;
+    }
+
+    this.returnUrlCleanupScheduled = true;
+    const cleanup = (): void => {
+      if (this.destroyed) {
+        return;
+      }
+      this.clearReturnQueryParams();
+    };
+    // The router writes its deferred URL after activation, so clean up again once
+    // this navigation settles. The timeout covers environments without router events.
+    this.router.events
+      .pipe(
+        filter((event): event is NavigationEnd => event instanceof NavigationEnd),
+        take(1),
+      )
+      .subscribe(cleanup);
+    window.setTimeout(cleanup, 0);
+  }
+
+  private clearReturnQueryParams(): void {
+    const snapshot = this.route.snapshot.queryParamMap;
+    const returnKeys = [HOME_RETURN_RAIL_PARAM, HOME_RETURN_CARD_PARAM, HOME_RETURN_SCROLL_PARAM];
+    if (!returnKeys.some((key) => snapshot.has(key))) {
+      return;
+    }
+
+    const remaining: Params = {};
+    for (const key of snapshot.keys) {
+      if (returnKeys.includes(key)) {
+        continue;
+      }
+      const values = snapshot.getAll(key) ?? [];
+      if (values.length === 1) {
+        remaining[key] = values[0];
+      } else if (values.length > 1) {
+        remaining[key] = values;
+      }
+    }
+
+    this.location.replaceState(
+      this.router.serializeUrl(this.router.createUrlTree(['/home'], { queryParams: remaining })),
+      '',
+      this.historyStateWithoutReturnMarker(),
+    );
+  }
+
+  private writeHomeRailHistoryState(target: HomeRailReturnTarget): void {
+    const current = window.history.state;
+    const next: Record<string, unknown> =
+      current && typeof current === 'object' ? { ...current } : {};
+    next[HOME_RETURN_STATE_KEY] = target;
+    window.history.replaceState(next, '');
+  }
+
+  private readHomeRailHistoryState(): HomeRailReturnTarget | null {
+    const state = window.history.state;
+    if (!state || typeof state !== 'object') {
+      return null;
+    }
+
+    const candidate = (state as Record<string, unknown>)[HOME_RETURN_STATE_KEY];
+    if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) {
+      return null;
+    }
+
+    const value = candidate as Record<string, unknown>;
+    const railId = typeof value['railId'] === 'string' ? value['railId'].trim() : '';
+    const cardId = typeof value['cardId'] === 'string' ? value['cardId'].trim() : '';
+    if (railId.length === 0 || cardId.length === 0) {
+      return null;
+    }
+
+    const rawScroll = value['scrollLeft'];
+    const scrollLeft =
+      typeof rawScroll === 'number' && Number.isFinite(rawScroll) && rawScroll >= 0
+        ? Math.round(rawScroll)
+        : null;
+
+    return { railId, cardId, scrollLeft };
+  }
+
+  private clearHomeRailHistoryState(): void {
+    const current = window.history.state;
+    if (
+      !current ||
+      typeof current !== 'object' ||
+      !Object.prototype.hasOwnProperty.call(current, HOME_RETURN_STATE_KEY)
+    ) {
+      return;
+    }
+
+    window.history.replaceState(this.historyStateWithoutReturnMarker(), '');
+  }
+
+  private historyStateWithoutReturnMarker(): unknown {
+    const current = window.history.state;
+    if (!current || typeof current !== 'object') {
+      return current;
+    }
+
+    const next: Record<string, unknown> = { ...(current as Record<string, unknown>) };
+    delete next[HOME_RETURN_STATE_KEY];
+    return next;
+  }
+
+  private scheduleRailReturnRestore(): void {
+    if (!this.pendingRailReturn || this.railReturnRestoreScheduled) {
+      return;
+    }
+
+    this.railReturnRestoreScheduled = true;
+    window.setTimeout(() => {
+      this.railReturnRestoreScheduled = false;
+      if (this.destroyed) {
+        return;
+      }
+      this.restoreRailReturn();
+    }, 0);
+  }
+
+  private restoreRailReturn(): void {
+    const pending = this.pendingRailReturn;
+    if (!pending) {
+      return;
+    }
+
+    const rail = this.rails().find((candidate) => candidate.id === pending.railId);
+    const cardIsLoaded = rail?.items.some((item) => item.id === pending.cardId) ?? false;
+    if (!rail || !cardIsLoaded) {
+      if (!this.loading()) {
+        this.pendingRailReturn = null;
+      }
+      return;
+    }
+
+    const viewport = this.findRailViewport(pending.railId);
+    const card = viewport
+      ? Array.from(viewport.querySelectorAll<HTMLElement>('[data-home-rail-card]')).find(
+          (candidate) => candidate.dataset['homeRailCard'] === pending.cardId,
+        )
+      : null;
+    if (!viewport || !card) {
+      // The data is ready but the rail DOM is not. Wait for the next render rather
+      // than dropping the restore on a scheduler race.
+      if (!this.loading() && this.railReturnRestoreAttempts < 30) {
+        this.railReturnRestoreAttempts++;
+        this.railReturnRestoreScheduled = false;
+        this.scheduleRailReturnRestore();
+      } else if (!this.loading()) {
+        this.pendingRailReturn = null;
+      }
+      return;
+    }
+
+    // Let the browser place the card the same way it does for keyboard focus, then
+    // keep only the correction fixed chrome needs.
+    this.alignRailCard(viewport, card, pending.scrollLeft);
+
+    const focusTarget = card.querySelector<HTMLElement>('.media-link-stretch');
+    focusTarget?.focus();
+    this.revealRailCard(viewport, card, null);
+    this.pendingRailReturn = null;
+    this.scheduleRailReturnVerification(pending.railId, card);
+  }
+
+  /**
+   * Corrects one late layout or scroll-snap pass after the restore, then stops. It
+   * only acts while the card is still not fully visible, so it never steals a later
+   * scroll or focus from the reader.
+   */
+  private scheduleRailReturnVerification(railId: string, card: HTMLElement): void {
+    this.cancelRailReturnVerification();
+    this.railReturnVerificationTimer = window.setTimeout(() => {
+      this.railReturnVerificationTimer = null;
+      const viewport = this.findRailViewport(railId);
+      if (this.destroyed || !viewport || !card.isConnected) {
+        return;
+      }
+      this.revealRailCard(viewport, card, null);
+    }, 0);
+  }
+
+  private cancelRailReturnVerification(): void {
+    if (this.railReturnVerificationTimer === null) {
+      return;
+    }
+
+    window.clearTimeout(this.railReturnVerificationTimer);
+    this.railReturnVerificationTimer = null;
+  }
+
+  /**
+   * Puts a card fully inside its rail and inside the part of the viewport that fixed
+   * chrome such as the phone bottom navigation does not cover. The saved offset is
+   * kept only when the whole card is already visible.
+   */
+  private revealRailCard(
+    viewport: HTMLDivElement,
+    card: HTMLElement,
+    preferredScrollLeft: number | null,
+  ): void {
+    this.alignRailCard(viewport, card, preferredScrollLeft);
+    this.revealCardVertically(card);
+  }
+
+  private alignRailCard(
+    viewport: HTMLDivElement,
+    card: HTMLElement,
+    preferredScrollLeft: number | null,
+  ): void {
+    const maxScroll = Math.max(0, viewport.scrollWidth - viewport.clientWidth);
+    if (preferredScrollLeft !== null) {
+      const saved = Math.max(0, preferredScrollLeft);
+      viewport.scrollLeft = maxScroll > 0 ? Math.min(saved, maxScroll) : saved;
+    }
+
+    if (!this.isRailCardFullyVisible(viewport, card)) {
+      viewport.scrollLeft = this.centeredRailCardScrollLeft(viewport, card, maxScroll);
+    }
+  }
+
+  private isRailCardFullyVisible(viewport: HTMLElement, card: HTMLElement): boolean {
+    const rail = viewport.getBoundingClientRect();
+    const target = card.getBoundingClientRect();
+    if (rail.width <= 0 || target.width <= 0) {
+      return true;
+    }
+
+    return target.left >= rail.left - 1 && target.right <= rail.right + 1;
+  }
+
+  private centeredRailCardScrollLeft(
+    viewport: HTMLElement,
+    card: HTMLElement,
+    maxScroll: number,
+  ): number {
+    const rail = viewport.getBoundingClientRect();
+    const target = card.getBoundingClientRect();
+    const cardStart = target.left - rail.left + viewport.scrollLeft;
+    const centered =
+      target.width >= viewport.clientWidth
+        ? cardStart
+        : cardStart - (viewport.clientWidth - target.width) / 2;
+    return Math.round(Math.min(Math.max(0, centered), maxScroll));
+  }
+
+  private revealCardVertically(card: HTMLElement): void {
+    const insets = this.fixedViewportInsets();
+    const bandTop = insets.top;
+    const bandBottom = window.innerHeight - insets.bottom;
+    const target = card.getBoundingClientRect();
+    if (target.height <= 0 || bandBottom <= bandTop) {
+      return;
+    }
+
+    let delta = 0;
+    if (target.top < bandTop) {
+      delta = target.top - bandTop;
+    } else if (target.bottom > bandBottom) {
+      delta = target.bottom - bandBottom;
+    }
+    if (delta === 0) {
+      return;
+    }
+
+    const maxScrollY = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
+    const nextScrollY = Math.round(Math.min(Math.max(0, window.scrollY + delta), maxScrollY));
+    if (Math.abs(nextScrollY - window.scrollY) < 1) {
+      return;
+    }
+
+    window.scrollTo({ top: nextScrollY, behavior: 'instant' });
+  }
+
+  /**
+   * Space that fixed overlays take at the viewport edges, sampled from hit testing so
+   * Home stays independent of the shell's navigation markup.
+   */
+  private fixedViewportInsets(): { top: number; bottom: number } {
+    if (typeof document.elementsFromPoint !== 'function' || window.innerHeight <= 0) {
+      return { top: 0, bottom: 0 };
+    }
+
+    let top = 0;
+    let bottom = 0;
+    for (const fraction of OVERLAY_SAMPLE_FRACTIONS) {
+      const x = Math.max(0, Math.round(window.innerWidth * fraction));
+      top = Math.max(top, this.fixedOverlayInset(x, 1, 'top'));
+      bottom = Math.max(bottom, this.fixedOverlayInset(x, window.innerHeight - 1, 'bottom'));
+    }
+
+    return { top, bottom };
+  }
+
+  private fixedOverlayInset(x: number, y: number, edge: 'top' | 'bottom'): number {
+    const stack = document.elementsFromPoint(x, y);
+    for (const element of stack) {
+      const view = element.ownerDocument.defaultView;
+      if (!view || view.getComputedStyle(element).position !== 'fixed') {
+        continue;
+      }
+
+      const rect = element.getBoundingClientRect();
+      if (edge === 'bottom') {
+        return rect.bottom >= view.innerHeight - 1
+          ? Math.max(0, Math.round(view.innerHeight - rect.top))
+          : 0;
+      }
+
+      return rect.top <= 1 ? Math.max(0, Math.round(rect.bottom)) : 0;
+    }
+
+    return 0;
+  }
+
+  private attachCardActivationCapture(): void {
+    if (this.cardActivationCaptureAttached) {
+      return;
+    }
+
+    this.host.nativeElement.addEventListener('click', this.onCardActivationCapture, true);
+    this.cardActivationCaptureAttached = true;
+  }
+
+  private detachCardActivationCapture(): void {
+    if (!this.cardActivationCaptureAttached) {
+      return;
+    }
+
+    this.host.nativeElement.removeEventListener('click', this.onCardActivationCapture, true);
+    this.cardActivationCaptureAttached = false;
+  }
+
+  /**
+   * RouterLink's anchor handler can finish a same-document navigation synchronously,
+   * which destroys Home and with it any bubbling listener before it runs. Capturing on
+   * the page first guarantees the departing history entry receives the marker.
+   */
+  private readonly onCardActivationCapture = (event: MouseEvent): void => {
+    const target = event.target;
+    if (!(target instanceof Element) || !target.closest('.media-link-stretch')) {
+      return;
+    }
+
+    const card = target.closest<HTMLElement>('[data-home-rail-card]');
+    const railId = card?.closest<HTMLElement>('[data-rail-id]')?.dataset['railId'] ?? '';
+    const cardId = card?.dataset['homeRailCard'] ?? '';
+    if (!card || railId.length === 0 || cardId.length === 0) {
+      return;
+    }
+
+    const item = this.railItemsById()[railId]?.find((candidate) => candidate.id === cardId);
+    if (!item) {
+      return;
+    }
+
+    this.rememberRailCardActivation(railId, item, event);
+  };
+
   private findRailViewport(railId: string): HTMLDivElement | null {
     return (
       this.railViewports?.find(
@@ -1300,9 +2026,9 @@ export class HomePageComponent implements OnInit, OnDestroy {
     );
   }
 
-  private sortLabelForRail(rail: HomeRailConfig): string {
+  private sortLabelForRail(rail: HomeRailConfig, sort: SceneFeedSort = rail.config.sort): string {
     const options = rail.source === 'STASH' ? this.stashSortOptions : this.sortOptions;
-    return options.find((option) => option.value === rail.config.sort)?.label ?? rail.config.sort;
+    return options.find((option) => option.value === sort)?.label ?? sort;
   }
 
   private titleQueryLabelForRail(rail: HomeRailConfig): string | null {
@@ -1347,12 +2073,19 @@ export class HomePageComponent implements OnInit, OnDestroy {
   private searchRailTags(query: string) {
     return this.isStashForm()
       ? this.homeService.searchStashTags(query)
-      : this.discoverService.searchSceneTags(query);
+      : this.discovery.capabilities
+        ? this.discoverService.searchSceneTags(query, this.railSource('STASHDB') ?? undefined)
+        : this.discoverService.searchSceneTags(query);
   }
 
   private searchRailStudios(query: string) {
     return this.isStashForm()
       ? this.homeService.searchStashStudios(query)
-      : this.discoverService.searchPerformerStudios(query);
+      : this.discovery.capabilities
+        ? this.discoverService.searchPerformerStudios(
+            query,
+            this.railSource('STASHDB') ?? undefined,
+          )
+        : this.discoverService.searchPerformerStudios(query);
   }
 }

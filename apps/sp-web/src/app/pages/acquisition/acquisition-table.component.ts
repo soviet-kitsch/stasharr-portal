@@ -2,7 +2,7 @@ import { Component, OnDestroy, OnInit, inject, signal } from '@angular/core';
 import { DatePipe } from '@angular/common';
 import { FormsModule } from '@angular/forms';
 import { HttpClient, HttpParams } from '@angular/common/http';
-import { ActivatedRoute, Router, RouterLink } from '@angular/router';
+import { ActivatedRoute, ParamMap, Router, RouterLink } from '@angular/router';
 import { firstValueFrom, Subscription } from 'rxjs';
 import {
   AcquisitionSceneItem,
@@ -10,7 +10,12 @@ import {
 } from '../../core/api/acquisition.types';
 import { StashSearchAllComponent } from '../../shared/request-actions/stash-search-all.component';
 import { RequestActionsComponent } from '../../shared/request-actions/request-actions.component';
-import { RequestBatchActionsComponent } from '../../shared/request-actions/request-batch-actions.component';
+import {
+  RequestBatchActionsComponent,
+  SelectionCheckResult,
+  SelectionCheckPhase,
+  SelectionVerifier,
+} from '../../shared/request-actions/request-batch-actions.component';
 
 interface Row extends AcquisitionSceneItem {
   diagnostics: { code: string; label: string; detail: string };
@@ -31,6 +36,18 @@ interface Table {
   hydraConfigured: boolean;
   selectionVersion: string;
 }
+/** The filter set that has actually been committed through Apply or the URL. */
+interface Scope {
+  stage: string;
+  q: string;
+  blocker: string;
+  sort: string;
+}
+
+const SORTS = ['ATTENTION', 'OLDEST', 'ACTIVITY'];
+const PAGE_SIZE = 24;
+const SELECTION_PAGE_SIZE = 50;
+const MAX_SELECTION_PAGES = 200;
 
 @Component({
   selector: 'app-acquisition-table',
@@ -53,6 +70,9 @@ export class AcquisitionTableComponent implements OnInit, OnDestroy {
   protected readonly loading = signal(false);
   protected readonly selecting = signal(false);
   protected readonly message = signal('');
+  /** Load-only failures stay separate from action and selection messages. */
+  protected readonly loadError = signal<string | null>(null);
+  protected readonly selectionChanged = signal(false);
   private readonly failedThumbnails = signal(new Set<string>());
   protected thumbnail(row: Row): string | null {
     const image = row.cardImageUrl || row.imageUrl;
@@ -79,89 +99,198 @@ export class AcquisitionTableComponent implements OnInit, OnDestroy {
     { id: 'WAITING_FOR_STASH_MATCH', label: 'Stash match' },
     { id: 'ORPHANED_REQUEST', label: 'Missing in Whisparr' },
   ];
-  protected stage = 'ANY';
-  protected q = '';
-  protected blocker = '';
-  protected sort = 'ATTENTION';
+  /** Draft controls. They never reach a request until Apply commits them. */
+  protected draftStage = 'ANY';
+  protected draftQ = '';
+  protected draftBlocker = '';
+  protected draftSort = 'ATTENTION';
+  private committed: Scope | null = null;
+  /** Query-string key of the rows currently on screen, or null while they are invalid. */
+  private loadedTarget: string | null = null;
   protected page = 1;
   private generation = 0;
   private selectionGeneration = 0;
+  private verificationGeneration = 0;
+  private selectionRevision = 0;
+  private selectionSnapshot: string | null = null;
+  private verifiedVersion: string | null = null;
+  private verifiedTotal: number | null = null;
   private timer?: ReturnType<typeof setInterval>;
   private sub?: Subscription;
   ngOnInit() {
     this.sub = this.route.queryParamMap.subscribe((params) => {
-      const stage = params.get('lifecycle') ?? 'ANY',
-        sort = params.get('sort') ?? 'ATTENTION',
-        blocker = params.get('blocker') ?? '';
-      const q = params.get('q') ?? '';
-      const scopeChanged =
-        stage !== this.stage || q !== this.q || blocker !== this.blocker || sort !== this.sort;
-      if (scopeChanged) this.clear();
-      this.stage = this.stages.some((s) => s.id === stage) ? stage : 'ANY';
-      this.q = q.slice(0, 160);
-      this.blocker = this.blockers.some((b) => b.id === blocker) ? blocker : '';
-      this.sort = ['ATTENTION', 'OLDEST', 'ACTIVITY'].includes(sort) ? sort : 'ATTENTION';
-      this.page = Math.max(1, Math.floor(Number(params.get('page')) || 1));
-      this.load();
+      const scope = this.readScope(params);
+      const page = this.readPage(params);
+      if (!this.committed) {
+        this.committed = scope;
+        this.page = page;
+        this.syncDraft(scope);
+        this.clear();
+        this.invalidateRows();
+        this.load();
+        return;
+      }
+      if (!this.sameScope(this.committed, scope)) {
+        // A real scope change replaces the committed identity and retires the old rows.
+        this.committed = scope;
+        this.page = page;
+        this.syncDraft(scope);
+        this.clear();
+        this.invalidateRows();
+        this.load();
+        return;
+      }
+      // The router echoes the values Apply or Next just committed. Keep the same committed
+      // object so the matching in-flight response is still accepted and only one load runs.
+      if (page !== this.page) {
+        this.page = page;
+        this.invalidateRows();
+        this.load();
+      }
     });
     this.timer = setInterval(() => {
       if (!this.loading() && !this.selecting()) this.load();
     }, 15_000);
   }
-  private params(page = this.page, perPage = 24) {
+  private readScope(params: ParamMap): Scope {
+    const stage = params.get('lifecycle') ?? 'ANY';
+    const sort = params.get('sort') ?? 'ATTENTION';
+    const blocker = params.get('blocker') ?? '';
+    return {
+      stage: this.stages.some((s) => s.id === stage) ? stage : 'ANY',
+      q: (params.get('q') ?? '').slice(0, 160),
+      blocker: this.blockers.some((b) => b.id === blocker) ? blocker : '',
+      sort: SORTS.includes(sort) ? sort : 'ATTENTION',
+    };
+  }
+  private readPage(params: ParamMap): number {
+    return Math.max(1, Math.floor(Number(params.get('page')) || 1));
+  }
+  private sameScope(left: Scope, right: Scope): boolean {
+    return (
+      left.stage === right.stage &&
+      left.q === right.q &&
+      left.blocker === right.blocker &&
+      left.sort === right.sort
+    );
+  }
+  private targetKey(scope: Scope, page: number): string {
+    return JSON.stringify([scope.stage, scope.q, scope.blocker, scope.sort, page]);
+  }
+  /** Old rows never stand in for a scope or page that has not loaded yet. */
+  private invalidateRows(): void {
+    this.loadedTarget = null;
+    this.data.set(null);
+    this.loadError.set(null);
+  }
+  private selectionIds(): string[] {
+    return this.selected().map((row) => row.id);
+  }
+  private uniqueIds(ids: string[]): boolean {
+    return (
+      ids.length > 0 &&
+      ids.every((id) => typeof id === 'string' && id.length > 0) &&
+      new Set(ids).size === ids.length
+    );
+  }
+  private sameSelection(left: string[], right: string[]): boolean {
+    if (left.length !== right.length) return false;
+    const expected = new Set(left);
+    return expected.size === left.length && right.every((id) => expected.has(id));
+  }
+  private syncDraft(scope: Scope): void {
+    this.draftStage = scope.stage;
+    this.draftQ = scope.q;
+    this.draftBlocker = scope.blocker;
+    this.draftSort = scope.sort;
+  }
+  private draftScope(): Scope {
+    const q = this.draftQ.slice(0, 160);
+    return {
+      stage: this.stages.some((s) => s.id === this.draftStage) ? this.draftStage : 'ANY',
+      q,
+      blocker: this.blockers.some((b) => b.id === this.draftBlocker) ? this.draftBlocker : '',
+      sort: SORTS.includes(this.draftSort) ? this.draftSort : 'ATTENTION',
+    };
+  }
+  private params(scope: Scope, page: number, perPage: number) {
     const params = new HttpParams()
       .set('page', page)
       .set('perPage', perPage)
-      .set('lifecycle', this.stage)
-      .set('sort', this.sort)
-      .set('q', this.q);
-    return this.blocker ? params.set('blocker', this.blocker) : params;
+      .set('lifecycle', scope.stage)
+      .set('sort', scope.sort)
+      .set('q', scope.q);
+    return scope.blocker ? params.set('blocker', scope.blocker) : params;
   }
   protected load() {
+    const scope = this.committed;
+    if (!scope) return;
+    const page = this.page;
+    const target = this.targetKey(scope, page);
     const generation = ++this.generation;
     this.loading.set(true);
-    let params = this.params();
-    if (!this.blocker) params = params.delete('blocker');
-    this.http.get<Table>('/api/acquisition/table', { params }).subscribe({
-      next: (data) => {
-        if (generation !== this.generation) return;
-        this.data.set(data);
-        this.loading.set(false);
-        if (!data.items.length && data.total && this.page > 1)
-          this.navigate(Math.ceil(data.total / data.perPage));
-      },
-      error: () => {
-        if (generation !== this.generation) return;
-        this.loading.set(false);
-        this.message.set(
-          'The acquisition overview could not be refreshed. Previous observations are retained.',
-        );
-      },
-    });
+    this.http
+      .get<Table>('/api/acquisition/table', { params: this.params(scope, page, PAGE_SIZE) })
+      .subscribe({
+        next: (data) => {
+          if (generation !== this.generation || this.committed !== scope || this.page !== page)
+            return;
+          this.data.set(data);
+          this.loadedTarget = target;
+          this.loading.set(false);
+          this.loadError.set(null);
+          if (
+            this.selected().length &&
+            this.selectionSnapshot &&
+            data.selectionVersion !== this.selectionSnapshot
+          )
+            this.selectionChanged.set(true);
+          if (!data.items.length && data.total && page > 1)
+            this.navigate(Math.ceil(data.total / data.perPage));
+        },
+        error: () => {
+          if (generation !== this.generation || this.committed !== scope || this.page !== page)
+            return;
+          this.loading.set(false);
+          this.loadError.set(
+            this.loadedTarget === target
+              ? 'The acquisition overview could not be refreshed. Previous observations are retained.'
+              : 'The acquisition overview could not be loaded for this scope. Check the service and retry.',
+          );
+        },
+      });
   }
+  /** Commit the draft filters exactly once, reset to page one and drop the old scope. */
   protected apply() {
-    this.clear();
+    const next = this.draftScope();
+    if (!this.committed || !this.sameScope(this.committed, next)) {
+      this.clear();
+      this.committed = next;
+      this.invalidateRows();
+    }
     this.navigate(1);
   }
   protected chooseStage(id: string) {
-    this.stage = id;
-    this.apply();
-  }
-  protected chooseBlocker(id: string) {
-    this.blocker = this.blocker === id ? '' : id;
-    this.apply();
+    this.draftStage = id;
   }
   protected navigate(page: number) {
+    const scope = this.committed;
+    if (!scope) return;
+    const target = Math.max(1, Math.floor(page));
+    const pageChanged = target !== this.page;
+    this.page = target;
+    if (pageChanged) this.invalidateRows();
     void this.router.navigate([], {
       relativeTo: this.route,
       queryParams: {
-        lifecycle: this.stage === 'ANY' ? null : this.stage,
-        q: this.q || null,
-        blocker: this.blocker || null,
-        sort: this.sort === 'ATTENTION' ? null : this.sort,
-        page: page === 1 ? null : page,
+        lifecycle: scope.stage === 'ANY' ? null : scope.stage,
+        q: scope.q || null,
+        blocker: scope.blocker || null,
+        sort: scope.sort === 'ATTENTION' ? null : scope.sort,
+        page: this.page === 1 ? null : this.page,
       },
     });
+    this.load();
   }
   protected label(stage: string) {
     return this.stages.find((s) => s.id === stage)?.label ?? stage;
@@ -169,26 +298,77 @@ export class AcquisitionTableComponent implements OnInit, OnDestroy {
   protected routerUrl() {
     return this.router.url;
   }
-  protected count(stage: string) {
+  protected count(stage: string): number | null {
     const data = this.data();
     return !data
-      ? 0
+      ? null
       : stage === 'ANY'
         ? data.trackedCount
         : data.countsByLifecycle[stage as keyof AcquisitionCountsByLifecycle];
   }
+  protected blockerCount(id: string): number | null {
+    const data = this.data();
+    return data ? (data.blockerCounts?.[id] ?? 0) : null;
+  }
+  protected selectAllLabel(): string {
+    if (this.selecting()) return 'Selecting…';
+    const data = this.data();
+    return data ? `Select all matching (${data.total})` : 'Select all matching';
+  }
+  protected matchingLabel(): string {
+    const data = this.data();
+    return data ? `${data.total} matching` : 'total unknown';
+  }
+  /** Honest freshness for the last completed check; no record is stated, never guessed. */
+  protected checkedLabel(row: Row): string {
+    const checked = this.checkedDate(row);
+    if (!checked) return 'No check recorded yet';
+    const minutes = Math.floor((Date.now() - checked.getTime()) / 60_000);
+    if (minutes < 0) return 'No valid check time';
+    if (minutes < 1) return 'Last checked just now';
+    if (minutes < 60) return `Last checked ${minutes} min ago`;
+    const hours = Math.floor(minutes / 60);
+    if (hours < 48) return `Last checked ${hours} h ago`;
+    const days = Math.floor(hours / 24);
+    return `Last checked ${days} ${days === 1 ? 'day' : 'days'} ago`;
+  }
+  protected isCheckMissing(row: Row): boolean {
+    return !this.checkedDate(row);
+  }
+  private checkedDate(row: Row): Date | null {
+    if (!row.checkedAt) return null;
+    const checked = new Date(row.checkedAt);
+    return Number.isNaN(checked.getTime()) ? null : checked;
+  }
+  /** One GET for the same committed page and filters; no Apply, Refresh or POST. */
+  protected retryLoad(): void {
+    if (this.loading()) return;
+    this.load();
+  }
   protected selectedRow(id: string) {
     return this.selected().some((r) => r.id === id);
+  }
+  /** How many selected rows are not on the page currently shown. */
+  protected offPageCount() {
+    const visible = new Set((this.data()?.items ?? []).map((row) => row.id));
+    return this.selected().filter((row) => !visible.has(row.id)).length;
   }
   protected toggle(row: Row) {
     this.selected.update((rows) =>
       rows.some((r) => r.id === row.id) ? rows.filter((r) => r.id !== row.id) : [...rows, row],
     );
+    this.captureSelectionSnapshot();
   }
   protected clear() {
     this.selectionGeneration++;
     this.selecting.set(false);
     this.selected.set([]);
+    this.selectionSnapshot = null;
+    this.verifiedVersion = null;
+    this.verifiedTotal = null;
+    this.selectionChanged.set(false);
+    this.selectionRevision++;
+    this.verificationGeneration++;
   }
   protected pageSelected() {
     return (
@@ -204,21 +384,34 @@ export class AcquisitionTableComponent implements OnInit, OnDestroy {
         ? current.filter((r) => !ids.has(r.id))
         : [...new Map([...current, ...rows].map((r) => [r.id, r])).values()],
     );
+    this.captureSelectionSnapshot();
+  }
+  private captureSelectionSnapshot() {
+    this.selectionRevision++;
+    this.verificationGeneration++;
+    this.selectionSnapshot = this.selected().length
+      ? (this.data()?.selectionVersion ?? null)
+      : null;
+    this.selectionChanged.set(false);
+    this.verifiedVersion = null;
+    this.verifiedTotal = null;
   }
   protected async selectAll() {
     if (this.selecting()) return;
+    const scope = this.committed;
+    if (!scope) return;
     const version = ++this.selectionGeneration;
     this.selecting.set(true);
     const rows = new Map<string, Row>();
     let snapshot: string | undefined;
     try {
-      for (let page = 1; page <= 200; page++) {
-        let params = this.params(page, 50);
-        if (!this.blocker) params = params.delete('blocker');
+      for (let page = 1; page <= MAX_SELECTION_PAGES; page++) {
         const response = await firstValueFrom(
-          this.http.get<Table>('/api/acquisition/table', { params }),
+          this.http.get<Table>('/api/acquisition/table', {
+            params: this.params(scope, page, SELECTION_PAGE_SIZE),
+          }),
         );
-        if (version !== this.selectionGeneration) return;
+        if (version !== this.selectionGeneration || this.committed !== scope) return;
         if (snapshot && snapshot !== response.selectionVersion) throw new Error('Queue changed');
         snapshot = response.selectionVersion;
         if (response.page !== page || (response.hasMore && !response.items.length))
@@ -230,6 +423,12 @@ export class AcquisitionTableComponent implements OnInit, OnDestroy {
         if (!response.hasMore) {
           if (rows.size !== response.total) throw new Error('Queue changed');
           this.selected.set([...rows.values()]);
+          this.selectionRevision++;
+          this.verificationGeneration++;
+          this.selectionSnapshot = response.selectionVersion;
+          this.selectionChanged.set(false);
+          this.verifiedVersion = null;
+          this.verifiedTotal = null;
           return;
         }
       }
@@ -243,6 +442,155 @@ export class AcquisitionTableComponent implements OnInit, OnDestroy {
       if (version === this.selectionGeneration) this.selecting.set(false);
     }
   }
+  /**
+   * Recheck the exact selected identities against the committed scope. Preview scans every
+   * page once and pins the server selection version; confirm only accepts that same version,
+   * the same unique identities and an unchanged selection state on both sides of its request.
+   */
+  protected readonly verifySelection: SelectionVerifier = async (
+    ids: string[],
+    phase: SelectionCheckPhase,
+  ): Promise<SelectionCheckResult> => {
+    const scope = this.committed;
+    if (!scope)
+      return { ok: false, message: 'The acquisition scope changed. Review the selection again.' };
+    if (!ids.length) return { ok: false, message: 'No requests are selected.' };
+    if (!this.uniqueIds(ids))
+      return { ok: false, message: 'The selection is not valid. Review the selection again.' };
+    const generation = ++this.verificationGeneration;
+    const revision = this.selectionRevision;
+    const current = () =>
+      generation === this.verificationGeneration &&
+      revision === this.selectionRevision &&
+      this.committed === scope;
+    const changed: SelectionCheckResult = {
+      ok: false,
+      message:
+        'The acquisition queue or scope changed while the selection was checked. Review it again.',
+    };
+    const incomplete: SelectionCheckResult = {
+      ok: false,
+      message: 'The selection could not be checked completely. Review it again.',
+    };
+    if (phase === 'confirm') {
+      const expectedVersion = this.verifiedVersion;
+      const expectedTotal = this.verifiedTotal;
+      if (
+        !expectedVersion ||
+        expectedTotal === null ||
+        this.selectionSnapshot !== expectedVersion ||
+        !this.sameSelection(ids, this.selectionIds())
+      )
+        return {
+          ok: false,
+          message:
+            'The selection changed after this preview. Review the selection again before confirming.',
+        };
+      const response = await firstValueFrom(
+        this.http.get<Table>('/api/acquisition/table', {
+          params: this.params(scope, 1, PAGE_SIZE),
+        }),
+      );
+      if (!current()) return changed;
+      if (!this.sameSelection(ids, this.selectionIds())) return changed;
+      if (
+        !this.verifiedVersion ||
+        this.verifiedVersion !== expectedVersion ||
+        this.selectionSnapshot !== expectedVersion
+      )
+        return {
+          ok: false,
+          message:
+            'The selection changed after this preview. Review the selection again before confirming.',
+        };
+      if (
+        response.page !== 1 ||
+        response.perPage !== PAGE_SIZE ||
+        response.total !== expectedTotal ||
+        expectedTotal < ids.length
+      )
+        return incomplete;
+      const version = response.selectionVersion;
+      if (typeof version !== 'string' || !version) return incomplete;
+      if (version !== expectedVersion)
+        return {
+          ok: false,
+          message:
+            'The acquisition queue changed after this preview. Review the selection again before confirming.',
+        };
+      return { ok: true };
+    }
+    const rows = new Map<string, Row>();
+    let version: string | null = null;
+    let total: number | null = null;
+    for (let page = 1; page <= MAX_SELECTION_PAGES; page++) {
+      const response = await firstValueFrom(
+        this.http.get<Table>('/api/acquisition/table', {
+          params: this.params(scope, page, SELECTION_PAGE_SIZE),
+        }),
+      );
+      if (!current()) return changed;
+      if (response.page !== page) return incomplete;
+      if (!Number.isInteger(response.total) || response.total < 0) return incomplete;
+      if (total === null) total = response.total;
+      else if (total !== response.total) return incomplete;
+      const scannedVersion = response.selectionVersion;
+      if (typeof scannedVersion !== 'string' || !scannedVersion) return incomplete;
+      if (version !== null && version !== scannedVersion)
+        return {
+          ok: false,
+          message:
+            'The acquisition queue changed while the selection was checked. Review it again.',
+        };
+      version = scannedVersion;
+      if (response.hasMore && !response.items.length) return incomplete;
+      for (const row of response.items) {
+        if (rows.has(row.id)) return incomplete;
+        rows.set(row.id, row);
+      }
+      if (total !== null && rows.size > total) return incomplete;
+      if (!response.hasMore) {
+        if (rows.size !== total) return incomplete;
+        break;
+      }
+      if (page === MAX_SELECTION_PAGES)
+        return {
+          ok: false,
+          message: 'The selection is too large to verify safely. Narrow the filters and try again.',
+        };
+    }
+    for (const id of ids) {
+      const selected = this.selected().find((row) => row.id === id);
+      const latest = rows.get(id);
+      if (!selected || !latest)
+        return {
+          ok: false,
+          message:
+            'A selected request is no longer in this scope. Clear the selection and choose again.',
+        };
+      if (
+        latest.status.state !== selected.status.state ||
+        (latest.reconciliation?.condition ?? null) !== (selected.reconciliation?.condition ?? null)
+      )
+        return {
+          ok: false,
+          message: 'A selected request changed in the queue. Review it before continuing.',
+        };
+    }
+    if (!current()) return changed;
+    if (!this.sameSelection(ids, this.selectionIds()))
+      return {
+        ok: false,
+        message: 'The selection changed while it was checked. Review it again before continuing.',
+      };
+    if (!version) return incomplete;
+    if (total === null) return incomplete;
+    this.verifiedVersion = version;
+    this.verifiedTotal = total;
+    this.selectionSnapshot = version;
+    this.selectionChanged.set(false);
+    return { ok: true };
+  };
   protected refresh() {
     if (this.loading()) return;
     this.loading.set(true);

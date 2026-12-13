@@ -6,6 +6,8 @@ export interface PerformerFeedItemDto {
   name: string;
   gender: PerformerGender | null;
   sceneCount: number;
+  /** Present only when the provider omitted the count; `sceneCount` is then 0. */
+  sceneCountKnown?: false;
   isFavorite: boolean;
   imageUrl: string | null;
   cardImageUrl: string | null;

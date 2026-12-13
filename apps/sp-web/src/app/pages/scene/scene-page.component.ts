@@ -1,4 +1,5 @@
 import { Component, ElementRef, OnDestroy, OnInit, ViewChild, inject, signal } from '@angular/core';
+import { DatePipe } from '@angular/common';
 import { FormsModule } from '@angular/forms';
 import { ActivatedRoute, Params, Router, RouterLink } from '@angular/router';
 import { Subscription, combineLatest, finalize } from 'rxjs';
@@ -8,10 +9,7 @@ import { ProgressSpinner } from 'primeng/progressspinner';
 import { Select } from 'primeng/select';
 import { Tooltip } from 'primeng/tooltip';
 import { DiscoverService } from '../../core/api/discover.service';
-import {
-  type CatalogProviderType,
-  integrationLabel,
-} from '../../core/api/integrations.types';
+import { type CatalogProviderType, integrationLabel } from '../../core/api/integrations.types';
 import {
   FeedStateCache,
   RESTORE_FEED_NAVIGATION_STATE,
@@ -21,6 +19,7 @@ import {
   SceneDetails,
   ScenePerformer,
   SceneRequestContext,
+  SceneStashCheckState,
   isSceneStatusRequestable,
 } from '../../core/api/discover.types';
 import { SceneRequestModalComponent } from '../../shared/scene-request-modal/scene-request-modal.component';
@@ -40,10 +39,25 @@ interface SceneLifecycleStep {
   tone: 'complete' | 'active' | 'pending';
 }
 
+interface NormalizedStashCheck {
+  state: SceneStashCheckState;
+  lastVerifiedAt: string | null;
+  lastVerifiedAvailable: boolean | null;
+}
+
+const STASH_CHECK_STATES: readonly SceneStashCheckState[] = [
+  'AVAILABLE',
+  'NOT_FOUND',
+  'NOT_CONFIGURED',
+  'INCOMPLETE',
+  'UNAVAILABLE',
+];
+
 @Component({
   selector: 'app-scene-page',
   imports: [
     RouterLink,
+    DatePipe,
     FormsModule,
     Message,
     ProgressSpinner,
@@ -68,6 +82,7 @@ export class ScenePageComponent implements OnInit, OnDestroy {
   private readonly feedStateCache = inject(FeedStateCache);
   private previousFocusedElement: HTMLElement | null = null;
   private routeSubscription: Subscription | null = null;
+  private loadGeneration = 0;
 
   @ViewChild('requestTriggerButton')
   private requestTriggerButton?: ElementRef<HTMLButtonElement>;
@@ -107,6 +122,7 @@ export class ScenePageComponent implements OnInit, OnDestroy {
   }
 
   ngOnDestroy(): void {
+    this.loadGeneration++;
     this.routeSubscription?.unsubscribe();
   }
 
@@ -119,7 +135,144 @@ export class ScenePageComponent implements OnInit, OnDestroy {
   }
 
   protected hasStashCopy(scene: SceneDetails): boolean {
+    const check = this.normalizedStashCheck(scene);
+    if (check && check.state !== 'AVAILABLE') {
+      return false;
+    }
+
     return scene.stash?.exists === true && scene.stash.copies.length > 0;
+  }
+
+  protected stashCheckLabel(scene: SceneDetails): string | null {
+    const check = this.normalizedStashCheck(scene);
+    if (!check) {
+      return null;
+    }
+
+    switch (check.state) {
+      case 'AVAILABLE':
+        return 'Available in Stash';
+      case 'NOT_FOUND':
+        return 'Not in Stash';
+      case 'NOT_CONFIGURED':
+        return 'Stash setup needed';
+      case 'UNAVAILABLE':
+        return 'Stash unavailable';
+      case 'INCOMPLETE':
+      default:
+        return 'Stash check incomplete';
+    }
+  }
+
+  protected stashCheckTone(scene: SceneDetails): string {
+    const check = this.normalizedStashCheck(scene);
+    switch (check?.state) {
+      case 'AVAILABLE':
+        return 'available';
+      case 'NOT_FOUND':
+        return 'absent';
+      case 'NOT_CONFIGURED':
+        return 'setup';
+      default:
+        return 'unknown';
+    }
+  }
+
+  protected stashCheckHistory(
+    scene: SceneDetails,
+  ): { observation: 'PRESENT' | 'ABSENT'; at: string } | null {
+    const check = this.normalizedStashCheck(scene);
+    if (
+      !check ||
+      !check.lastVerifiedAt ||
+      check.lastVerifiedAvailable === null ||
+      check.state === 'AVAILABLE' ||
+      check.state === 'NOT_FOUND'
+    ) {
+      return null;
+    }
+
+    return {
+      observation: check.lastVerifiedAvailable ? 'PRESENT' : 'ABSENT',
+      at: check.lastVerifiedAt,
+    };
+  }
+
+  protected stashCheckNeedsRetry(scene: SceneDetails): boolean {
+    const check = this.normalizedStashCheck(scene);
+    return check?.state === 'INCOMPLETE' || check?.state === 'UNAVAILABLE';
+  }
+
+  /**
+   * An explicit Stash check permits acquisition only when it confirms absence.
+   * An absent check keeps the legacy status-only eligibility.
+   */
+  protected stashCheckBlocksRequest(scene: SceneDetails): boolean {
+    const check = this.normalizedStashCheck(scene);
+    return check !== null && check.state !== 'NOT_FOUND';
+  }
+
+  /**
+   * The cached AVAILABLE status renders "In Library", which is only truthful
+   * without a newer Stash check. Checked scenes show the dedicated Stash state.
+   * A live match also supersedes a stale IMPORT_PENDING badge so the page never
+   * presents confirmed availability and "Awaiting Import" at the same time.
+   */
+  protected showsSceneStatusBadge(scene: SceneDetails): boolean {
+    const check = this.normalizedStashCheck(scene);
+    const pendingImportIsUnverified =
+      scene.status.state === 'IMPORT_PENDING' && check !== null && check.state !== 'NOT_FOUND';
+    return !(check !== null && (scene.status.state === 'AVAILABLE' || pendingImportIsUnverified));
+  }
+
+  protected importMatchReviewVisible(scene: SceneDetails): boolean {
+    if (!this.isWhisparrRequestableScene(scene)) {
+      return false;
+    }
+
+    const check = this.normalizedStashCheck(scene);
+    if (check && check.state !== 'NOT_FOUND') {
+      return false;
+    }
+
+    return (
+      scene.status.state === 'IMPORT_PENDING' ||
+      (scene.whisparr?.exists === true && scene.stash?.exists !== true)
+    );
+  }
+
+  private normalizedStashCheck(scene: SceneDetails): NormalizedStashCheck | null {
+    const raw: unknown = scene.stashCheck;
+    if (raw === undefined || raw === null) {
+      return null;
+    }
+    if (typeof raw !== 'object' || Array.isArray(raw)) {
+      return { state: 'INCOMPLETE', lastVerifiedAt: null, lastVerifiedAvailable: null };
+    }
+
+    const value = raw as {
+      state?: unknown;
+      lastVerifiedAt?: unknown;
+      lastVerifiedAvailable?: unknown;
+    };
+    if (!STASH_CHECK_STATES.includes(value.state as SceneStashCheckState)) {
+      return { state: 'INCOMPLETE', lastVerifiedAt: null, lastVerifiedAvailable: null };
+    }
+
+    const lastVerifiedAt =
+      typeof value.lastVerifiedAt === 'string' &&
+      value.lastVerifiedAt.trim().length > 0 &&
+      !Number.isNaN(Date.parse(value.lastVerifiedAt))
+        ? value.lastVerifiedAt
+        : null;
+    const lastVerifiedAvailable =
+      typeof value.lastVerifiedAvailable === 'boolean' ? value.lastVerifiedAvailable : null;
+
+    return {
+      state: value.state as SceneStashCheckState,
+      lastVerifiedAt,
+      lastVerifiedAvailable,
+    };
   }
 
   protected hasMultipleStashCopies(scene: SceneDetails): boolean {
@@ -211,6 +364,17 @@ export class ScenePageComponent implements OnInit, OnDestroy {
 
   protected lifecycleSummary(scene: SceneDetails): string {
     const providerLabel = integrationLabel(scene.source);
+    const check = this.normalizedStashCheck(scene);
+
+    if (check?.state === 'INCOMPLETE' || check?.state === 'UNAVAILABLE') {
+      return 'Current Stash presence is unknown because the last Stash check could not be completed. Whisparr status is separate and shown below.';
+    }
+    if (check?.state === 'NOT_CONFIGURED') {
+      return 'Stash is not configured, so current local availability cannot be verified. Connect Stash in Settings to check for this scene.';
+    }
+    if (check?.state === 'AVAILABLE') {
+      return 'Stash confirmed a local copy is available in your library. Whisparr status is shown separately below.';
+    }
 
     switch (scene.status.state) {
       case 'REQUESTED':
@@ -218,14 +382,20 @@ export class ScenePageComponent implements OnInit, OnDestroy {
       case 'DOWNLOADING':
         return 'Whisparr is actively acquiring this scene.';
       case 'IMPORT_PENDING':
-        return 'Whisparr has the file, but Stash has not imported it yet.';
+        return check?.state === 'NOT_FOUND'
+          ? 'Whisparr has the file, but a complete Stash check found no matching local file yet.'
+          : 'Whisparr has the file, but Stash has not imported it yet.';
       case 'AVAILABLE':
-        return 'Imported into Stash and available in your local library.';
+        return check?.state === 'NOT_FOUND'
+          ? 'The library status says this scene was handed off, but the last complete Stash check found no matching file.'
+          : 'Imported into Stash and available in your local library.';
       case 'FAILED':
         return 'The last known acquisition attempt failed in Whisparr. Resolve or retry this download in Whisparr.';
       case 'NOT_REQUESTED':
       default:
-        return `Discovered in ${providerLabel} and not yet sent into your local acquisition pipeline.`;
+        return check?.state === 'NOT_FOUND'
+          ? `Discovered in ${providerLabel}. A complete Stash check found no matching local file.`
+          : `Discovered in ${providerLabel} and not yet sent into your local acquisition pipeline.`;
     }
   }
 
@@ -268,7 +438,11 @@ export class ScenePageComponent implements OnInit, OnDestroy {
   }
 
   protected canRequestScene(scene: SceneDetails): boolean {
-    return this.isWhisparrRequestableScene(scene) && isSceneStatusRequestable(scene.status);
+    return (
+      this.isWhisparrRequestableScene(scene) &&
+      isSceneStatusRequestable(scene.status) &&
+      !this.stashCheckBlocksRequest(scene)
+    );
   }
 
   protected failedRemediationVisible(scene: SceneDetails): boolean {
@@ -388,6 +562,7 @@ export class ScenePageComponent implements OnInit, OnDestroy {
   }
 
   private loadScene(stashIdParam: string): void {
+    const generation = ++this.loadGeneration;
     this.loading.set(true);
     this.error.set(null);
     this.descriptionExpanded.set(false);
@@ -399,11 +574,16 @@ export class ScenePageComponent implements OnInit, OnDestroy {
       .getSceneDetails(stashIdParam)
       .pipe(
         finalize(() => {
-          this.loading.set(false);
+          if (generation === this.loadGeneration) {
+            this.loading.set(false);
+          }
         }),
       )
       .subscribe({
         next: (scene) => {
+          if (generation !== this.loadGeneration) {
+            return;
+          }
           this.scene.set(scene);
           this.selectedStashCopyUrl.set(scene.stash?.copies[0]?.viewUrl ?? null);
           this.requestContext.set({
@@ -413,6 +593,9 @@ export class ScenePageComponent implements OnInit, OnDestroy {
           });
         },
         error: () => {
+          if (generation !== this.loadGeneration) {
+            return;
+          }
           this.error.set('Failed to load scene details from the API.');
         },
       });
@@ -438,14 +621,46 @@ export class ScenePageComponent implements OnInit, OnDestroy {
           detail: 'Whisparr is actively pulling the asset into your pipeline.',
           tone: 'active',
         };
-      case 'IMPORT_PENDING':
+      case 'IMPORT_PENDING': {
+        const check = this.normalizedStashCheck(scene);
+        if (check?.state === 'AVAILABLE') {
+          return {
+            system: 'Whisparr',
+            title: 'Handled',
+            detail: scene.whisparr?.exists
+              ? 'Whisparr has a linked record for this scene.'
+              : 'The request pipeline has already handed this scene off to your library.',
+            tone: 'complete',
+          };
+        }
+        if (check && check.state !== 'NOT_FOUND') {
+          return {
+            system: 'Whisparr',
+            title: 'Import unverified',
+            detail:
+              'Whisparr reports acquisition is complete, but the last Stash check could not confirm a local copy.',
+            tone: 'pending',
+          };
+        }
         return {
           system: 'Whisparr',
           title: 'Ready for import',
           detail: 'Whisparr has finished acquisition and is waiting for Stash to pick it up.',
           tone: 'complete',
         };
-      case 'AVAILABLE':
+      }
+      case 'AVAILABLE': {
+        const check = this.normalizedStashCheck(scene);
+        if (check && check.state !== 'AVAILABLE') {
+          return {
+            system: 'Whisparr',
+            title: 'Handoff not confirmed',
+            detail:
+              'The cached library status says this scene is available, but Stash did not confirm a local file.',
+            tone: 'pending',
+          };
+        }
+
         return {
           system: 'Whisparr',
           title: 'Handled',
@@ -454,6 +669,7 @@ export class ScenePageComponent implements OnInit, OnDestroy {
             : 'The request pipeline has already handed this scene off to your library.',
           tone: 'complete',
         };
+      }
       case 'FAILED':
         return {
           system: 'Whisparr',
@@ -474,6 +690,51 @@ export class ScenePageComponent implements OnInit, OnDestroy {
   }
 
   private stashLifecycleStep(scene: SceneDetails): SceneLifecycleStep {
+    const check = this.normalizedStashCheck(scene);
+    if (check) {
+      switch (check.state) {
+        case 'AVAILABLE':
+          return {
+            system: 'Stash',
+            title: 'In library',
+            detail: 'A linked local scene is available in Stash.',
+            tone: 'complete',
+          };
+        case 'NOT_FOUND':
+          return {
+            system: 'Stash',
+            title: 'Not in Stash',
+            detail: 'A complete Stash check found no matching local file.',
+            tone: 'pending',
+          };
+        case 'NOT_CONFIGURED':
+          return {
+            system: 'Stash',
+            title: 'Stash setup needed',
+            detail:
+              'Connect Stash in Settings to verify whether this scene is in your local library.',
+            tone: 'pending',
+          };
+        case 'UNAVAILABLE':
+          return {
+            system: 'Stash',
+            title: 'Stash unavailable',
+            detail:
+              'Stash could not be reached, so current presence is unknown. Retry to re-check.',
+            tone: 'pending',
+          };
+        case 'INCOMPLETE':
+        default:
+          return {
+            system: 'Stash',
+            title: 'Stash check incomplete',
+            detail:
+              'The last Stash check returned incomplete data, so current presence is unknown. This is not a no-match result.',
+            tone: 'pending',
+          };
+      }
+    }
+
     if (scene.status.state === 'AVAILABLE') {
       return {
         system: 'Stash',

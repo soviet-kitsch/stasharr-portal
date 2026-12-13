@@ -32,17 +32,27 @@
   --scene-card-meta-min-height: 1.85rem;
 }
 
+:host(.scene-card-tone-media) {
+  --scene-card-date-text: #e1edf9;
+  --scene-card-action-border: rgb(255 255 255 / 26%);
+  --scene-card-action-background: #102436;
+  --scene-card-action-text: var(--media-surface-text);
+  --scene-card-subtle-action-border: rgb(255 255 255 / 24%);
+  --scene-card-subtle-action-background: #102436;
+  --scene-card-subtle-surface-border: rgb(255 255 255 / 24%);
+  --scene-card-subtle-surface-background: #102436;
+}
+
 :host(.scene-card-tone-surface) {
   --scene-card-glass-border: color-mix(in srgb, var(--border-strong) 44%, transparent);
   --scene-card-glass-background: color-mix(in srgb, var(--surface-1) 88%, var(--surface-elevated));
   --scene-card-glass-shadow: 0 8px 18px rgb(10 17 29 / 10%);
-  --scene-card-footer-gradient:
-    linear-gradient(
-      to top,
-      color-mix(in srgb, var(--surface-1) 98%, transparent) 0%,
-      color-mix(in srgb, var(--surface-elevated) 94%, transparent) 44%,
-      color-mix(in srgb, var(--surface-elevated) 16%, transparent) 100%
-    );
+  --scene-card-footer-gradient: linear-gradient(
+    to top,
+    color-mix(in srgb, var(--surface-1) 98%, transparent) 0%,
+    color-mix(in srgb, var(--surface-elevated) 94%, transparent) 44%,
+    color-mix(in srgb, var(--surface-elevated) 16%, transparent) 100%
+  );
   --scene-card-footer-text: var(--text-primary);
   --scene-card-title-shadow: 0 1px 0 color-mix(in srgb, var(--surface-1) 44%, transparent);
   --scene-card-date-text: var(--text-muted);
@@ -50,9 +60,17 @@
   --scene-card-action-background: color-mix(in srgb, var(--surface-1) 90%, var(--surface-elevated));
   --scene-card-action-text: var(--text-primary);
   --scene-card-subtle-action-border: color-mix(in srgb, var(--border-strong) 44%, transparent);
-  --scene-card-subtle-action-background: color-mix(in srgb, var(--surface-1) 84%, var(--surface-elevated));
+  --scene-card-subtle-action-background: color-mix(
+    in srgb,
+    var(--surface-1) 84%,
+    var(--surface-elevated)
+  );
   --scene-card-subtle-surface-border: color-mix(in srgb, var(--border-strong) 40%, transparent);
-  --scene-card-subtle-surface-background: color-mix(in srgb, var(--surface-1) 80%, var(--surface-2));
+  --scene-card-subtle-surface-background: color-mix(
+    in srgb,
+    var(--surface-1) 80%,
+    var(--surface-2)
+  );
 }
 
 h2,
@@ -70,14 +88,20 @@ p {
   align-items: center;
   padding: 0.18rem 0.48rem;
   border-radius: 999px;
-  border: 1px solid var(--scene-card-glass-border);
-  background: var(--scene-card-glass-background);
-  color: var(--scene-card-footer-text);
+  border: 1px solid rgb(255 255 255 / 24%);
+  background: #0d1a28;
+  color: var(--media-surface-text);
   font-size: 0.63rem;
   font-weight: 700;
   letter-spacing: 0.03em;
   text-transform: uppercase;
   box-shadow: var(--scene-card-glass-shadow);
+}
+
+:host(.scene-card-tone-surface) .top-badge {
+  border-color: var(--border-subtle);
+  background: var(--surface-1);
+  color: var(--text-primary);
 }
 
 .media-footer {

@@ -22,6 +22,7 @@ describe('StashdbAdapter', () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
+    fetchMock.mockReset();
     runtimeHealthService = {
       recordSuccess: jest.fn().mockResolvedValue(undefined),
       recordFailure: jest.fn().mockResolvedValue(undefined),
@@ -1733,5 +1734,542 @@ describe('StashdbAdapter', () => {
       }),
     ).rejects.toThrow('Studio network membership');
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the established feed shape for a valid exact page', async () => {
+    fetchMock.mockResolvedValue(
+      Response.json({
+        data: {
+          queryScenes: {
+            count: 2,
+            scenes: [
+              { id: 's-1', title: 'Scene 1' },
+              { id: 's-2', title: 'Scene 2' },
+            ],
+          },
+        },
+      }),
+    );
+
+    const result = await adapter.getScenesBySort({
+      baseUrl: 'http://catalog/graphql',
+      page: 1,
+      perPage: 25,
+      sort: 'DATE',
+    });
+
+    expect(result.total).toBe(2);
+    expect(result.scenes.map((scene) => scene.id)).toEqual(['s-1', 's-2']);
+    expect(result).not.toHaveProperty('totalKnown');
+    expect(result).not.toHaveProperty('incomplete');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('preserves a 25-row page in provider order at the page-size boundary', async () => {
+    const rows = Array.from({ length: 25 }, (_, index) => ({
+      id: `s-${index + 1}`,
+      title: `Scene ${index + 1}`,
+    }));
+    fetchMock.mockResolvedValue(
+      Response.json({
+        data: { queryScenes: { count: 25, scenes: rows } },
+      }),
+    );
+
+    const result = await adapter.getScenesBySort({
+      baseUrl: 'http://catalog/graphql',
+      page: 1,
+      perPage: 25,
+      sort: 'DATE',
+    });
+
+    expect(result.total).toBe(25);
+    expect(result.scenes.map((scene) => scene.id)).toEqual(
+      rows.map((row) => row.id),
+    );
+    expect(result).not.toHaveProperty('incomplete');
+    expect(result).not.toHaveProperty('totalKnown');
+  });
+
+  it('marks totalKnown false when the upstream count is absent or invalid', async () => {
+    fetchMock
+      .mockResolvedValueOnce(
+        Response.json({
+          data: {
+            queryScenes: {
+              scenes: [{ id: 's-1', title: 'Scene 1' }],
+            },
+          },
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          data: {
+            queryScenes: {
+              count: '3',
+              scenes: [{ id: 's-2', title: 'Scene 2' }],
+            },
+          },
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          data: {
+            queryScenes: {
+              count: -1,
+              scenes: [{ id: 's-3', title: 'Scene 3' }],
+            },
+          },
+        }),
+      );
+
+    const config = {
+      baseUrl: 'http://catalog/graphql',
+      page: 1,
+      perPage: 25,
+      sort: 'DATE' as const,
+    };
+
+    const absent = await adapter.getScenesBySort(config);
+    expect(absent).toEqual({
+      total: 0,
+      scenes: [expect.objectContaining({ id: 's-1' })],
+      totalKnown: false,
+    });
+    expect(absent).not.toHaveProperty('incomplete');
+
+    const invalidType = await adapter.getScenesBySort(config);
+    expect(invalidType.total).toBe(0);
+    expect(invalidType).toHaveProperty('totalKnown', false);
+    expect(invalidType.scenes.map((scene) => scene.id)).toEqual(['s-2']);
+
+    const negative = await adapter.getScenesBySort(config);
+    expect(negative.total).toBe(0);
+    expect(negative).toHaveProperty('totalKnown', false);
+    expect(negative.scenes.map((scene) => scene.id)).toEqual(['s-3']);
+  });
+
+  it('flags a missing or malformed scene collection instead of a successful empty feed', async () => {
+    fetchMock
+      .mockResolvedValueOnce(
+        Response.json({ data: { queryScenes: { count: 5 } } }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          data: { queryScenes: { count: 5, scenes: 'not-an-array' } },
+        }),
+      )
+      .mockResolvedValueOnce(Response.json({ data: {} }));
+
+    const config = {
+      baseUrl: 'http://catalog/graphql',
+      page: 1,
+      perPage: 25,
+      sort: 'DATE' as const,
+    };
+
+    const missing = await adapter.getScenesBySort(config);
+    expect(missing).toEqual({ total: 5, scenes: [], incomplete: true });
+    expect(missing).not.toHaveProperty('totalKnown');
+
+    const malformed = await adapter.getScenesBySort(config);
+    expect(malformed).toEqual({ total: 5, scenes: [], incomplete: true });
+
+    const absent = await adapter.getScenesBySort(config);
+    expect(absent).toEqual({
+      total: 0,
+      scenes: [],
+      totalKnown: false,
+      incomplete: true,
+    });
+  });
+
+  it('flags rows lost to invalid normalization and count contradictions', async () => {
+    fetchMock
+      .mockResolvedValueOnce(
+        Response.json({
+          data: {
+            queryScenes: {
+              count: 3,
+              scenes: [
+                { id: 's-1', title: 'Scene 1' },
+                { id: 's-2' },
+                { title: 'Scene 3' },
+              ],
+            },
+          },
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          data: {
+            queryScenes: {
+              count: 1,
+              scenes: [
+                { id: 's-4', title: 'Scene 4' },
+                { id: 's-5', title: 'Scene 5' },
+              ],
+            },
+          },
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          data: { queryScenes: { count: 3, scenes: [] } },
+        }),
+      );
+
+    const config = {
+      baseUrl: 'http://catalog/graphql',
+      page: 1,
+      perPage: 25,
+      sort: 'DATE' as const,
+    };
+
+    const partial = await adapter.getScenesBySort(config);
+    expect(partial.total).toBe(3);
+    expect(partial.scenes.map((scene) => scene.id)).toEqual(['s-1']);
+    expect(partial).toHaveProperty('incomplete', true);
+
+    const contradicting = await adapter.getScenesBySort(config);
+    expect(contradicting.total).toBe(1);
+    expect(contradicting.scenes.map((scene) => scene.id)).toEqual([
+      's-4',
+      's-5',
+    ]);
+    expect(contradicting).toHaveProperty('incomplete', true);
+
+    const emptyAgainstCount = await adapter.getScenesBySort(config);
+    expect(emptyAgainstCount.total).toBe(3);
+    expect(emptyAgainstCount).toHaveProperty('incomplete', true);
+  });
+
+  it('rejects an error-only GraphQL payload instead of returning an empty feed', async () => {
+    fetchMock.mockResolvedValue(
+      Response.json({ errors: [{ message: 'Provider rejected query' }] }),
+    );
+
+    await expect(
+      adapter.getScenesBySort({
+        baseUrl: 'http://catalog/graphql',
+        page: 1,
+        perPage: 25,
+        sort: 'DATE',
+      }),
+    ).rejects.toThrow('Provider rejected query');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('exposes retryAfterMs on a GraphQL 429 and recovers on the next request', async () => {
+    fetchMock
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 429,
+        headers: new Headers({ 'Retry-After': '17' }),
+        text: () => Promise.resolve(''),
+        json: () => Promise.resolve({}),
+      } as Response)
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 429,
+        headers: new Headers({
+          'Retry-After': new Date(Date.now() + 9_000).toUTCString(),
+        }),
+        text: () => Promise.resolve(''),
+        json: () => Promise.resolve({}),
+      } as Response)
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 429,
+        text: () => Promise.resolve(''),
+        json: () => Promise.resolve({}),
+      } as Response)
+      .mockResolvedValueOnce(
+        Response.json({
+          data: {
+            queryScenes: {
+              count: 1,
+              scenes: [{ id: 'recovered', title: 'Recovered' }],
+            },
+          },
+        }),
+      );
+
+    const config = {
+      baseUrl: 'http://catalog/graphql',
+      page: 1,
+      perPage: 25,
+      sort: 'DATE' as const,
+    };
+
+    const seconds = await adapter
+      .getScenesBySort(config)
+      .catch((error: unknown) => error);
+    expect(seconds).toBeInstanceOf(BadGatewayException);
+    expect((seconds as Error).name).toBe('StashdbRateLimitError');
+    expect((seconds as { retryAfterMs?: number | null }).retryAfterMs).toBe(
+      17_000,
+    );
+
+    const httpDate = await adapter
+      .getScenesBySort(config)
+      .catch((error: unknown) => error);
+    expect((httpDate as Error).name).toBe('StashdbRateLimitError');
+    const dateDelay = (httpDate as { retryAfterMs?: number | null })
+      .retryAfterMs;
+    expect(dateDelay).toBeGreaterThanOrEqual(6_000);
+    expect(dateDelay).toBeLessThanOrEqual(11_000);
+
+    const absent = await adapter
+      .getScenesBySort(config)
+      .catch((error: unknown) => error);
+    expect((absent as Error).name).toBe('StashdbRateLimitError');
+    expect(
+      (absent as { retryAfterMs?: number | null }).retryAfterMs,
+    ).toBeNull();
+
+    const recovered = await adapter.getScenesBySort(config);
+    expect(recovered.total).toBe(1);
+    expect(recovered.scenes.map((scene) => scene.id)).toEqual(['recovered']);
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+  });
+
+  it('marks the thrown error timedOut when the request aborts on timeout', async () => {
+    fetchMock.mockRejectedValueOnce(
+      Object.assign(new Error('This operation was aborted'), {
+        name: 'AbortError',
+      }),
+    );
+
+    const error = await adapter
+      .getScenesBySort({
+        baseUrl: 'http://catalog/graphql',
+        page: 1,
+        perPage: 25,
+        sort: 'DATE',
+      })
+      .catch((failure: unknown) => failure);
+
+    expect(error).toBeInstanceOf(BadGatewayException);
+    expect((error as { timedOut?: boolean }).timedOut).toBe(true);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('flags impossible offsets, terminal overlap and empty mid-pages against the count', async () => {
+    const makeRows = (rowCount: number) =>
+      Array.from({ length: rowCount }, (_, index) => ({
+        id: `s-offset-${index + 1}`,
+        title: `Offset Scene ${index + 1}`,
+      }));
+    fetchMock
+      .mockResolvedValueOnce(
+        Response.json({
+          data: { queryScenes: { count: 25, scenes: makeRows(10) } },
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          data: { queryScenes: { count: 30, scenes: makeRows(2) } },
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          data: { queryScenes: { count: 50, scenes: [] } },
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          data: { queryScenes: { count: 40, scenes: [] } },
+        }),
+      );
+
+    const baseConfig = {
+      baseUrl: 'http://catalog/graphql',
+      page: 2,
+      perPage: 20,
+      sort: 'DATE' as const,
+    };
+
+    const overlap = await adapter.getScenesBySort(baseConfig);
+    expect(overlap.scenes).toHaveLength(10);
+    expect(overlap).toHaveProperty('incomplete', true);
+
+    const impossible = await adapter.getScenesBySort({
+      ...baseConfig,
+      page: 3,
+    });
+    expect(impossible.scenes).toHaveLength(2);
+    expect(impossible).toHaveProperty('incomplete', true);
+
+    const emptyMidPage = await adapter.getScenesBySort(baseConfig);
+    expect(emptyMidPage.total).toBe(50);
+    expect(emptyMidPage).toHaveProperty('incomplete', true);
+
+    const genuineTerminal = await adapter.getScenesBySort({
+      ...baseConfig,
+      page: 3,
+    });
+    expect(genuineTerminal).toEqual({ total: 40, scenes: [] });
+  });
+
+  it('treats an unsafe upstream count as unknown', async () => {
+    fetchMock.mockResolvedValueOnce(
+      Response.json({
+        data: {
+          queryScenes: {
+            count: 9_007_199_254_740_992,
+            scenes: [{ id: 's-unsafe', title: 'Unsafe Count' }],
+          },
+        },
+      }),
+    );
+
+    const result = await adapter.getScenesBySort({
+      baseUrl: 'http://catalog/graphql',
+      page: 1,
+      perPage: 25,
+      sort: 'DATE',
+    });
+
+    expect(result.total).toBe(0);
+    expect(result).toHaveProperty('totalKnown', false);
+    expect(result.scenes.map((scene) => scene.id)).toEqual(['s-unsafe']);
+  });
+
+  it('preserves a Retry-After beyond two minutes and recovers', async () => {
+    const httpDate = new Date(Date.now() + 300_000).toUTCString();
+    fetchMock
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 429,
+        headers: new Headers({ 'Retry-After': '300' }),
+        text: () => Promise.resolve(''),
+        json: () => Promise.resolve({}),
+      } as Response)
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 429,
+        headers: new Headers({ 'Retry-After': httpDate }),
+        text: () => Promise.resolve(''),
+        json: () => Promise.resolve({}),
+      } as Response)
+      .mockResolvedValueOnce(
+        Response.json({
+          data: {
+            queryScenes: {
+              count: 1,
+              scenes: [{ id: 's-long-wait', title: 'Long Wait' }],
+            },
+          },
+        }),
+      );
+
+    const config = {
+      baseUrl: 'http://catalog/graphql',
+      page: 1,
+      perPage: 25,
+      sort: 'DATE' as const,
+    };
+
+    const seconds = await adapter
+      .getScenesBySort(config)
+      .catch((error: unknown) => error);
+    expect((seconds as Error).name).toBe('StashdbRateLimitError');
+    expect((seconds as { retryAfterMs?: number | null }).retryAfterMs).toBe(
+      300_000,
+    );
+
+    const dated = await adapter
+      .getScenesBySort(config)
+      .catch((error: unknown) => error);
+    expect((dated as Error).name).toBe('StashdbRateLimitError');
+    const dateDelay = (dated as { retryAfterMs?: number | null }).retryAfterMs;
+    expect(dateDelay).toBeGreaterThanOrEqual(295_000);
+    expect(dateDelay).toBeLessThanOrEqual(305_000);
+
+    const recovered = await adapter.getScenesBySort(config);
+    expect(recovered.scenes.map((scene) => scene.id)).toEqual(['s-long-wait']);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  it('keeps normalized created/updated timestamps on internal scene records', async () => {
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      json: () =>
+        Promise.resolve({
+          data: {
+            queryScenes: {
+              count: 1,
+              scenes: [
+                {
+                  id: 's-time',
+                  title: 'Timed Scene',
+                  created: '2026-01-01T00:00:00.000Z',
+                  updated: '2026-02-01T00:00:00.000Z',
+                },
+              ],
+            },
+          },
+        }),
+    } as Response);
+
+    const result = await adapter.getScenesBySort({
+      baseUrl: 'http://stashdb.local/graphql',
+      page: 1,
+      perPage: 25,
+      sort: 'DATE',
+    });
+
+    expect(result.scenes[0]).toMatchObject({
+      id: 's-time',
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-02-01T00:00:00.000Z',
+    });
+  });
+
+  it('marks missing StashDB performer and studio counts as unknown instead of an exact zero', async () => {
+    fetchMock
+      .mockResolvedValueOnce({
+        ok: true,
+        json: () =>
+          Promise.resolve({
+            data: {
+              queryPerformers: {
+                performers: [{ id: 'p-1', name: 'No Count' }],
+              },
+            },
+          }),
+      } as Response)
+      .mockResolvedValueOnce({
+        ok: true,
+        json: () =>
+          Promise.resolve({
+            data: {
+              queryStudios: {
+                studios: [{ id: 's-1', name: 'No Count Studio' }],
+              },
+            },
+          }),
+      } as Response);
+
+    const performers = await adapter.getPerformersFeed({
+      baseUrl: 'http://stashdb.local/graphql',
+      page: 1,
+      perPage: 25,
+    });
+    expect(performers.total).toBe(1);
+    expect(performers).toHaveProperty('totalKind', 'UNKNOWN');
+    expect(performers.performers[0]).toMatchObject({
+      sceneCount: 0,
+      sceneCountKnown: false,
+    });
+
+    const studios = await adapter.getStudiosFeed({
+      baseUrl: 'http://stashdb.local/graphql',
+      page: 1,
+      perPage: 25,
+    });
+    expect(studios.total).toBe(1);
+    expect(studios).toHaveProperty('totalKind', 'UNKNOWN');
   });
 });

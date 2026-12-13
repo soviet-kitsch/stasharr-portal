@@ -35,25 +35,80 @@ export interface DiscoverItem {
   status: SceneStatus;
 }
 
+/** UTC sample dates behind one ranked ThePornDB Trending row. */
+export interface SceneTrendingEvidence {
+  baselineDate: string;
+  latestObservationDate: string;
+  observedDays: number;
+  growth: number;
+  confidence: 'EARLY' | 'SEVEN_DAY' | 'GAP';
+}
+
 export interface DiscoverResponse {
   total: number;
   page: number;
   perPage: number;
   hasMore: boolean;
   items: DiscoverItem[];
+  /** Absent on legacy responses; an absent kind means an exact total. */
+  totalKind?: SceneFeedTotalKind;
+  /** True when a bounded or failed source slice means the page is partial. */
+  limited?: boolean;
 }
 
 export interface SceneExplorerItem extends DiscoverItem {
   requestable: boolean;
+  /** Present only when the row's samples back the ranking it is shown in. */
+  trendingEvidence?: SceneTrendingEvidence;
 }
 
 export interface ScenesFeedTrendingStatus {
   provider: 'TPDB';
-  state: 'BUILDING' | 'READY' | 'STALE';
+  state: 'BUILDING' | 'READY' | 'STALE' | 'FAILED';
   trackedCount: number;
   rankedCount: number;
+  /** Ranked scenes with positive growth before feed filters; absent on legacy responses. */
+  growthCount?: number;
   lastUpdatedAt: string | null;
+  /** Age of the last publication at response time; absent on legacy responses. */
+  lastUpdatedAgeSeconds?: number | null;
+  /** True when the latest refresh attempt failed; absent on legacy responses. */
+  lastAttemptFailed?: boolean;
+  /** True when a scheduled refresh was missed; absent on legacy responses. */
+  missedRun?: boolean;
   lastError: string | null;
+}
+
+/** How trustworthy the numeric catalog total is for the current feed. */
+export type SceneFeedTotalKind = 'EXACT' | 'ESTIMATED' | 'UNKNOWN';
+
+export type SceneFeedCoverageState = 'OK' | 'FAILED' | 'DEGRADED' | 'EXCLUDED';
+
+export type SceneFeedCoverageReason =
+  | 'RATE_LIMITED'
+  | 'TIMEOUT'
+  | 'UNAVAILABLE'
+  | 'INCOMPLETE'
+  | 'FILTER'
+  | 'LIMIT'
+  | 'BUILDING'
+  | 'STALE'
+  | 'UNSUPPORTED';
+
+/** Per-source completeness for one combined feed response. */
+export interface SceneFeedCoverageEntry {
+  source: DiscoverySource;
+  state: SceneFeedCoverageState;
+  reason?: SceneFeedCoverageReason;
+  retryAfterMs?: number;
+}
+
+/** Continuation options for the combined Scenes feed. */
+export interface ScenesFeedContinuation {
+  /** Opaque per-source cursor returned by the previous page. */
+  cursor?: string;
+  /** Ask the server to retry only sources that failed on the previous page. */
+  retryFailed?: boolean;
 }
 
 export interface ScenesFeedResponse {
@@ -63,6 +118,14 @@ export interface ScenesFeedResponse {
   hasMore: boolean;
   items: SceneExplorerItem[];
   trendingStatus?: ScenesFeedTrendingStatus | null;
+  /** Absent on legacy responses; treat those totals as the previous numeric total. */
+  totalKind?: SceneFeedTotalKind;
+  /** Opaque continuation for the next request, present even on the terminal page. */
+  nextCursor?: string;
+  /** Whether the combined range was capped by per-source limits. */
+  limited?: boolean;
+  /** Per-source coverage for failed, degraded or excluded providers. */
+  coverage?: SceneFeedCoverageEntry[];
 }
 
 export type SceneFeedSort =
@@ -130,6 +193,19 @@ export interface SceneWhisparrAvailability {
   viewUrl: string;
 }
 
+export type SceneStashCheckState =
+  | 'AVAILABLE'
+  | 'NOT_FOUND'
+  | 'NOT_CONFIGURED'
+  | 'INCOMPLETE'
+  | 'UNAVAILABLE';
+
+export interface SceneStashCheck {
+  state: SceneStashCheckState;
+  lastVerifiedAt: string | null;
+  lastVerifiedAvailable: boolean | null;
+}
+
 export interface SceneDetails {
   id: string;
   title: string;
@@ -152,6 +228,7 @@ export interface SceneDetails {
   sources?: CatalogProviderType[];
   status: SceneStatus;
   stash: SceneStashAvailability | null;
+  stashCheck?: SceneStashCheck | null;
   whisparr: SceneWhisparrAvailability | null;
   whisparrRequestable?: boolean;
   whisparrUnavailableReason?: string | null;
@@ -260,6 +337,8 @@ export interface PerformerFeedItem {
   name: string;
   gender: PerformerGender | null;
   sceneCount: number;
+  /** Present only when the provider omitted the count; `sceneCount` is then 0. */
+  sceneCountKnown?: false;
   isFavorite: boolean;
   imageUrl: string | null;
   cardImageUrl: string | null;
@@ -274,6 +353,10 @@ export interface PerformerFeedResponse {
   perPage: number;
   hasMore: boolean;
   items: PerformerFeedItem[];
+  /** Absent on legacy responses; an absent kind means an exact total. */
+  totalKind?: SceneFeedTotalKind;
+  /** True when a bounded local pool or window could not cover the slice. */
+  limited?: boolean;
 }
 
 export interface PerformerDetailsImage {
@@ -352,6 +435,10 @@ export interface StudioFeedResponse {
   perPage: number;
   hasMore: boolean;
   items: StudioFeedItem[];
+  /** Absent on legacy responses; an absent kind means an exact total. */
+  totalKind?: SceneFeedTotalKind;
+  /** True when a bounded local pool could not cover the advertised order. */
+  limited?: boolean;
 }
 
 export interface StudioDetailsImage {

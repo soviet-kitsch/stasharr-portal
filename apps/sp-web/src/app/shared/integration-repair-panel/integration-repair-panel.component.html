@@ -13,6 +13,17 @@
 
   <p class="card-summary">{{ summary }}</p>
 
+  @if (facts.length > 0) {
+    <dl class="provider-facts">
+      @for (fact of facts; track fact.key) {
+        <div [class]="factClass(fact)">
+          <dt>{{ fact.label }}</dt>
+          <dd>{{ fact.value }}</dd>
+        </div>
+      }
+    </dl>
+  }
+
   @if (helpText) {
     <p class="meta">{{ helpText }}</p>
   }
